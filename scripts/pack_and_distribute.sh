@@ -11,6 +11,8 @@
 # Enforces `spark-00` 24.4 GiB root filesystem guardrail (`>= 16 GiB` free `/`
 # required; never stages temporary copies on `/`, writing directly to NVMe
 # `/srv/models` or streaming over the wired `198.18.*` 200GbE fabric).
+# Note: `--dense-mxfp8` is an opt-in `s16-serve` runtime execution flag; offline
+# `.s16p` packs always store lossless BF16 dense + MXFP4 routed tensors.
 # =============================================================================
 
 set -euo pipefail
@@ -23,7 +25,7 @@ MODEL_DIR="/srv/models/Kimi-K3.1-Pro-DERISKED-v2"
 DSPARK_DIR="/srv/models/Kimi-K3.1-Pro-DSpark"
 OUT_DIR="/srv/models/kimi-k31-s16p"
 EP_SIZE="16"
-DENSE_MXFP8="0"
+MOE_TP_SIZE="1"
 DRY_RUN="0"
 MIN_ROOT_FREE_GIB="16"
 
@@ -36,8 +38,7 @@ Options:
   --model-dir <dir>     Source SafeTensors directory for Kimi-K3.1-Pro-DERISKED-v2
   --dspark-dir <dir>    Source SafeTensors directory for Kimi-K3.1-Pro-DSpark
   --out-dir <dir>       Target NVMe output directory on each node (default: /srv/models/kimi-k31-s16p)
-  --ep-size <8|16>      Expert parallelism layout (16 = whole experts, 8 = MoE-TP=2)
-  --dense-mxfp8         Generate opt-in lossy MXFP8 dense pack (default OFF = lossless BF16)
+  --ep-size <8|16>      Expert parallelism layout (16 -> MoE-TP=1 whole experts; 8 -> MoE-TP=2)
   --dry-run             Print packing & wired 198.18.* distribution plan without executing
   -h, --help            Show this help text
 EOF
@@ -50,7 +51,6 @@ while [[ $# -gt 0 ]]; do
         --dspark-dir)  DSPARK_DIR="$2"; shift 2 ;;
         --out-dir)     OUT_DIR="$2"; shift 2 ;;
         --ep-size)     EP_SIZE="$2"; shift 2 ;;
-        --dense-mxfp8) DENSE_MXFP8="1"; shift ;;
         --dry-run)     DRY_RUN="1"; shift ;;
         -h|--help)     usage; exit 0 ;;
         *) echo "ERROR: unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -62,6 +62,15 @@ if [[ ! -f "${CONFIG_PATH}" ]]; then
     exit 2
 fi
 
+if [[ "${EP_SIZE}" == "16" ]]; then
+    MOE_TP_SIZE="1"
+elif [[ "${EP_SIZE}" == "8" ]]; then
+    MOE_TP_SIZE="2"
+else
+    echo "ERROR: --ep-size must be 8 or 16 (got ${EP_SIZE})" >&2
+    exit 2
+fi
+
 case "${OUT_DIR}" in
     /tmp/*|/var/tmp/*|/)
         echo "ERROR: --out-dir (${OUT_DIR}) must reside on dedicated NVMe mount (e.g. /srv/models), never root '/' or /tmp (spark-00 24.4 GiB root guard)." >&2
@@ -69,10 +78,7 @@ case "${OUT_DIR}" in
         ;;
 esac
 
-PACK_FLAGS="--world-size 16 --ep-size ${EP_SIZE}"
-if [[ "${DENSE_MXFP8}" == "1" ]]; then
-    PACK_FLAGS="${PACK_FLAGS} --dense-mxfp8"
-fi
+PACK_FLAGS="--world-size 16 --ep-size ${EP_SIZE} --moe-tp-size ${MOE_TP_SIZE} --min-free-gib ${MIN_ROOT_FREE_GIB} --verify"
 
 RANK_ROWS=()
 while IFS= read -r line; do
@@ -93,8 +99,8 @@ for row in "${RANK_ROWS[@]}"; do
     sw_ip="${sw_ip0%/*}"
 
     guard_cmd="root_avail_gib=\$(df -Pk / | awk 'NR==2 {printf \"%d\", \$4 / 1048576}'); if [ \"\$root_avail_gib\" -lt ${MIN_ROOT_FREE_GIB} ]; then echo 'ERROR: root free < ${MIN_ROOT_FREE_GIB} GiB' >&2; exit 1; fi; mkdir -p '${OUT_DIR}'"
-    pack_k31_cmd="TMPDIR='${OUT_DIR}/.tmp_nospill' python3 '${REPO_ROOT}/pack/pack_kimi_k31.py' --input '${MODEL_DIR}' --output '${OUT_DIR}/rank${rank_pad}.s16p' --rank ${rank} ${PACK_FLAGS}"
-    pack_dsp_cmd="TMPDIR='${OUT_DIR}/.tmp_nospill' python3 '${REPO_ROOT}/pack/pack_dspark.py' --input '${DSPARK_DIR}' --output '${OUT_DIR}/dspark_rank${rank_pad}.s16p' --rank ${rank} --world-size 16"
+    pack_k31_cmd="TMPDIR='${OUT_DIR}/.tmp_nospill' python3 '${REPO_ROOT}/pack/pack_kimi_k31.py' --checkpoint-dir '${MODEL_DIR}' --output-dir '${OUT_DIR}' --rank ${rank} ${PACK_FLAGS} && mv -f '${OUT_DIR}/kimi_k31_rank${rank_pad}.s16p' '${OUT_DIR}/rank${rank_pad}.s16p'"
+    pack_dsp_cmd="TMPDIR='${OUT_DIR}/.tmp_nospill' python3 '${REPO_ROOT}/pack/pack_dspark.py' --checkpoint-dir '${DSPARK_DIR}' --output-dir '${OUT_DIR}' --rank ${rank} --world-size 16 --min-free-gib ${MIN_ROOT_FREE_GIB} --verify"
 
     if [[ "${DRY_RUN}" == "1" ]]; then
         echo "[dry-run] Rank ${rank_pad} (${node}, wired=${sw_ip}):"

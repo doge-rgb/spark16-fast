@@ -24,7 +24,7 @@
 #        - registers per thread <= 255
 #        - mandatory `cuobjdump --dump-sass` check: `arch = sm_121a`, 0 `tcgen05`/`tmem`
 #   4. Fail-closed GPU-vs-`s16::cpu_ref` numerical parity verification across all
-#      93-layer operator families (`test_cuda_host_launchers` + `parity_harness`).
+#      93-layer operator families (`test_cuda_host_launchers` + `s16-parity-harness`).
 # =============================================================================
 
 set -euo pipefail
@@ -211,7 +211,7 @@ SHLIB_PATH="${ABS_BUILD_DIR}/libs16_fast.so"
 STAGE1_CMD="python3 '${REPO_ROOT}/tools/audit_sm121_kernels.py'"
 STAGE2_CMD="make -C '${REPO_ROOT}' -B BUILD_DIR='${BUILD_DIR}' NVCC='${NVCC_BIN}' lib-cuda 2>&1 | tee '${PTXAS_LOG}'"
 STAGE3_CMD="'${BASH_SOURCE[0]}' --audit-ptxas-log '${PTXAS_LOG}' && '${CUOBJDUMP_BIN}' --dump-sass '${SHLIB_PATH}'"
-STAGE4_CMD="make -C '${REPO_ROOT}' BUILD_DIR='${BUILD_DIR}' '${BUILD_DIR}/test_cuda_host_launchers' && '${ABS_BUILD_DIR}/test_cuda_host_launchers' && ( [ ! -f '${REPO_ROOT}/tools/parity_harness.cpp' ] || ( make -C '${REPO_ROOT}' BUILD_DIR='${BUILD_DIR}' '${BUILD_DIR}/parity_harness' && '${ABS_BUILD_DIR}/parity_harness' --cuda-lib '${SHLIB_PATH}' ) )"
+STAGE4_CMD="make -C '${REPO_ROOT}' BUILD_DIR='${BUILD_DIR}' '${BUILD_DIR}/test_cuda_host_launchers' '${BUILD_DIR}/s16-parity-harness' && '${ABS_BUILD_DIR}/test_cuda_host_launchers' && '${ABS_BUILD_DIR}/s16-parity-harness' --dlopen '${SHLIB_PATH}'"
 
 if [[ "${DRY_RUN}" == "1" ]]; then
     echo "[dry-run] Stage 1 — Static sm_121a source & host C++ syntax audit:"
@@ -267,12 +267,8 @@ fi
 echo "cuobjdump SASS audit PASS: native sm_121a cubin verified, 0 tcgen05/tmem instructions."
 
 echo "=== [Stage 4/4] Running fail-closed GPU-vs-s16::cpu_ref per-kernel parity checks ==="
-make -C "${REPO_ROOT}" BUILD_DIR="${BUILD_DIR}" "${BUILD_DIR}/test_cuda_host_launchers"
+make -C "${REPO_ROOT}" BUILD_DIR="${BUILD_DIR}" "${BUILD_DIR}/test_cuda_host_launchers" "${BUILD_DIR}/s16-parity-harness"
 "${ABS_BUILD_DIR}/test_cuda_host_launchers"
-
-if [[ -f "${REPO_ROOT}/tools/parity_harness.cpp" ]]; then
-    make -C "${REPO_ROOT}" BUILD_DIR="${BUILD_DIR}" "${BUILD_DIR}/parity_harness"
-    "${ABS_BUILD_DIR}/parity_harness" --cuda-lib "${SHLIB_PATH}"
-fi
+"${ABS_BUILD_DIR}/s16-parity-harness" --dlopen "${SHLIB_PATH}"
 
 echo "=== GB10 sm_121a Kernel Bring-Up & CPU-Oracle Parity Gate: PASS ==="

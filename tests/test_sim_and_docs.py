@@ -404,6 +404,57 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
         self.assertIn("--worker", start_out)
         self.assertIn("lossless-bf16", start_out)
 
+        # Cross-track CLI flag verification against pack/*.py and mk/cpu_pack.mk
+        pack_dry_ep16 = subprocess.run(
+            [
+                str(REPO_ROOT / "scripts" / "pack_and_distribute.sh"),
+                "--config",
+                str(REPO_ROOT / "scripts" / "cluster16.conf.example"),
+                "--ep-size",
+                "16",
+                "--dry-run",
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=True,
+        ).stdout
+        self.assertIn("--checkpoint-dir", pack_dry_ep16)
+        self.assertIn("--output-dir", pack_dry_ep16)
+        self.assertIn("--moe-tp-size 1", pack_dry_ep16)
+        self.assertIn("kimi_k31_rank00.s16p", pack_dry_ep16)
+        self.assertIn("/rank00.s16p", pack_dry_ep16)
+        self.assertNotIn("--dense-mxfp8", pack_dry_ep16)
+
+        pack_dry_ep8 = subprocess.run(
+            [
+                str(REPO_ROOT / "scripts" / "pack_and_distribute.sh"),
+                "--config",
+                str(REPO_ROOT / "scripts" / "cluster16.conf.example"),
+                "--ep-size",
+                "8",
+                "--dry-run",
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=True,
+        ).stdout
+        self.assertIn("--ep-size 8 --moe-tp-size 2", pack_dry_ep8)
+
+        bringup_dry = subprocess.run(
+            [str(REPO_ROOT / "scripts" / "bringup_sm121_kernels.sh"), "--dry-run"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=True,
+        ).stdout
+        self.assertIn("s16-parity-harness", bringup_dry)
+        self.assertIn("--dlopen", bringup_dry)
+
     def test_preflight_and_qualification_offline_selftests(self) -> None:
         pf = subprocess.run(
             [

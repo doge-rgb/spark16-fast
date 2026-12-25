@@ -87,11 +87,12 @@ flowchart TD
    python3 scripts/fleet_preflight.py --config scripts/cluster16.conf.example --json
    ```
    Must report `passed: true` across all 16 ranks (`0..15`) and `topo_fnv1a64: "0x2921d416edba08a4"`.
-2. **Stage 2 — Layer-by-Layer Numerical Parity (`s16_engine_parity_probe`):**
+2. **Stage 2 — Layer-by-Layer Numerical Parity (`s16-parity-harness` & `verify_sglang_parity.py`):**
    ```bash
-   python3 tools/verify_sglang_parity.py --endpoint http://127.0.0.1:8199
+   ./build/s16-parity-harness --dlopen build/libs16_fast.so --pack /srv/models/kimi-k31-s16p/rank00.s16p --dump-dir /tmp/s16_cand_dump
+   python3 tools/verify_sglang_parity.py --cand-dir /tmp/s16_cand_dump --ref-dir /srv/models/sglang_ref_dump
    ```
-   Verifies `S16_PROBE_ATTNRES_MIXTURE`, `S16_PROBE_KDA_SSM_STATE`, `S16_PROBE_DSA_TOPK_INDICES`, and `S16_PROBE_FINAL_LOGITS` across `L0..L92` (including back-to-back MLA layers `L91` & `L92`), requiring `top1_token_exact_match == true` and BF16 cosine similarity `>= 0.9995`.
+   Compares `layer_XX_attn.bin`, `layer_XX_ffn.bin`, and `final_logits.bin` across `L0..L92` (including back-to-back MLA layers `L91` & `L92`) against golden `DERISKED-v2` reference dumps (and supports offline `--selftest --harness build/s16-parity-harness`), requiring `top1_match == true` and cosine similarity `>= 0.9999`.
 3. **Stage 3 — `4/4` `DERISKED-v2` Quality Gate:**
    ```bash
    python3 scripts/qualify_spark16.py --endpoint http://127.0.0.1:8199 --suite quality4
