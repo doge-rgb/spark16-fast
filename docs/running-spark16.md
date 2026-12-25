@@ -22,11 +22,15 @@ make test-tsan
 make lib-cpu build/s16-serve
 ```
 
-### 1.2 Ubuntu 24.04 ARM64 GB10 (`sm_121a`) Production Build
-Requires kernel `7.0.0-1027-nvidia`, NVIDIA open driver `580.196.07` (or `595.91.07`), CUDA `13.0.88+` (`compute_121a,code=sm_121a`), ConnectX-7 FW `28.50.1002`, and `rdma-core 50.0` (`libibverbs-dev`):
+### 1.2 Ubuntu 24.04 ARM64 GB10 (`sm_121a`) Power-On Bring-Up & Production Build
+While the cluster is powered off for cooling, `.cu` `sm_121a` kernels are host C++ syntax-checked and lane-emulated (`nvcc sm_121a cubin uncompiled / not verified on hardware (cluster powered off)`). On power-on (kernel `7.0.0-1027-nvidia`, NVIDIA open driver `580.196.07` / `595.91.07`, CUDA `13.0.88+`, ConnectX-7 FW `28.50.1002`, `rdma-core 50.0`), run [`../scripts/bringup_sm121_kernels.sh`](../scripts/bringup_sm121_kernels.sh) first to compile `libs16_fast.so`, enforce `0` register spills and `<= 101,376 B` (`99.0 KiB`) SMEM via `ptxas -v`, audit SASS with `cuobjdump`, and pass per-kernel GPU-vs-`s16::cpu_ref` parity:
 ```bash
-make lib-cuda build/s16-serve
-python3 tools/audit_sm121_kernels.py
+# Dry-run check on macOS/CI
+./scripts/bringup_sm121_kernels.sh --dry-run
+
+# Live GB10 power-on cubin compile, ptxas/SASS audit & per-kernel parity gate
+./scripts/bringup_sm121_kernels.sh
+make build/s16-serve
 ```
 
 ---

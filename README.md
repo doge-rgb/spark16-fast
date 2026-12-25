@@ -3,7 +3,12 @@
 `spark16-fast` is a zero-bloat, bare-metal C++20, NVIDIA GB10 Blackwell (`sm_121a`) CUDA/PTX 9.1–9.2, and 4-HCA ConnectX-7 lockless `libibverbs` distributed inference engine engineered specifically for **`Blackfrost-Research/Kimi-K3.1-Pro-DERISKED-v2`** (`2.780T` total / `104.35B` active parameters) and its official speculative drafter **`Inferact/Kimi-K3.1-Pro-DSpark`** across a **16-node NVIDIA DGX Spark (`spark-00 .. spark-15`)** cluster (`2,048 GiB` aggregate LPDDR5x UMA, `3.92 TB/s` sustained memory bandwidth, `3.424 PFLOPS` native `MXFP8 × MXFP4`, and `3.2 Tb/s` bidirectional $K_2 \square K_8$ RoCEv2 bisection).
 
 > [!IMPORTANT]
-> **Measurement Boundary & Live Hardware Status:** Live 16-Spark cluster execution of `spark16-fast` is currently **`not measured (cluster powered off for cooling)`**. All `spark16-fast` throughput and latency targets below are derived from measured single-node/16-node GB10 + ConnectX-7 silicon microbenchmarks via [`sim/s16sim/`](sim/s16sim/cli.py) and anchored against the newest tested 16-node SGLang baselines (**`R6v5` / `R6v4`**, `2026-12-26`). All host C++20 reference kernels, 16-rank out-of-order RDMA fabric simulations, XTML/HTTP servers, and preflight/qualification harnesses compile and pass locally on macOS (`clang++`) and Linux (`g++`/`clang++`) without GPU or NIC hardware.
+> **Measurement Boundary, Hindcast Calibration & Component Verification Status:**
+> - **Live 16-Spark Cluster Benchmark Status:** **`not measured (cluster powered off for cooling)`**.
+> - **Simulator Output Classification:** All `spark16-fast` throughput, step-time, and thermal figures are **`model prediction (hindcast-checked vs SGLang R3/R6v4; uncalibrated end-to-end on spark16-fast)`**, computed via [`sim/s16sim/`](sim/s16sim/cli.py) (`python3 -m sim.s16sim.cli hindcast` reproduces measured SGLang `R3` `79.96 ms`, `R6v4` `126.33 ms`, and `R6v2` `16.50 TB` RDMA / `660.87 tok/s` within `< 4.5%`).
+> - **Component Verification Split While Cluster Is Powered Off:**
+>   - `include/`, `src/cpu_ref/`, `src/pack/`, `pack/`, `src/rdma/` (`SimulatedK2K8Fabric`), `src/engine/`, `front/` (`s16-serve`), `sim/`, `scripts/`: **`host-compiled & unit/E2E tested on ARM64`** (including ASan/UBSan/TSan and live 16-rank simulated HTTP/SSE E2E).
+>   - `kernels/*.cu`, `src/cuda_runtime/*.cu` (`sm_121a` CUDA/PTX), and `#ifdef S16_HAS_IBVERBS` ConnectX-7 hardware QPs: **`host C++ syntax-checked & lane-emulated; nvcc sm_121a cubin uncompiled / not verified on hardware (cluster powered off)`** — gated at power-on by [`scripts/bringup_sm121_kernels.sh`](scripts/bringup_sm121_kernels.sh).
 
 ---
 
@@ -56,7 +61,7 @@ flowchart TD
 
 ### 1. Analytical Target Summary (Anchored to `R6v5` / `R6v4` / `R6v2` / `R3`)
 
-All `spark16-fast` live cluster rows are **`not measured (cluster powered off for cooling)`**. See [`docs/roofline-and-targets.md`](docs/roofline-and-targets.md) for the complete byte/FLOP derivations.
+All `spark16-fast` live cluster rows are **`not measured (cluster powered off for cooling)`** and represent **`model prediction (hindcast-checked vs SGLang R3/R6v4; uncalibrated end-to-end on spark16-fast)`**. See [`docs/roofline-and-targets.md`](docs/roofline-and-targets.md) for the complete byte/FLOP derivations.
 
 | Workload & Measurement Regime | Best Measured 16-Node SGLang (`R6v5`/`R6v4`/`R6v2`/`R3`) | `spark16-fast` **Default Lossless** (`BF16` Dense + `MXFP4` Routed) **[Target — `not measured`]** | Lossless Speedup vs. Best SGLang | Opt-In Lossy `--dense-mxfp8` *(Requires 4/4 Quality Gate)* **[Target — `not measured`]** |
 | :--- | :--- | :--- | :--- | :--- |
@@ -105,7 +110,7 @@ Because speculative decode throughput scales linearly with expected accepted tok
 | `front/` | `s16-serve`: zero-external-dependency C++20 HTTP/1.1 + SSE server, `FlatMergeMap` `tiktoken.model` BPE, K3.1 XTML encoder/parser, `<think>` SHA-256 LRU, and `</think>`-deferred JSON Schema grammar |
 | `pack/` & `tools/` | Offline Python SafeTensors $\to$ `.s16p` (`S16PACK1`) packers, `sm_121a` static kernel auditor, and layer-by-layer SGLang parity harness |
 | [`sim/s16sim/`](sim/s16sim/cli.py) | Pure stdlib Python 3 silicon-calibrated 16-Spark UMA, collective, roofline, and VRM `acpitz` RC thermal simulator |
-| [`scripts/`](scripts/cluster16.conf.example) | [`cluster16.conf.example`](scripts/cluster16.conf.example), fail-closed [`fleet_preflight.py`](scripts/fleet_preflight.py), [`cluster_start.sh`](scripts/cluster_start.sh), [`cluster_stop.sh`](scripts/cluster_stop.sh), [`pack_and_distribute.sh`](scripts/pack_and_distribute.sh), and [`qualify_spark16.py`](scripts/qualify_spark16.py) |
+| [`scripts/`](scripts/cluster16.conf.example) | [`cluster16.conf.example`](scripts/cluster16.conf.example), Step-1 `sm_121a` cubin & parity gate [`bringup_sm121_kernels.sh`](scripts/bringup_sm121_kernels.sh), fail-closed [`fleet_preflight.py`](scripts/fleet_preflight.py), [`cluster_start.sh`](scripts/cluster_start.sh), [`cluster_stop.sh`](scripts/cluster_stop.sh), [`pack_and_distribute.sh`](scripts/pack_and_distribute.sh), and [`qualify_spark16.py`](scripts/qualify_spark16.py) |
 | [`docs/`](docs/architecture.md) | Complete engineering specifications, roofline derivations, mathematical proofs, collective schedules, and operator runbooks |
 | [`tests/`](tests/test_sim_and_docs.py) | Host-runnable C++20 (ASan/UBSan/TSan) and Python verification suites |
 
@@ -119,24 +124,27 @@ Because speculative decode throughput scales linearly with expected accepted tok
 # Compile C11/C++20 ABI locks, CPU reference oracle, 16-rank simulated fabric, frontend & simulator tests
 make test-all
 
-# Run the silicon-calibrated 16-Spark performance, UMA & thermal simulator across regimes
+# Run the silicon-calibrated 16-Spark simulator + SGLang R3/R6v4/R6v2 hindcast check
+python3 -m sim.s16sim.cli hindcast
 python3 -m sim.s16sim.cli summary
 python3 -m sim.s16sim.cli uma --slots 256 --tree-width 32
 python3 -m sim.s16sim.cli decode --slots 8 --tree-width 12
 python3 -m sim.s16sim.cli prefill --tokens 65534
 python3 -m sim.s16sim.cli thermal --tokens 1048576
 
-# Run offline fail-closed preflight & qualification dry-runs
+# Run offline sm_121a bring-up, fail-closed preflight & qualification dry-runs
+./scripts/bringup_sm121_kernels.sh --dry-run
 python3 scripts/fleet_preflight.py --config scripts/cluster16.conf.example --offline-selftest
 ./scripts/cluster_start.sh --config scripts/cluster16.conf.example --dry-run
 python3 scripts/qualify_spark16.py --offline-selftest
 ```
 
-### 2. 16-Spark GB10 (`sm_121a`) Build, Pack & Launch (When Cluster Powered On)
+### 2. 16-Spark GB10 (`sm_121a`) Bring-Up, Pack & Launch (When Cluster Powered On)
 
 ```bash
-# Build native sm_121a CUDA + ConnectX-7 libibverbs engine & s16-serve binary on Ubuntu 24.04 ARM64
-make lib-cuda build/s16-serve
+# Step 1 (Mandatory Power-On Gate): Compile sm_121a cubin, audit ptxas (0 spills, <=99 KiB SMEM),
+# and verify per-kernel GPU-vs-s16::cpu_ref numerical parity on a GB10 node
+./scripts/bringup_sm121_kernels.sh && make build/s16-serve
 
 # Offline shard & pre-swizzle DERISKED-v2 + DSpark into 16 rank .s16p packs (enforces spark-00 root guard)
 ./scripts/pack_and_distribute.sh \

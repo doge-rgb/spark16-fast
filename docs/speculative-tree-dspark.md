@@ -61,7 +61,7 @@ All `W <= 32` topological tree nodes execute in **one target forward pass** (`pa
 
 ## 4. Speculative Acceptance Sensitivity Table (`E[tau] = 3.514 .. 8.0`)
 
-Computed via `python3 -m sim.s16sim.cli decode` (**Default Lossless `BF16` Dense + `MXFP4` Routed**, live cluster status: **`not measured (cluster powered off for cooling)`**). Notice that $\mathbb{E}[\tau] = 3.514$ anchors directly to SGLang `R6v5`'s measured BF16 linear-chain acceptance with **zero** tree-gain optimism:
+Computed via `python3 -m sim.s16sim.cli decode` (**Default Lossless `BF16` Dense + `MXFP4` Routed**; methodology: **`model prediction (hindcast-checked vs SGLang R3/R6v4; uncalibrated end-to-end on spark16-fast)`**; live cluster status: **`not measured (cluster powered off for cooling)`**). Notice that $\mathbb{E}[\tau] = 3.514$ anchors directly to SGLang `R6v5`'s measured BF16 linear-chain acceptance with **zero** tree-gain optimism:
 
 | Concurrency & Tree Regime | Step Time (`s16sim`) | `E[tau] = 3.514` *(Measured `R6v5` Linear)* | `E[tau] = 4.5` | `E[tau] = 5.5` | `E[tau] = 6.5` | `E[tau] = 8.0` | Measured SGLang `R6v4` Anchor |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |

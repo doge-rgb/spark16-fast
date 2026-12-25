@@ -40,10 +40,12 @@ from .hardware import (
     compute_topo_fnv1a64,
 )
 from .roofline import (
+    PREDICTION_METHOD_LABEL,
     acceptance_sensitivity_table,
     predict_cold_prefill,
     predict_decode_step,
     predict_warm_ttft,
+    run_sglang_hindcast_check,
     sweep_decode_concurrency,
     sweep_tree_widths,
 )
@@ -337,6 +339,37 @@ def _cmd_thermal(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_hindcast(args: argparse.Namespace) -> int:
+    rows = run_sglang_hindcast_check()
+    all_ok = all(r.within_tolerance for r in rows)
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "prediction_method": PREDICTION_METHOD_LABEL,
+                    "all_within_tolerance": all_ok,
+                    "hindcast_rows": _to_jsonable(rows),
+                },
+                indent=2,
+            )
+        )
+        return 0 if all_ok else 1
+
+    print("=== s16sim SGLang Spark16 Hindcast Calibration Check ===")
+    print(f"Methodology : {PREDICTION_METHOD_LABEL}")
+    print(
+        f"{'Baseline':<18} | {'Workload':<56} | {'Measured':>10} | {'Hindcast':>10} | {'Err %':>6} | {'Check':>5}"
+    )
+    print("-" * 118)
+    for r in rows:
+        print(
+            f"{r.profile_id:<18} | {r.workload_desc:<56} | "
+            f"{r.measured_value:7.2f} {r.metric_unit:<2} | {r.hindcast_predicted_value:7.2f} {r.metric_unit:<2} | "
+            f"{r.relative_error_pct:5.2f}% | {'PASS' if r.within_tolerance else 'FAIL':>5}"
+        )
+    return 0 if all_ok else 1
+
+
 def _cmd_summary(args: argparse.Namespace) -> int:
     c1_nospec = predict_decode_step(slots_c=1, tree_width_w=1)
     c1_tree = predict_decode_step(slots_c=1, tree_width_w=24)
@@ -349,12 +382,14 @@ def _cmd_summary(args: argparse.Namespace) -> int:
     uma256 = compute_uma_budget(UmaBudgetConfig(max_slots=256, max_tree_nodes=32))
     therm1m = simulate_prefill_thermal_rc(ThermalSimConfig(total_tokens=1_048_576, pacing_enabled=True))
     sens = acceptance_sensitivity_table()
+    hindcast = run_sglang_hindcast_check()
 
     if args.json:
         print(
             json.dumps(
                 {
                     "spark16_fast_live_status": BENCHMARK_STATUS_SPARK16_FAST,
+                    "prediction_method": PREDICTION_METHOD_LABEL,
                     "target_checkpoint": TARGET_PROVENANCE,
                     "draft_checkpoint": DSPARK_PROVENANCE,
                     "baseline_container": SGLANG_CONTAINER_DIGEST,
@@ -362,6 +397,7 @@ def _cmd_summary(args: argparse.Namespace) -> int:
                     "hardware": _to_jsonable(GB10_NODE),
                     "fabric": _to_jsonable(K2K8_FABRIC),
                     "sglang_baselines_newest_first": _to_jsonable(SGLANG_BASELINES_NEWEST_FIRST),
+                    "sglang_hindcast_calibration": _to_jsonable(hindcast),
                     "regimes": {
                         "c1_nospec_bf16": _to_jsonable(c1_nospec),
                         "c1_tree_w24_bf16": _to_jsonable(c1_tree),
@@ -384,6 +420,7 @@ def _cmd_summary(args: argparse.Namespace) -> int:
     print("================================================================================")
     print("  spark16-fast Silicon-Calibrated 16-Spark Simulator Summary")
     print(f"  Live Cluster Benchmark Status : {BENCHMARK_STATUS_SPARK16_FAST}")
+    print(f"  Simulator Methodology         : {PREDICTION_METHOD_LABEL}")
     print(f"  Target Checkpoint             : {TARGET_PROVENANCE}")
     print(f"  Companion DSpark Checkpoint   : {DSPARK_PROVENANCE}")
     print("  Default Precision Policy      : Lossless BF16 Dense + MXFP4 Routed")
@@ -451,6 +488,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_thm.add_argument("--start-vrm-c", type=float, default=64.5)
     p_thm.add_argument("--json", action="store_true")
 
+    p_hnd = sub.add_parser("hindcast", help="SGLang R3/R6v4/R6v2 hindcast calibration check")
+    p_hnd.add_argument("--json", action="store_true")
+
     return p
 
 
@@ -470,6 +510,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _cmd_collectives(args)
     if cmd == "thermal":
         return _cmd_thermal(args)
+    if cmd == "hindcast":
+        return _cmd_hindcast(args)
     parser.error(f"unknown subcommand: {cmd}")
     return 2
 

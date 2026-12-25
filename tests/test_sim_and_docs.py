@@ -49,6 +49,7 @@ from sim.s16sim import (  # noqa: E402
     GB10_NODE,
     K2K8_FABRIC,
     KIMI_K31_MODEL,
+    PREDICTION_METHOD_LABEL,
     RANK_TABLE,
     SGLANG_BASELINES_NEWEST_FIRST,
     ThermalSimConfig,
@@ -70,6 +71,7 @@ from sim.s16sim import (  # noqa: E402
     predict_pair_local,
     predict_rs16,
     predict_warm_ttft,
+    run_sglang_hindcast_check,
     simulate_prefill_thermal_rc,
     sweep_decode_concurrency,
     sweep_tree_widths,
@@ -334,10 +336,21 @@ class TestSimPhysicsAndTopology(unittest.TestCase):
         self.assertLessEqual(paced_1m.peak_vrm_acpitz_c, 81.55)
         self.assertTrue(230.0 <= paced_1m.elapsed_time_s <= 290.0)
 
+    def test_sglang_hindcast_calibration(self) -> None:
+        rows = run_sglang_hindcast_check()
+        self.assertEqual(len(rows), 5)
+        for r in rows:
+            self.assertTrue(
+                r.within_tolerance,
+                f"SGLang hindcast failed on {r.profile_id} ({r.workload_desc}): "
+                f"measured={r.measured_value} vs pred={r.hindcast_predicted_value:.2f} "
+                f"(err={r.relative_error_pct:.2f}% > {r.tolerated_max_err_pct}%)",
+            )
+
 
 class TestCliScriptsAndDocsAudit(unittest.TestCase):
     def test_cli_subcommands_json(self) -> None:
-        for subcmd in ("summary", "uma", "decode", "prefill", "collectives", "thermal"):
+        for subcmd in ("summary", "uma", "decode", "prefill", "collectives", "thermal", "hindcast"):
             proc = subprocess.run(
                 [sys.executable, "-m", "sim.s16sim.cli", subcmd, "--json"],
                 cwd=REPO_ROOT,
@@ -351,6 +364,7 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
 
     def test_bash_syntax_and_dry_runs(self) -> None:
         sh_files = [
+            REPO_ROOT / "scripts" / "bringup_sm121_kernels.sh",
             REPO_ROOT / "scripts" / "cluster_start.sh",
             REPO_ROOT / "scripts" / "cluster_stop.sh",
             REPO_ROOT / "scripts" / "pack_and_distribute.sh",
@@ -358,8 +372,11 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
         for sh in sh_files:
             self.assertTrue(sh.is_file(), f"missing script: {sh}")
             subprocess.run(["bash", "-n", str(sh)], cwd=REPO_ROOT, check=True, timeout=10)
+            dry_cmd = [str(sh), "--dry-run"]
+            if sh.name != "bringup_sm121_kernels.sh":
+                dry_cmd = [str(sh), "--config", str(REPO_ROOT / "scripts" / "cluster16.conf.example"), "--dry-run"]
             proc = subprocess.run(
-                [str(sh), "--config", str(REPO_ROOT / "scripts" / "cluster16.conf.example"), "--dry-run"],
+                dry_cmd,
                 cwd=REPO_ROOT,
                 capture_output=True,
                 text=True,
@@ -536,7 +553,20 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
 
         # 2. Verify README.md & roofline-and-targets.md newest-first chronological ordering & required notes
         readme_txt = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        parity_txt = (REPO_ROOT / "docs" / "parity-and-qualification.md").read_text(encoding="utf-8")
         self.assertIn("not measured (cluster powered off for cooling)", readme_txt)
+        self.assertIn(PREDICTION_METHOD_LABEL, readme_txt)
+        self.assertIn(PREDICTION_METHOD_LABEL, parity_txt)
+        self.assertIn("host-compiled & unit/E2E tested on ARM64", readme_txt)
+        self.assertIn("host-compiled & unit/E2E tested on ARM64", parity_txt)
+        self.assertIn(
+            "host C++ syntax-checked & lane-emulated; nvcc sm_121a cubin uncompiled / not verified on hardware (cluster powered off)",
+            readme_txt,
+        )
+        self.assertIn(
+            "host C++ syntax-checked & lane-emulated; nvcc sm_121a cubin uncompiled / not verified on hardware (cluster powered off)",
+            parity_txt,
+        )
         self.assertIn("Lossless `BF16` Dense + `MXFP4` Routed", readme_txt)
         self.assertIn("response-cache / non-comparable", readme_txt)
         self.assertIn("cache_salt", readme_txt)
