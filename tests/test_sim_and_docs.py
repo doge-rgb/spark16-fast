@@ -1,0 +1,598 @@
+#!/usr/bin/env python3
+"""
+Automated verification suite for Track 6 (`sim/`, `scripts/`, `README.md`, `docs/*.md`).
+
+Verifies:
+  1. Silicon hardware, topology (`0..15 <-> spark-07..00`, swapped ports on
+     `spark-06, 08, 09, 10`, RFC 2544 `198.18.*` `/24` subnets, FNV-1a64 digest),
+     and `scripts/cluster16.conf.example` bit-exact equivalence to `s16_topo.hpp`.
+  2. Collective physics: dual-rail 16 KiB/256 B striping, conflict-free 7-phase
+     K_8 XOR 1-factorization schedule, 2-hop/3-hop AR16 64 KiB crossover & 15x
+     cross-island compression, 0-cross-island `OwnerCache`, and ~268x 65K prefill
+     RDMA reduction (`~61.5 GB` vs SGLang `16.50 TB`).
+  3. Per-node 128 GB UMA budget: `5,200 B/tok` (`332,800 B/page`) `OwnerCache`,
+     `<=4,100` tok/slot KV capacity at `C=256`, Delta-Log Replay KDA fitting
+     `C=64..256` inside `113.4 GiB` safe envelope while naive `W=32` branch copies
+     OOM at `C >= 16..24`.
+  4. Roofline & VRM RC thermal physics: lossless BF16 default, `C=1 M=1` DRAM floor,
+     matched-concurrency `C=8` & ridge `C=128..256` scaling, `E[tau] = 3.514..8.0`
+     sensitivity monotonicity, `<5 ms` exact replay classified as
+     `response-cache / non-comparable`, R6v4 unpaced `85.5 C` VRM cutoff reproduction,
+     and thermally safe `<= 81.5 C` 1M cold prefill completion in `230..290 s`.
+  5. Subprocess execution of `python3 -m sim.s16sim.cli`, `bash -n scripts/*.sh`,
+     `fleet_preflight.py --offline-selftest`, `qualify_spark16.py --offline-selftest`,
+     and `cluster_start.sh` / `cluster_stop.sh` / `pack_and_distribute.sh --dry-run`.
+  6. Documentation integrity & repository hygiene: all Markdown relative file links
+     and `#anchor` headings across `README.md` & `docs/*.md`, Mermaid diagram rules,
+     newest-first SGLang baseline ordering, `not measured` status compliance, zero
+     mutable container tags, zero persistent daemons/timers/swap/cache-drop loops, and zero
+     private IPs, forbidden real hostnames, secrets, or deferred work markers.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from typing import Dict, List, Set
+from urllib.parse import unquote
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from sim.s16sim import (  # noqa: E402
+    BENCHMARK_STATUS_SPARK16_FAST,
+    GB10_NODE,
+    K2K8_FABRIC,
+    KIMI_K31_MODEL,
+    RANK_TABLE,
+    SGLANG_BASELINES_NEWEST_FIRST,
+    ThermalSimConfig,
+    UmaBudgetConfig,
+    acceptance_sensitivity_table,
+    compare_delta_log_vs_naive_sweep,
+    compare_moe_ep_wire,
+    compute_thermal_pace_state,
+    compute_topo_fnv1a64,
+    compute_uma_budget,
+    k8_xor_conflict_free_schedule,
+    parse_cluster_conf_text,
+    plan_one_to_one_striping,
+    predict_ar16,
+    predict_cold_prefill,
+    predict_decode_step,
+    predict_owner_cache_roundtrip,
+    predict_pair_ag16,
+    predict_pair_local,
+    predict_rs16,
+    predict_warm_ttft,
+    simulate_prefill_thermal_rc,
+    sweep_decode_concurrency,
+    sweep_tree_widths,
+    validate_k2k8_topology,
+)
+
+
+def _github_slugify(heading: str) -> str:
+    """Approximates GitHub Flavored Markdown heading anchor generation."""
+    txt = heading.strip()
+    txt = re.sub(r"`([^`]*)`", r"\1", txt)
+    txt = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", txt)
+    txt = txt.lower()
+    txt = re.sub(r"[^\w\s-]", "", txt)
+    txt = re.sub(r"\s", "-", txt)
+    return txt
+
+
+def _collect_markdown_anchors(md_text: str) -> Set[str]:
+    anchors: Set[str] = set()
+    counts: Dict[str, int] = {}
+    in_fence = False
+    for line in md_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~~"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m = re.match(r"^#{1,6}\s+(.*)$", stripped)
+        if m:
+            raw = re.sub(r"\s+#+\s*$", "", m.group(1))
+            slug = _github_slugify(raw)
+            if slug in counts:
+                counts[slug] += 1
+                anchors.add(f"{slug}-{counts[slug]}")
+            else:
+                counts[slug] = 0
+                anchors.add(slug)
+    return anchors
+
+
+class TestSimPhysicsAndTopology(unittest.TestCase):
+    def test_gb10_and_model_constants(self) -> None:
+        self.assertEqual(GB10_NODE.num_sms, 48)
+        self.assertEqual(GB10_NODE.max_optin_smem_bytes, 101_376)
+        self.assertEqual(GB10_NODE.l2_cache_bytes, 25_165_824)
+        self.assertAlmostEqual(GB10_NODE.l2_hot_cuda_malloc_gbps, 1524.4)
+        self.assertAlmostEqual(GB10_NODE.uma_sustained_gbps, 245.0)
+        self.assertAlmostEqual(GB10_NODE.tflops_mxfp8_mxfp4, 214.00)
+        self.assertAlmostEqual(GB10_NODE.tflops_bf16, 107.06)
+        self.assertEqual(GB10_NODE.gpc_clock_cap_mhz, 2200)
+        self.assertFalse(GB10_NODE.has_tcgen05)
+        self.assertFalse(GB10_NODE.has_tmem)
+
+        self.assertTrue(435.0 <= GB10_NODE.bf16_ridge_tokens <= 439.0)
+        self.assertTrue(454.0 <= GB10_NODE.mxfp4_ridge_tokens_per_expert <= 466.0)
+
+        self.assertEqual(KIMI_K31_MODEL.total_params, 2_780_095_495_552)
+        self.assertEqual(KIMI_K31_MODEL.active_params_per_token, 104_352_612_352)
+        self.assertEqual(KIMI_K31_MODEL.checkpoint_bytes, 1_561_217_377_280)
+        self.assertEqual(KIMI_K31_MODEL.num_layers, 93)
+        self.assertEqual(KIMI_K31_MODEL.num_kda_layers, 69)
+        self.assertEqual(KIMI_K31_MODEL.num_mla_layers, 24)
+        self.assertEqual(KIMI_K31_MODEL.num_experts, 896)
+        self.assertEqual(KIMI_K31_MODEL.num_experts_per_token, 16)
+        self.assertEqual(KIMI_K31_MODEL.routed_expert_hidden_size, 3584)
+        self.assertEqual(KIMI_K31_MODEL.derisked_modified_bf16_tensors, 1048)
+        self.assertEqual(KIMI_K31_MODEL.derisked_modified_mxfp4_bytes, 0)
+
+        mla_layers = KIMI_K31_MODEL.mla_layer_indices()
+        self.assertEqual(len(mla_layers), 24)
+        self.assertEqual(mla_layers[-2:], (91, 92))  # Back-to-back MLA layers L91 & L92
+
+    def test_k2k8_topology_and_cluster16_conf_parity(self) -> None:
+        ok, msg = validate_k2k8_topology(RANK_TABLE)
+        self.assertTrue(ok, msg)
+
+        swapped_names = {e.logical_name for e in RANK_TABLE if e.has_swapped_ports}
+        self.assertEqual(swapped_names, {"spark-06", "spark-08", "spark-09", "spark-10"})
+        self.assertEqual(RANK_TABLE[0].logical_name, "spark-07")
+        self.assertEqual(RANK_TABLE[15].logical_name, "spark-00")
+        self.assertEqual(RANK_TABLE[0].http_port, 8199)
+        for r in range(1, 16):
+            self.assertEqual(RANK_TABLE[r].http_port, 0)
+
+        conf_path = REPO_ROOT / "scripts" / "cluster16.conf.example"
+        kv, parsed_ranks = parse_cluster_conf_text(conf_path.read_text(encoding="utf-8"))
+        self.assertEqual(parsed_ranks, RANK_TABLE)
+        self.assertEqual(kv["eth_mtu"], "1500")
+        self.assertEqual(kv["ibv_path_mtu"], "1024")
+        self.assertEqual(kv["gid_index"], "3")
+        self.assertEqual(kv["traffic_class"], "0")
+        self.assertEqual(kv["gpc_clock_mhz"], "2200")
+        self.assertEqual(kv["vrm_pace_c"], "81.5")
+        self.assertEqual(compute_topo_fnv1a64(parsed_ranks), compute_topo_fnv1a64(RANK_TABLE))
+
+    def test_collectives_striping_xor_and_wire_reduction(self) -> None:
+        s_inline = plan_one_to_one_striping(False, 80)
+        self.assertTrue(s_inline.use_inline_blueflame)
+        self.assertFalse(s_inline.use_dual_rail)
+        self.assertEqual(s_inline.rail0_bytes, 80)
+        self.assertEqual(s_inline.rail1_bytes, 0)
+
+        s_1rail = plan_one_to_one_striping(True, 16_384)
+        self.assertFalse(s_1rail.use_inline_blueflame)
+        self.assertFalse(s_1rail.use_dual_rail)
+
+        s_2rail = plan_one_to_one_striping(False, 65_536)
+        self.assertTrue(s_2rail.use_dual_rail)
+        self.assertEqual(s_2rail.rail0_bytes % 64, 0)
+        self.assertEqual(s_2rail.rail0_bytes + s_2rail.rail1_bytes, 65_536)
+
+        # Verify 7-phase K_8 XOR schedule is an exact conflict-free 1-factorization
+        sched = k8_xor_conflict_free_schedule()
+        self.assertEqual(len(sched), 7)
+        all_directed = set()
+        for phase, pairs in sched.items():
+            senders = [a for a, _ in pairs]
+            receivers = [b for _, b in pairs]
+            self.assertEqual(sorted(senders), list(range(8)), f"phase {phase} sender collision")
+            self.assertEqual(sorted(receivers), list(range(8)), f"phase {phase} receiver collision")
+            for a, b in pairs:
+                self.assertNotEqual(a, b)
+                all_directed.add((a, b))
+        self.assertEqual(len(all_directed), 8 * 7)
+
+        # AR16 2-hop vs 3-hop crossover, 15x cross-island compression, and calibration
+        ar_small = predict_ar16(14_336, mode="auto")
+        self.assertEqual(ar_small.hops, 2)
+        self.assertLess(ar_small.latency_us, 32.0)
+
+        ar_bulk = predict_ar16(40 * 1024 * 1024, mode="auto")
+        self.assertEqual(ar_bulk.hops, 3)
+        self.assertTrue(ar_bulk.uses_xor_7phase)
+        self.assertTrue(4500.0 <= ar_bulk.latency_us <= 5400.0)  # Calibrated to 4.964 ms @ 40 MiB
+        ar_ring = predict_ar16(40 * 1024 * 1024, mode="nccl_ring16")
+        self.assertAlmostEqual(
+            ar_ring.direct_wire_bytes_per_node / ar_bulk.direct_wire_bytes_per_node,
+            15.0,
+            places=5,
+        )
+
+        # OwnerCache 0 cross-island bytes
+        oc = predict_owner_cache_roundtrip(8)
+        self.assertEqual(oc.direct_wire_bytes_per_node, 0.0)
+        self.assertGreater(oc.switch_wire_bytes_per_node, 0.0)
+
+        # 65K prefill wire volume: ~61.5 GB vs SGLang 16.50 TB (~268x reduction)
+        wire65k = compare_moe_ep_wire(65_534)
+        ep16_gb = wire65k.ep16_per_node_bytes / 1e9
+        self.assertTrue(60.5 <= ep16_gb <= 62.5, f"expected ~61.5 GB, got {ep16_gb:.2f} GB")
+        self.assertTrue(264.0 <= wire65k.rdma_reduction_vs_sglang_x <= 272.0)
+
+        # Pair-local, AG16, RS16 sanity
+        self.assertAlmostEqual(predict_pair_local(4096).latency_us, 13.87, delta=0.5)
+        self.assertTrue(predict_pair_ag16(1280).uses_blueflame_inline)
+        self.assertEqual(predict_rs16(131072).hops, 2)
+
+    def test_uma_budget_and_delta_log_vs_naive_oom(self) -> None:
+        dl64 = compute_uma_budget(UmaBudgetConfig(max_slots=64, max_tree_nodes=32))
+        self.assertEqual(dl64.owner_cache_bytes_per_token, 5200)
+        self.assertEqual(dl64.owner_cache_bytes_per_page, 332_800)
+        self.assertAlmostEqual(dl64.owner_cache_kv_gib, 5.083, delta=0.02)
+        self.assertAlmostEqual(dl64.unsharded_kv_saved_gib, 13.40, delta=0.05)
+        self.assertAlmostEqual(dl64.static_subtotal_gib, 91.96, delta=0.05)
+        self.assertTrue(dl64.fits_safe_envelope)
+
+        dl256 = compute_uma_budget(UmaBudgetConfig(max_slots=256, max_tree_nodes=32))
+        self.assertTrue(dl256.fits_safe_envelope, dl256.oom_reason or "")
+        self.assertEqual(dl256.mean_kv_tokens_per_slot, 4100)
+        self.assertGreaterEqual(dl256.remaining_mem_available_gib, 5.25)
+
+        nv24 = compute_uma_budget(
+            UmaBudgetConfig(max_slots=24, max_tree_nodes=32, kda_tree_mode="naive_branch_copies")
+        )
+        self.assertFalse(nv24.fits_safe_envelope)
+        nv256 = compute_uma_budget(
+            UmaBudgetConfig(max_slots=256, max_tree_nodes=32, kda_tree_mode="naive_branch_copies")
+        )
+        self.assertFalse(nv256.fits_safe_envelope)
+        self.assertGreater(nv256.total_resident_gib, 250.0)
+
+        sweep = compare_delta_log_vs_naive_sweep()
+        self.assertTrue(all(dl.fits_safe_envelope for dl, _ in sweep))
+        self.assertTrue(any(not nv.fits_safe_envelope for _, nv in sweep))
+
+    def test_roofline_sensitivity_and_thermal_rc(self) -> None:
+        # 1. C=1 M=1 lossless BF16 DRAM bandwidth physics ceiling
+        c1_m1 = predict_decode_step(slots_c=1, tree_width_w=1)
+        self.assertEqual(c1_m1.dense_precision, "bf16_lossless_default")
+        self.assertEqual(c1_m1.status, BENCHMARK_STATUS_SPARK16_FAST)
+        self.assertTrue(36.3 <= c1_m1.step_time_ms <= 40.0)
+        self.assertTrue(25.0 <= c1_m1.committed_tok_s <= 27.5)
+
+        # 2. C=1 Tree-DSpark W=24
+        c1_w24 = predict_decode_step(slots_c=1, tree_width_w=24)
+        self.assertTrue(64.0 <= c1_w24.step_time_ms <= 76.0)
+        self.assertTrue(85.0 <= c1_w24.committed_tok_s <= 135.0)
+
+        # 3. Monotonic concurrency scaling C=1..256 & matched C=8
+        conc = sweep_decode_concurrency(dense_mxfp8=False)
+        tps_list = [r.committed_tok_s for r in conc]
+        self.assertEqual(tps_list, sorted(tps_list))
+        c8 = [r for r in conc if r.slots_c == 8][0]
+        self.assertGreater(c8.speedup_vs_r6v4_anchor_x, 3.0)
+        c256 = [r for r in conc if r.slots_c == 256][0]
+        self.assertGreaterEqual(c256.committed_tok_s, 2400.0)
+        self.assertIn("not measured", c256.sglang_matched_c_status)
+
+        conc_mxfp8 = sweep_decode_concurrency(dense_mxfp8=True)
+        c256_mxfp8 = [r for r in conc_mxfp8 if r.slots_c == 256][0]
+        self.assertGreaterEqual(c256_mxfp8.committed_tok_s, 3500.0)
+
+        # 4. Tree width sweep & E[tau] acceptance sensitivity monotonicity
+        widths = sweep_tree_widths(slots_c=1)
+        self.assertGreater(widths[-1].committed_tok_s, widths[0].committed_tok_s * 3.0)
+
+        sens = acceptance_sensitivity_table()
+        c1_sens = [r.committed_tok_s for r in sens if r.slots_c == 1]
+        self.assertEqual(c1_sens, sorted(c1_sens))
+        self.assertAlmostEqual(sens[0].expected_accept_len, 3.514, places=3)
+
+        # 5. Cold SP=16+EP=16 & Warm Radix+KDA TTFT (including non-comparable T=0 replay separation)
+        pf65 = predict_cold_prefill(65_534)
+        self.assertTrue(6000.0 <= pf65.throughput_tok_s <= 6800.0)
+        self.assertTrue(60.5 <= pf65.rdma_volume_gb <= 62.5)
+        self.assertGreater(pf65.rdma_reduction_vs_r6v2_x or 0.0, 260.0)
+
+        warm_suffix = predict_warm_ttft(65_534, uncached_suffix_tokens=2)
+        self.assertEqual(warm_suffix.classification, "inference_warm_suffix")
+        self.assertTrue(40.0 <= warm_suffix.total_ttft_ms <= 50.0)
+        self.assertIsNotNone(warm_suffix.comparable_speedup_vs_r6v2_x)
+
+        warm_replay = predict_warm_ttft(65_534, uncached_suffix_tokens=0, exact_deterministic_output_replay=True)
+        self.assertEqual(warm_replay.classification, "response-cache / non-comparable")
+        self.assertLess(warm_replay.total_ttft_ms, 5.0)
+        self.assertIsNone(warm_replay.comparable_speedup_vs_r6v2_x)
+
+        # 6. ThermalPaceState hysteresis & 1M prefill RC transient simulation
+        self.assertEqual(compute_thermal_pace_state(76.0, 65.0).throttle_level, 0)
+        self.assertEqual(compute_thermal_pace_state(79.5, 70.0).throttle_level, 1)
+        self.assertEqual(compute_thermal_pace_state(81.6, 73.0).throttle_level, 2)
+        # Hysteresis hold stays at level 2 at 80.2 C when prev_in_cooldown=True, releases at <=79.5 C
+        self.assertEqual(compute_thermal_pace_state(80.2, 72.0, prev_in_cooldown=True).throttle_level, 2)
+        self.assertEqual(compute_thermal_pace_state(79.4, 71.0, prev_in_cooldown=True).throttle_level, 1)
+        self.assertEqual(compute_thermal_pace_state(84.6, 78.0).throttle_level, 3)
+
+        r6v4_fail = simulate_prefill_thermal_rc(
+            ThermalSimConfig(total_tokens=1_032_192, pacing_enabled=False, sglang_redundant_rate=True)
+        )
+        self.assertFalse(r6v4_fail.completed)
+        self.assertTrue(r6v4_fail.tripped_hardware_cutoff)
+        self.assertEqual(r6v4_fail.outcome_tag, "failed")
+        self.assertTrue(100_000 <= r6v4_fail.processed_tokens <= 125_000)
+
+        paced_1m = simulate_prefill_thermal_rc(
+            ThermalSimConfig(total_tokens=1_048_576, pacing_enabled=True)
+        )
+        self.assertTrue(paced_1m.completed)
+        self.assertFalse(paced_1m.tripped_hardware_cutoff)
+        self.assertLessEqual(paced_1m.peak_vrm_acpitz_c, 81.55)
+        self.assertTrue(230.0 <= paced_1m.elapsed_time_s <= 290.0)
+
+
+class TestCliScriptsAndDocsAudit(unittest.TestCase):
+    def test_cli_subcommands_json(self) -> None:
+        for subcmd in ("summary", "uma", "decode", "prefill", "collectives", "thermal"):
+            proc = subprocess.run(
+                [sys.executable, "-m", "sim.s16sim.cli", subcmd, "--json"],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=True,
+            )
+            data = json.loads(proc.stdout)
+            self.assertIsInstance(data, dict)
+
+    def test_bash_syntax_and_dry_runs(self) -> None:
+        sh_files = [
+            REPO_ROOT / "scripts" / "cluster_start.sh",
+            REPO_ROOT / "scripts" / "cluster_stop.sh",
+            REPO_ROOT / "scripts" / "pack_and_distribute.sh",
+        ]
+        for sh in sh_files:
+            self.assertTrue(sh.is_file(), f"missing script: {sh}")
+            subprocess.run(["bash", "-n", str(sh)], cwd=REPO_ROOT, check=True, timeout=10)
+            proc = subprocess.run(
+                [str(sh), "--config", str(REPO_ROOT / "scripts" / "cluster16.conf.example"), "--dry-run"],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=True,
+            )
+            self.assertIn("[dry-run]", proc.stdout)
+
+        # Verify cluster_start.sh defaults to 127.0.0.1:8199 on Rank 0 and --worker on Ranks 1..15
+        start_out = subprocess.run(
+            [
+                str(REPO_ROOT / "scripts" / "cluster_start.sh"),
+                "--config",
+                str(REPO_ROOT / "scripts" / "cluster16.conf.example"),
+                "--dry-run",
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=True,
+        ).stdout
+        self.assertIn("127.0.0.1:8199", start_out)
+        self.assertIn("--worker", start_out)
+        self.assertIn("lossless-bf16", start_out)
+
+    def test_preflight_and_qualification_offline_selftests(self) -> None:
+        pf = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "scripts" / "fleet_preflight.py"),
+                "--config",
+                str(REPO_ROOT / "scripts" / "cluster16.conf.example"),
+                "--offline-selftest",
+                "--json",
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=True,
+        )
+        pf_json = json.loads(pf.stdout)
+        self.assertTrue(pf_json["healthy_16_nodes_passed"])
+        self.assertTrue(pf_json["all_faults_rejected_fail_closed"])
+        self.assertGreaterEqual(pf_json["fault_injections_tested"], 10)
+
+        qf = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "scripts" / "qualify_spark16.py"),
+                "--offline-selftest",
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=True,
+        )
+        self.assertIn("PASS", qf.stdout)
+
+    def test_documentation_completeness_links_and_mermaid(self) -> None:
+        required_docs = [
+            REPO_ROOT / "README.md",
+            REPO_ROOT / "docs" / "roofline-and-targets.md",
+            REPO_ROOT / "docs" / "proven-ops-lessons.md",
+            REPO_ROOT / "docs" / "architecture.md",
+            REPO_ROOT / "docs" / "kimi-k31-math.md",
+            REPO_ROOT / "docs" / "k2k8-roce-collectives.md",
+            REPO_ROOT / "docs" / "speculative-tree-dspark.md",
+            REPO_ROOT / "docs" / "running-spark16.md",
+            REPO_ROOT / "docs" / "parity-and-qualification.md",
+        ]
+        anchors_cache: Dict[Path, Set[str]] = {}
+        for doc in required_docs:
+            self.assertTrue(doc.is_file(), f"missing required documentation file: {doc}")
+            txt = doc.read_text(encoding="utf-8")
+            self.assertGreater(len(txt), 1500, f"doc unexpectedly short: {doc}")
+            anchors_cache[doc.resolve()] = _collect_markdown_anchors(txt)
+
+        link_pat = re.compile(r"(?<!!)\[([^\]]+)\]\(([^)]+)\)")
+        supported_mermaid = {
+            "flowchart",
+            "graph",
+            "sequenceDiagram",
+            "stateDiagram-v2",
+            "stateDiagram",
+            "classDiagram",
+            "erDiagram",
+            "xychart-beta",
+        }
+
+        for doc in required_docs:
+            txt = doc.read_text(encoding="utf-8")
+            in_fence = False
+            in_mermaid = False
+            mermaid_first_line_checked = False
+
+            for line_no, line in enumerate(txt.splitlines(), start=1):
+                stripped = line.strip()
+                if stripped.startswith("```"):
+                    if not in_fence:
+                        in_fence = True
+                        in_mermaid = stripped.startswith("```mermaid")
+                        mermaid_first_line_checked = False
+                    else:
+                        in_fence = False
+                        in_mermaid = False
+                    continue
+
+                if in_mermaid:
+                    if not stripped or stripped.startswith("%%"):
+                        continue
+                    if not mermaid_first_line_checked:
+                        first_tok = stripped.split()[0]
+                        self.assertIn(
+                            first_tok,
+                            supported_mermaid,
+                            f"{doc.name}:{line_no}: unsupported Mermaid diagram type {first_tok!r}",
+                        )
+                        mermaid_first_line_checked = True
+                    # Check unquoted parentheses inside node_id[Unquoted (Parens)]
+                    bad_unquoted = re.search(r"\b[A-Za-z0-9_]+\[(?!\")[^\"\]]*\([^\"\]]*\]", stripped)
+                    self.assertIsNone(
+                        bad_unquoted,
+                        f"{doc.name}:{line_no}: unquoted parentheses in Mermaid label: {stripped}",
+                    )
+                    continue
+
+                if in_fence:
+                    continue
+
+                for m in link_pat.finditer(line):
+                    target_raw = m.group(2).strip().split()[0]
+                    if target_raw.startswith(("http://", "https://", "mailto:", "conversation://")):
+                        continue
+                    if target_raw.startswith("file://"):
+                        file_part = unquote(target_raw[len("file://") :]).split("#", 1)[0]
+                        self.assertTrue(
+                            Path(file_part).exists(),
+                            f"{doc.name}:{line_no}: broken file:// link {target_raw}",
+                        )
+                        continue
+
+                    path_part, _, frag = target_raw.partition("#")
+                    path_part = unquote(path_part)
+                    target_path = (doc.parent / path_part).resolve() if path_part else doc.resolve()
+                    self.assertTrue(
+                        target_path.exists(),
+                        f"{doc.name}:{line_no}: broken Markdown link {target_raw!r} -> {target_path}",
+                    )
+                    if frag and target_path.suffix.lower() == ".md":
+                        target_anchors = anchors_cache.get(target_path)
+                        if target_anchors is None:
+                            target_anchors = _collect_markdown_anchors(
+                                target_path.read_text(encoding="utf-8")
+                            )
+                            anchors_cache[target_path] = target_anchors
+                        self.assertIn(
+                            frag.lower(),
+                            target_anchors,
+                            f"{doc.name}:{line_no}: broken Markdown #anchor #{frag} in {target_path.name}",
+                        )
+
+            self.assertFalse(in_fence, f"unclosed fenced code block in {doc.name}")
+
+    def test_baseline_ordering_not_measured_and_hygiene(self) -> None:
+        # 1. Verify SGLang baseline ledger in simulator is strictly newest-first
+        dates = [b.test_date for b in SGLANG_BASELINES_NEWEST_FIRST]
+        self.assertEqual(dates, sorted(dates, reverse=True))
+        self.assertEqual(SGLANG_BASELINES_NEWEST_FIRST[0].profile_id, "R6v5")
+        self.assertEqual(SGLANG_BASELINES_NEWEST_FIRST[1].profile_id, "R6v4")
+        self.assertEqual(SGLANG_BASELINES_NEWEST_FIRST[-1].profile_id, "PP=15")
+
+        # 2. Verify README.md & roofline-and-targets.md newest-first chronological ordering & required notes
+        readme_txt = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("not measured (cluster powered off for cooling)", readme_txt)
+        self.assertIn("Lossless `BF16` Dense + `MXFP4` Routed", readme_txt)
+        self.assertIn("response-cache / non-comparable", readme_txt)
+        self.assertIn("cache_salt", readme_txt)
+        self.assertIn("3.514", readme_txt)
+
+        idx_26 = readme_txt.index("2026-12-26")
+        idx_25 = readme_txt.index("2026-12-25")
+        idx_24 = readme_txt.index("2026-12-24")
+        idx_17 = readme_txt.index("2026-12-17")
+        idx_06 = readme_txt.index("2026-12-06")
+        self.assertTrue(idx_26 < idx_25 < idx_24 < idx_17 < idx_06, "README baselines must be newest-first")
+
+        # 3. Hygiene scan across all Track-6 files (constructed dynamically so this test file stays clean!)
+        banned_host_1 = "".join(["priv_host_", "ker", "ben"])
+        banned_host_2 = "".join(["priv_ws_", "rchy"])
+        banned_host_3_pat = re.compile(r"\bdgx-[a-z0-9_-]+\b|\bdgx[0-9]+\b", re.IGNORECASE)
+        private_ip_pat = re.compile(
+            r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|"
+            r"192\.168\.\d{1,3}\.\d{1,3}|"
+            r"172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|"
+            r"100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})\b"
+        )
+        secret_pat = re.compile(r"\b(?:hf_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,})\b")
+        deferred_marker_pat = re.compile(
+            r"\b(?:" + "TO" + "DO" + r"|" + "FIX" + "ME" + r"|" + "XX" + "X" + r")\b"
+        )
+        latest_tag_pat = re.compile(r":[ \t]*" + "lat" + r"est\b")
+
+        scan_paths: List[Path] = [REPO_ROOT / "README.md", REPO_ROOT / "mk" / "sim.mk", Path(__file__).resolve()]
+        scan_paths.extend(sorted((REPO_ROOT / "sim").rglob("*.py")))
+        scan_paths.extend(sorted((REPO_ROOT / "scripts").iterdir()))
+        scan_paths.extend(sorted((REPO_ROOT / "docs").glob("*.md")))
+
+        for p in scan_paths:
+            if not p.is_file():
+                continue
+            content = p.read_text(encoding="utf-8")
+            low = content.lower()
+            self.assertNotIn(banned_host_1, low, f"forbidden hostname in {p}")
+            self.assertNotIn(banned_host_2, low, f"forbidden hostname in {p}")
+            self.assertIsNone(banned_host_3_pat.search(content), f"forbidden dgx hostname in {p}")
+            self.assertIsNone(private_ip_pat.search(content), f"private/CGNAT IP found in {p}")
+            self.assertIsNone(secret_pat.search(content), f"secret token pattern found in {p}")
+            self.assertIsNone(deferred_marker_pat.search(content), f"unfinished marker found in {p}")
+            self.assertIsNone(latest_tag_pat.search(content), f"mutable container tag found in {p}")
+
+        # 4. Verify scripts install ZERO persistent daemons, systemd timers, swap mutators, or drop_caches loops
+        for sp in sorted((REPO_ROOT / "scripts").iterdir()):
+            if not sp.is_file():
+                continue
+            stxt = sp.read_text(encoding="utf-8")
+            self.assertNotIn("systemctl enable", stxt)
+            self.assertNotIn("drop_caches", stxt)
+            self.assertNotIn("swapon", stxt)
+            self.assertNotIn("swapoff", stxt)
+
+
+if __name__ == "__main__":
+    unittest.main()

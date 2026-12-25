@@ -1,0 +1,135 @@
+# spark16-fast Cross-Platform Build System
+# Supports:
+#   - macOS (Darwin arm64/x86_64): Apple clang++20 / clang11 host builds, CPU oracle, ASan/UBSan/TSan
+#   - Linux (aarch64 GB10 / x86_64): g++/clang++20 + nvcc compute_121a,code=sm_121a + libibverbs
+
+UNAME_S := $(shell uname -s)
+UNAME_M := $(shell uname -m)
+
+BUILD_DIR := build
+INC_DIRS  := -Iinclude
+
+ifeq ($(UNAME_S),Darwin)
+    CXX         ?= clang++
+    CC          ?= clang
+    SHLIB_EXT   := dylib
+    SHLIB_FLAGS := -dynamiclib
+    RPATH_FLAGS := -Wl,-rpath,@loader_path
+    HOST_LIBS   := -lpthread -ldl
+    ARCH_FLAGS  :=
+else
+    CXX         ?= g++
+    CC          ?= gcc
+    SHLIB_EXT   := so
+    SHLIB_FLAGS := -shared -Wl,-z,nodelete
+    RPATH_FLAGS := -Wl,-rpath,'$$ORIGIN'
+    HOST_LIBS   := -lpthread -ldl
+    ifeq ($(UNAME_M),aarch64)
+        ARCH_FLAGS := -march=armv8.2-a+fp16+dotprod
+    else
+        ARCH_FLAGS :=
+    endif
+    ifneq ($(wildcard /usr/include/infiniband/verbs.h),)
+        HAS_IBVERBS := 1
+        IBVERBS_FLAGS := -DS16_HAS_IBVERBS=1
+        IBVERBS_LIBS  := -libverbs
+    endif
+endif
+
+WARN_FLAGS := -Wall -Wextra -Werror -pedantic
+CXXFLAGS   := -std=c++20 -O2 -g $(WARN_FLAGS) $(ARCH_FLAGS) $(INC_DIRS) $(EXTRA_CXXFLAGS)
+CFLAGS     := -std=c11 -O2 -g $(WARN_FLAGS) $(ARCH_FLAGS) $(INC_DIRS) $(EXTRA_CFLAGS)
+
+SANITIZE_ASAN_FLAGS := -std=c++20 -O1 -g $(WARN_FLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer $(INC_DIRS)
+SANITIZE_TSAN_FLAGS := -std=c++20 -O1 -g $(WARN_FLAGS) -fsanitize=thread -fno-omit-frame-pointer $(INC_DIRS)
+
+# NVIDIA GB10 Blackwell (sm_121a) CUDA Toolchain Flags (Mandatory 'a' arch suffix for mxf8f6f4)
+NVCC               ?= nvcc
+NVCC_SM121_GENCODE := -gencode arch=compute_121a,code=sm_121a
+NVCC_PTXAS_FLAGS   := -Xptxas=-v,--warn-on-spills
+NVCCFLAGS          := -std=c++20 -O3 --cudart=static $(NVCC_SM121_GENCODE) $(NVCC_PTXAS_FLAGS) \
+                      $(INC_DIRS) $(IBVERBS_FLAGS) \
+                      -Xcompiler "-fPIC -Wall -Wextra $(ARCH_FLAGS)"
+
+PUBLIC_HEADERS := \
+    include/s16_config.h \
+    include/s16_types.hpp \
+    include/s16_pack.h \
+    include/s16_topo.hpp \
+    include/s16_ctrl_wire.hpp \
+    include/s16_rdma.hpp \
+    include/s16_kv_state.hpp \
+    include/s16_cpu_ref.hpp \
+    include/s16_fast.h
+
+C_COMPAT_HEADERS := \
+    include/s16_config.h \
+    include/s16_pack.h \
+    include/s16_fast.h
+
+CUDA_SRCS := $(wildcard src/*.cu src/cuda_runtime/*.cu kernels/*.cu)
+CPU_SRCS  := $(wildcard src/cpu_ref/*.cpp src/pack/*.cpp src/rdma/*.cpp src/engine/*.cpp src/cuda_host/*.cpp)
+
+MODULE_TESTS      :=
+MODULE_ASAN_TESTS :=
+MODULE_TSAN_TESTS :=
+
+.PHONY: all check-c-headers test-abi test-abi-asan test-abi-tsan test-all test-asan test-tsan lib-cpu lib-cuda clean
+
+all: test-abi
+
+$(BUILD_DIR):
+	@mkdir -p $(BUILD_DIR)
+
+# Verify pure C11 compatibility of extern "C" headers
+check-c-headers: $(C_COMPAT_HEADERS)
+	@for hdr in $(C_COMPAT_HEADERS); do \
+		$(CC) $(CFLAGS) -x c -fsyntax-only $$hdr; \
+	done
+
+$(BUILD_DIR)/test_headers_abi: tests/test_headers_abi.cpp $(PUBLIC_HEADERS) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) tests/test_headers_abi.cpp -o $@ $(HOST_LIBS)
+
+test-abi: check-c-headers $(BUILD_DIR)/test_headers_abi
+	./$(BUILD_DIR)/test_headers_abi
+
+$(BUILD_DIR)/test_headers_abi_asan: tests/test_headers_abi.cpp $(PUBLIC_HEADERS) | $(BUILD_DIR)
+	$(CXX) $(SANITIZE_ASAN_FLAGS) tests/test_headers_abi.cpp -o $@ $(HOST_LIBS)
+
+test-abi-asan: $(BUILD_DIR)/test_headers_abi_asan
+	./$(BUILD_DIR)/test_headers_abi_asan
+
+$(BUILD_DIR)/test_headers_abi_tsan: tests/test_headers_abi.cpp $(PUBLIC_HEADERS) | $(BUILD_DIR)
+	$(CXX) $(SANITIZE_TSAN_FLAGS) tests/test_headers_abi.cpp -o $@ $(HOST_LIBS)
+
+test-abi-tsan: $(BUILD_DIR)/test_headers_abi_tsan
+	./$(BUILD_DIR)/test_headers_abi_tsan
+
+ALL_CPU_HEADERS := $(wildcard include/*.h include/*.hpp)
+
+# Host/CPU reference shared library target
+$(BUILD_DIR)/libs16_cpu.$(SHLIB_EXT): $(ALL_CPU_HEADERS) $(CPU_SRCS) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -fPIC $(SHLIB_FLAGS) $(CPU_SRCS) -o $@ $(HOST_LIBS)
+
+lib-cpu: $(BUILD_DIR)/libs16_cpu.$(SHLIB_EXT)
+
+# GB10 sm_121a native CUDA + ConnectX-7 ibverbs shared library target
+lib-cuda: $(PUBLIC_HEADERS) $(CUDA_SRCS) $(CPU_SRCS) | $(BUILD_DIR)
+	@if [ -n "$(CUDA_SRCS)" ]; then \
+		$(NVCC) $(NVCCFLAGS) -shared -Xlinker -z -Xlinker nodelete $(CUDA_SRCS) $(CPU_SRCS) \
+			-o $(BUILD_DIR)/libs16_fast.$(SHLIB_EXT) $(IBVERBS_LIBS) $(HOST_LIBS); \
+	else \
+		echo "No CUDA TUs present yet; sm_121a build flags configured."; \
+	fi
+
+# Auto-register per-track module fragments (mk/*.mk append to MODULE_TESTS, MODULE_ASAN_TESTS, MODULE_TSAN_TESTS)
+-include $(wildcard mk/*.mk)
+
+test-all: test-abi $(MODULE_TESTS)
+
+test-asan: test-abi-asan $(MODULE_ASAN_TESTS)
+
+test-tsan: test-abi-tsan $(MODULE_TSAN_TESTS)
+
+clean:
+	rm -rf $(BUILD_DIR)

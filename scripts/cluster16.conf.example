@@ -1,0 +1,53 @@
+# =============================================================================
+# spark16-fast 16-Node K_2 □ K_8 Cluster Topology Configuration (RFC 2544)
+#
+# Matches `S16ClusterTopology::default_spark16()` and `parse_cluster_conf()`
+# in `include/s16_topo.hpp` bit-for-bit.
+#
+# Physical Invariants:
+#   - Two uplink-free 8x200GbE switch islands:
+#       Island A (group=0, CRS804-A): spark-00 .. spark-07
+#       Island B (group=1, CRS804-B): spark-08 .. spark-15
+#   - Bridged by 8 symmetric 1:1 200GbE QSFP56 DAC links connecting
+#     (group=0, pos) <-> (group=1, pos) for pos in 0..7 (3.2 Tb/s bidir).
+#   - NON-UNIFORM PHYSICAL CABLING:
+#       spark-06 (Rank 1), spark-09 (Rank 2), spark-10 (Rank 8), spark-08 (Rank 9)
+#       wire P1 = Switch and P0 = Direct!
+#       All other 12 nodes wire P0 = Switch and P1 = Direct.
+#   - Production RoCEv2 & Thermal Guardrails:
+#       eth_mtu=1500 -> ibv_path_mtu=1024 (IBV_MTU_1024), gid_index=3 (RoCE v2),
+#       hop_limit=1, traffic_class=0, gpc_clock_mhz=2200, vrm_pace_c=81.5.
+#   - Sanitization: Uses strictly logical host identifiers (spark-00..spark-15)
+#     and 20 disjoint RFC 2544 198.18.<subnet>.0/24 logical CIDR blocks.
+# =============================================================================
+
+world_size=16
+eth_mtu=1500
+ibv_path_mtu=1024
+gid_index=3
+hop_limit=1
+traffic_class=0
+qp_timeout=10
+gpc_clock_mhz=2200
+vrm_pace_c=81.5
+uma_free_floor_gib=6
+http_port=8199
+
+# Columns:
+# rank node_name group pos sw_port dr_port sw_ip0 sw_ip1 dr_ip0 dr_ip1 ctrl_port
+rank 0  spark-07 0 7 P0 P1 198.18.11.18/24 198.18.12.18/24 198.18.45.8/24  198.18.46.8/24  29500
+rank 1  spark-06 0 6 P1 P0 198.18.11.17/24 198.18.12.17/24 198.18.43.7/24  198.18.44.7/24  29501
+rank 2  spark-09 1 6 P1 P0 198.18.21.20/24 198.18.22.20/24 198.18.43.10/24 198.18.44.10/24 29502
+rank 3  spark-11 1 7 P0 P1 198.18.21.22/24 198.18.22.22/24 198.18.45.12/24 198.18.46.12/24 29503
+rank 4  spark-15 1 0 P0 P1 198.18.21.26/24 198.18.22.26/24 198.18.31.16/24 198.18.32.16/24 29504
+rank 5  spark-14 1 1 P0 P1 198.18.21.25/24 198.18.22.25/24 198.18.33.15/24 198.18.34.15/24 29505
+rank 6  spark-13 1 2 P0 P1 198.18.21.24/24 198.18.22.24/24 198.18.35.14/24 198.18.36.14/24 29506
+rank 7  spark-12 1 3 P0 P1 198.18.21.23/24 198.18.22.23/24 198.18.37.13/24 198.18.38.13/24 29507
+rank 8  spark-10 1 5 P1 P0 198.18.21.21/24 198.18.22.21/24 198.18.41.11/24 198.18.42.11/24 29508
+rank 9  spark-08 1 4 P1 P0 198.18.21.19/24 198.18.22.19/24 198.18.39.9/24  198.18.40.9/24  29509
+rank 10 spark-04 0 4 P0 P1 198.18.11.15/24 198.18.12.15/24 198.18.39.5/24  198.18.40.5/24  29510
+rank 11 spark-05 0 5 P0 P1 198.18.11.16/24 198.18.12.16/24 198.18.41.6/24  198.18.42.6/24  29511
+rank 12 spark-03 0 3 P0 P1 198.18.11.14/24 198.18.12.14/24 198.18.37.4/24  198.18.38.4/24  29512
+rank 13 spark-02 0 2 P0 P1 198.18.11.13/24 198.18.12.13/24 198.18.35.3/24  198.18.36.3/24  29513
+rank 14 spark-01 0 1 P0 P1 198.18.11.12/24 198.18.12.12/24 198.18.33.2/24  198.18.34.2/24  29514
+rank 15 spark-00 0 0 P0 P1 198.18.11.11/24 198.18.12.11/24 198.18.31.1/24  198.18.32.1/24  29515

@@ -1,0 +1,51 @@
+# Build artifacts
+build/
+bin/
+*.o
+*.obj
+*.d
+*.a
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.cubin
+*.ptx
+*.fatbin
+*.dSYM/
+compile_commands.json
+
+# Model weights, packs, and runtime state (never commit weights or raw data)
+*.s16p
+*.pack
+*.safetensors
+*.gguf
+*.pt
+*.pth
+*.bin
+*.onnx
+*.ckpt
+
+# Secrets, credentials, and local node configs
+.env
+.env.*
+*.secret
+*.key
+*.pem
+cluster.local.conf
+
+# Python & tooling caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*~

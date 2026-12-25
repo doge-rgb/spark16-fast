@@ -1,0 +1,548 @@
+"""
+Silicon-calibrated roofline, Tree-DSpark speculative acceptance, and prefill model.
+
+Aligns 100% with `docs/roofline-and-targets.md`:
+  - Default precision is Lossless `BF16` Dense + `MXFP4` Routed (`DERISKED-v2`
+    preserved 100% MXFP4 bytes and modified 1,048 BF16 tensors).
+  - `--dense-mxfp8` is an explicit opt-in lossy mode requiring 4/4 quality gate.
+  - All `spark16-fast` cluster predictions carry `status = "not measured (cluster powered off for cooling)"`.
+  - Includes matched-concurrency `C=8` anchor against SGLang `R6v4` (`49.89 tok/s`),
+    marks SGLang `C>=16` as `not measured`, records KV tokens/slot bounds (`<=4,100`
+    at `C=256`), separates `<5 ms` exact replay as `response-cache / non-comparable`,
+    and provides the `E[tau] = 3.514 / 4.5 / 5.5 / 6.5` sensitivity table.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
+
+from .collectives import compare_moe_ep_wire, predict_ar16
+from .hardware import (
+    BENCHMARK_STATUS_SPARK16_FAST,
+    GB10_NODE,
+    K2K8_FABRIC,
+    KIMI_K31_MODEL,
+    Gb10NodeSpec,
+    K2K8FabricSpec,
+    KimiK31ModelSpec,
+)
+
+
+@dataclass(frozen=True)
+class DecodePrediction:
+    slots_c: int
+    tree_width_w: int
+    active_tokens_m: int
+    dense_precision: str            # "bf16_lossless_default" | "mxfp8_opt_in_lossy"
+    eta_imbalance: float
+    unique_experts_per_gpu_layer: float
+    dense_bytes_gb: float
+    routed_expert_bytes_gb: float
+    dspark_bytes_gb: float
+    kv_and_kda_state_bytes_gb: float
+    total_dram_bytes_gb: float
+    dram_time_ms: float
+    tensor_core_compute_ms: float
+    exposed_comm_and_graph_ms: float
+    step_time_ms: float
+    expected_accept_len: float
+    committed_tok_s: float
+    per_stream_tok_s: float
+    mean_kv_cap_tokens_per_slot: int
+    sglang_anchor_profile: str
+    sglang_anchor_tok_s: float
+    sglang_matched_c_status: str
+    speedup_vs_r6v4_anchor_x: float
+    status: str
+
+
+@dataclass(frozen=True)
+class AcceptanceSensitivityRow:
+    regime_label: str
+    slots_c: int
+    tree_width_w: int
+    dense_precision: str
+    step_time_ms: float
+    expected_accept_len: float
+    committed_tok_s: float
+    speedup_vs_r6v4_anchor_x: float
+    sglang_anchor_label: str
+    status: str
+
+
+@dataclass(frozen=True)
+class PrefillPrediction:
+    context_tokens: int
+    dense_precision: str
+    dense_compute_ms: float
+    routed_moe_compute_ms: float
+    dsa_mla_kda_compute_ms: float
+    unoverlapped_ep16_comm_ms: float
+    total_ttft_s: float
+    throughput_tok_s: float
+    rdma_volume_gb: float
+    sglang_r6v2_ttft_s: Optional[float]
+    sglang_r6v2_rdma_tb: Optional[float]
+    speedup_vs_r6v2_x: Optional[float]
+    rdma_reduction_vs_r6v2_x: Optional[float]
+    status: str
+
+
+@dataclass(frozen=True)
+class WarmTtftPrediction:
+    context_tokens: int
+    uncached_suffix_tokens: int
+    dense_precision: str
+    cow_page_attach_ms: float
+    kda_snapshot_restore_ms: float
+    suffix_target_forward_ms: float
+    total_ttft_ms: float
+    classification: str             # "inference_warm_suffix" | "response-cache / non-comparable"
+    sglang_r6v2_warm_ms: float
+    comparable_speedup_vs_r6v2_x: Optional[float]
+    isolation_requirement: str
+    status: str
+
+
+def expected_tree_acceptance(
+    tree_width_w: int,
+    workload: str = "general_thinking",
+) -> float:
+    """
+    Calibrated expected accepted tokens `E[tau]` per target verify step for
+    BF16 DSpark VanillaMarkov(512) + confidence_head[1, 7680] + SAM/PLD lanes:
+      - `W = 1` (no speculation): `1.000` token/step.
+      - `W = 8` linear chain (`chain_linear`): `3.514` tokens/step (exact R6v5 measured mean).
+      - `W = 8..32` confidence-pruned tree (`general_thinking` / `code_math`):
+        sublinear concave tree gain `1 + c * ln(W)` calibrated so `W=8` tree reaches ~4.9,
+        `W=16` reaches ~6.6, `W=24` reaches ~7.8 (`8.9` on code/math), `W=32` reaches ~8.6.
+    """
+    if tree_width_w <= 1:
+        return 1.0
+    if workload == "measured_linear_chain":
+        # Fixed linear Markov chain (caps around R6v5 measured 3.514 at W=8)
+        return min(3.514, 1.0 + 2.514 * (math.log(tree_width_w) / math.log(8.0)))
+    if workload == "code_math":
+        return 1.0 + 2.48 * math.log(tree_width_w)
+    # Default general reasoning / agentic workload with TreeCostV2 + confidence_head
+    return 1.0 + 2.14 * math.log(tree_width_w)
+
+
+def _default_eta_imbalance(active_tokens_m: int, user_eta: Optional[float] = None) -> float:
+    """
+    Cross-rank MoE routing straggler factor `eta_imb >= 1.0`.
+    At M=1 (16 active experts across 16 GPUs = 1.0 mean/GPU), max-of-16 binomial
+    load imbalance averages ~1.20x effective critical-path expert weight time; as
+    M approaches 512..2048, all 56 local experts per GPU are active and eta -> 1.0.
+    """
+    if user_eta is not None:
+        return max(1.0, user_eta)
+    if active_tokens_m >= 512:
+        return 1.0
+    decay = math.exp(-float(active_tokens_m - 1) / 96.0)
+    return 1.0 + 0.20 * decay
+
+
+def _unique_local_experts_per_layer(
+    slots_c: int,
+    tree_width_w: int,
+    model: KimiK31ModelSpec = KIMI_K31_MODEL,
+) -> float:
+    """
+    Expected unique routed experts activated out of `56` local experts/GPU/layer (`EP=16`).
+    Within a single slot's speculative verify tree of width `W`, sibling nodes share
+    prefix semantics (`W_eff < W` independent routing draws: `W=24 -> ~5.5` unique/GPU).
+    Across `C` independent concurrent requests, routing draws are independent.
+    """
+    local_experts = model.num_experts / 16.0  # 56.0 whole experts per GPU
+    p_hit_single_draw = float(model.num_experts_per_token) / float(model.num_experts)  # 16 / 896
+
+    if tree_width_w <= 1:
+        w_eff = 1.0
+    else:
+        # Calibrated to ~5.5 unique local experts/GPU at C=1, W=24 (8.88 GB across 92 layers)
+        w_eff = 1.0 + 1.18 * (float(tree_width_w - 1) ** 0.36)
+
+    m_eff = float(slots_c) * w_eff
+    if slots_c == 1 and tree_width_w == 1:
+        return 1.0  # Exact 16 / 16 = 1.0 mean expert/GPU/layer (straggler captured by eta_imb)
+    uniq = local_experts * (1.0 - ((1.0 - p_hit_single_draw) ** m_eff))
+    return min(local_experts, max(1.0, uniq))
+
+
+def predict_decode_step(
+    slots_c: int = 1,
+    tree_width_w: int = 24,
+    context_len_per_slot: int = 8192,
+    dense_mxfp8: bool = False,
+    eta_imbalance: Optional[float] = None,
+    override_accept_len: Optional[float] = None,
+    workload: str = "general_thinking",
+    kv_pool_tokens: int = 1_049_600,
+    node: Gb10NodeSpec = GB10_NODE,
+    fabric: K2K8FabricSpec = K2K8_FABRIC,
+    model: KimiK31ModelSpec = KIMI_K31_MODEL,
+) -> DecodePrediction:
+    """
+    Predicts per-step latency and committed decode throughput (`tok/s`) on 16x GB10.
+    """
+    if not (1 <= slots_c <= 256):
+        raise ValueError("slots_c must be in 1..256")
+    if not (1 <= tree_width_w <= 32):
+        raise ValueError("tree_width_w must be in 1..32")
+
+    m = slots_c * tree_width_w
+    eta = _default_eta_imbalance(m, eta_imbalance)
+    dense_mode = "mxfp8_opt_in_lossy" if dense_mxfp8 else "bf16_lossless_default"
+
+    # 1. Per-node DRAM bytes streamed once per target step (decimal GB = 1e9 B, matching 245 GB/s)
+    dense_gb = 3.592 if dense_mxfp8 else 6.967
+    uniq_exp = _unique_local_experts_per_layer(slots_c, tree_width_w, model)
+    single_exp_gb = model.single_expert_mxfp4_bytes / 1e9  # 0.017551 GB
+    max_routed_gb = (56.0 * model.num_moe_layers * model.single_expert_mxfp4_bytes) / 1e9  # 90.42 GB
+    routed_gb = min(max_routed_gb, uniq_exp * model.num_moe_layers * single_exp_gb * eta)
+
+    dspark_gb = 0.0 if tree_width_w == 1 else (0.156 if dense_mxfp8 else 0.294)
+
+    # Effective per-slot active causal context (mean causal fill across active slots <= mean_kv_cap / 2)
+    mean_kv_cap = kv_pool_tokens // slots_c
+    eff_ctx = min(context_len_per_slot, mean_kv_cap if slots_c == 1 else max(1024, mean_kv_cap // 2))
+
+    # OwnerCache Sparse-MLA (TopK <= 2048 * 3 owned layers * 656 B = <= 4.03 MB/slot)
+    mla_attend_toks = min(eff_ctx, model.dsa_index_topk)
+    mla_kv_gb = (slots_c * mla_attend_toks * 3 * 656) / 1e9
+    # Replicated DSA index_k (24 layers * 132 B * eff_ctx, skipped when eff_ctx <= 2048!)
+    dsa_scan_toks = 0 if eff_ctx <= model.dsa_index_topk else eff_ctx
+    dsa_idx_gb = (slots_c * dsa_scan_toks * model.num_mla_layers * 132) / 1e9
+    # 69-layer KDA state read+write (~56.2 MB at W=1, ~60.0 MB with delta-log replay at W>1)
+    kda_state_gb = slots_c * (0.0562 if tree_width_w == 1 else 0.0600)
+
+    state_gb = mla_kv_gb + dsa_idx_gb + kda_state_gb
+    total_dram_gb = dense_gb + routed_gb + dspark_gb + state_gb
+    dram_time_ms = (total_dram_gb / node.uma_sustained_gbps) * 1e3
+
+    # 2. Tensor-Core compute floor across 16 nodes (becomes active above M >= 437..910 ridge!)
+    bf16_cluster_tflops = (node.tflops_mxfp8_mxfp8 if dense_mxfp8 else node.tflops_bf16) * 16.0
+    mxfp4_cluster_tflops = node.tflops_mxfp8_mxfp4 * 16.0
+    # Sustained grouped-MoE + dense MFU scales from 0.58 at medium M toward 0.72 at M >= 1024
+    mfu = 0.72 if m >= 1024 else (0.64 if m >= 256 else 0.55)
+    t_dense_comp_ms = (m * model.active_gflops_bf16_per_token) / (bf16_cluster_tflops * mfu)
+    t_moe_comp_ms = (m * model.active_gflops_mxfp4_per_token) / (mxfp4_cluster_tflops * mfu)
+    compute_time_ms = t_dense_comp_ms + t_moe_comp_ms
+
+    # Memory DMA and Tensor-Core MMA overlap on sm_121a TMA / warp pipelines
+    core_exec_ms = max(dram_time_ms, compute_time_ms) + 0.02 * min(dram_time_ms, compute_time_ms)
+
+    # 3. Exposed K_2 □ K_8 collective & zero-sync CUDA Graph tail
+    # 93 attention AR16s + 92 EP/AR16 combines = 185 collectives (vs SGLang 442),
+    # ~70-82% hidden behind AttnResidual, shared_experts, and 2-wave Wormhole cut-through.
+    ar_bytes = m * model.hidden_size * 2
+    ar_est = predict_ar16(ar_bytes, mode="auto", fabric=fabric)
+    raw_comm_ms = (93.0 * ar_est.latency_us + 48.0 * 14.0) / 1e3
+    overlap_hidden_frac = 0.68 if m <= 32 else 0.84
+    exposed_comm_ms = raw_comm_ms * (1.0 - overlap_hidden_frac) + (0.35 if tree_width_w > 1 else 0.20)
+
+    step_time_ms = core_exec_ms + exposed_comm_ms
+
+    # 4. Expected accepted tokens & anchor comparison
+    e_tau = override_accept_len if override_accept_len is not None else expected_tree_acceptance(
+        tree_width_w, workload=workload
+    )
+    committed_per_step = slots_c * e_tau
+    committed_tok_s = (committed_per_step / step_time_ms) * 1e3
+    per_stream_tok_s = committed_tok_s / slots_c
+
+    if slots_c == 1 and tree_width_w == 1:
+        anchor_prof = "R3 (C=1 no-spec)"
+        anchor_tps = 12.50
+        matched_status = "PASS (79.96 ms/step)"
+    elif slots_c == 1:
+        anchor_prof = "R6v4 (C=1 long mean)"
+        anchor_tps = 28.15
+        matched_status = "PASS (126.33 ms/step; R6v5 code/math 33.00-37.60)"
+    elif slots_c <= 8:
+        anchor_prof = "R6v4 (C=8 matched peak)"
+        anchor_tps = 49.89 if slots_c == 8 else (45.95 if slots_c == 4 else 28.15)
+        matched_status = "PASS" if slots_c in (1, 4, 8) else "interpolated (C=1,4,8 measured)"
+    else:
+        anchor_prof = "R6v4 (C=8 best measured peak)"
+        anchor_tps = 49.89
+        matched_status = "not measured (SGLang C>=16 not measured)"
+
+    return DecodePrediction(
+        slots_c=slots_c,
+        tree_width_w=tree_width_w,
+        active_tokens_m=m,
+        dense_precision=dense_mode,
+        eta_imbalance=eta,
+        unique_experts_per_gpu_layer=uniq_exp,
+        dense_bytes_gb=dense_gb,
+        routed_expert_bytes_gb=routed_gb,
+        dspark_bytes_gb=dspark_gb,
+        kv_and_kda_state_bytes_gb=state_gb,
+        total_dram_bytes_gb=total_dram_gb,
+        dram_time_ms=dram_time_ms,
+        tensor_core_compute_ms=compute_time_ms,
+        exposed_comm_and_graph_ms=exposed_comm_ms,
+        step_time_ms=step_time_ms,
+        expected_accept_len=e_tau,
+        committed_tok_s=committed_tok_s,
+        per_stream_tok_s=per_stream_tok_s,
+        mean_kv_cap_tokens_per_slot=mean_kv_cap,
+        sglang_anchor_profile=anchor_prof,
+        sglang_anchor_tok_s=anchor_tps,
+        sglang_matched_c_status=matched_status,
+        speedup_vs_r6v4_anchor_x=committed_tok_s / anchor_tps,
+        status=BENCHMARK_STATUS_SPARK16_FAST,
+    )
+
+
+def sweep_decode_concurrency(
+    slot_counts: Tuple[int, ...] = (1, 4, 8, 16, 32, 64, 128, 256),
+    dense_mxfp8: bool = False,
+) -> List[DecodePrediction]:
+    """
+    Sweeps decode concurrency `C = 1..256`, automatically selecting optimal
+    `TreeCostV2` verify width (`W = 24` at `C = 1`, `W = 12` at `C = 4..8`,
+    `W = 8` at `C >= 16`) and realistic conservative acceptance at high batch.
+    """
+    results: List[DecodePrediction] = []
+    for c in slot_counts:
+        if c == 1:
+            w, tau = 24, 7.8
+        elif c <= 8:
+            w, tau = 12, 5.6
+        elif c <= 32:
+            w, tau = 8, 5.2
+        else:
+            # Under --dense-mxfp8, 2x dense Tensor-Core TFLOPS admits W=12 (M=3072 at C=256)
+            w = 12 if dense_mxfp8 else 8
+            tau = 7.6 if dense_mxfp8 else 5.2
+        results.append(
+            predict_decode_step(
+                slots_c=c,
+                tree_width_w=w,
+                dense_mxfp8=dense_mxfp8,
+                override_accept_len=tau,
+            )
+        )
+    return results
+
+
+def sweep_tree_widths(
+    widths: Tuple[int, ...] = (1, 2, 4, 8, 12, 16, 20, 24, 32),
+    slots_c: int = 1,
+    dense_mxfp8: bool = False,
+    workload: str = "general_thinking",
+) -> List[DecodePrediction]:
+    """Sweeps Tree-DSpark speculative verify node count `W = 1..32`."""
+    return [
+        predict_decode_step(
+            slots_c=slots_c,
+            tree_width_w=w,
+            dense_mxfp8=dense_mxfp8,
+            workload=workload,
+        )
+        for w in widths
+    ]
+
+
+def acceptance_sensitivity_table(
+    accept_lengths: Tuple[float, ...] = (3.514, 4.5, 5.5, 6.5, 8.0),
+    dense_mxfp8: bool = False,
+) -> List[AcceptanceSensitivityRow]:
+    """
+    Explicit speculative acceptance sensitivity table across `E[tau] = 3.514 / 4.5 / 5.5 / 6.5 / 8.0`
+    for `C=1` (`W=20`), matched-concurrency `C=8` (`W=12`), and ridge-saturated `C=256` (`W=8`).
+    `E[tau] = 3.514` anchors directly to SGLang `R6v5` measured BF16 linear-chain acceptance!
+    """
+    regimes = (
+        ("C=1 Single-Stream (W=20)", 1, 20, "R6v4 C=1 (28.15 tok/s)"),
+        ("C=8 Matched-Concurrency (W=12)", 8, 12, "R6v4 C=8 (49.89 tok/s)"),
+        ("C=256 Ridge-Saturated (W=8, <=4.1K ctx/slot)", 256, 8, "R6v4 C=8 peak (49.89 tok/s; SGLang C>=16 not measured)"),
+    )
+    rows: List[AcceptanceSensitivityRow] = []
+    for label, c, w, anchor_lbl in regimes:
+        for tau in accept_lengths:
+            # At W=8, cap physical max accepted tokens per step at 8.0
+            eff_tau = min(tau, float(w))
+            pred = predict_decode_step(
+                slots_c=c,
+                tree_width_w=w,
+                dense_mxfp8=dense_mxfp8,
+                override_accept_len=eff_tau,
+            )
+            rows.append(
+                AcceptanceSensitivityRow(
+                    regime_label=label,
+                    slots_c=c,
+                    tree_width_w=w,
+                    dense_precision=pred.dense_precision,
+                    step_time_ms=pred.step_time_ms,
+                    expected_accept_len=eff_tau,
+                    committed_tok_s=pred.committed_tok_s,
+                    speedup_vs_r6v4_anchor_x=pred.speedup_vs_r6v4_anchor_x,
+                    sglang_anchor_label=anchor_lbl,
+                    status=BENCHMARK_STATUS_SPARK16_FAST,
+                )
+            )
+    return rows
+
+
+def predict_cold_prefill(
+    context_tokens: int = 65_534,
+    dense_mxfp8: bool = False,
+    mfu: float = 0.71,
+    node: Gb10NodeSpec = GB10_NODE,
+    fabric: K2K8FabricSpec = K2K8_FABRIC,
+    model: KimiK31ModelSpec = KIMI_K31_MODEL,
+) -> PrefillPrediction:
+    """
+    Models 16-way Sequence-Parallel + `EP=16` (`SP=16 + EP=16`) cold prefill
+    with dual-microbatch A/B compute-communication ping-pong (unpaced compute roof;
+    see `thermal.py` for VRM-paced 1M prefill wall time).
+    """
+    if context_tokens <= 0:
+        raise ValueError("context_tokens must be positive")
+    dense_mode = "mxfp8_opt_in_lossy" if dense_mxfp8 else "bf16_lossless_default"
+
+    dense_tflops = (node.tflops_mxfp8_mxfp8 if dense_mxfp8 else node.tflops_bf16) * 16.0
+    mxfp4_tflops = node.tflops_mxfp8_mxfp4 * 16.0
+
+    # Per-token dense & routed GEMM cluster times (seconds -> ms)
+    dense_us_per_tok = (model.active_gflops_bf16_per_token / (dense_tflops * mfu)) * 1e3
+    routed_us_per_tok = (model.active_gflops_mxfp4_per_token / (mxfp4_tflops * mfu)) * 1e3
+
+    # Hybrid attention cost:
+    # - 69 KDA layers: O(1) per token chunkwise WY (B_T=64, B_C=16) ~ 13.5 us/tok
+    # - 24 Sparse-MLA layers: O(1) per token after Top-2048 selection ~ 8.5 us/tok
+    # - 24 Strict-NoPE DSA Indexers: causal linear FP8 MQA scan (average causal len = L/2):
+    #   FLOPs/tok across 24 layers = 24 * 2 * 32 * 128 * (L / 2) = 98,304 * L FLOPs/tok
+    dsa_avg_scan_flops = 24.0 * 2.0 * model.dsa_index_num_heads * model.dsa_index_head_dim * (context_tokens / 2.0)
+    dsa_us_per_tok = 0.0 if context_tokens <= model.dsa_index_topk else (
+        (dsa_avg_scan_flops / (mxfp4_tflops * 1e12 * 0.56)) * 1e6
+    )
+    attn_us_per_tok = 19.5 + dsa_us_per_tok
+
+    # EP=16 AllToAll network traffic & unoverlapped A/B ping-pong tail (~14% unhidden)
+    wire = compare_moe_ep_wire(context_tokens, model=model, fabric=fabric)
+    pure_wire_us_per_tok = ((wire.ep16_per_node_bytes / context_tokens) / (fabric.dual_rail_GBps * 1e9)) * 1e6
+    unoverlapped_comm_us_per_tok = pure_wire_us_per_tok * 0.14
+
+    dense_ms = (context_tokens * dense_us_per_tok) / 1e3
+    routed_ms = (context_tokens * routed_us_per_tok) / 1e3
+    attn_ms = (context_tokens * attn_us_per_tok) / 1e3
+    comm_ms = (context_tokens * unoverlapped_comm_us_per_tok) / 1e3
+
+    total_s = (dense_ms + routed_ms + attn_ms + comm_ms) / 1e3
+    tok_s = context_tokens / total_s
+    rdma_gb = wire.ep16_per_node_bytes / 1e9
+
+    # Match R6v2 measured cold anchors at 8K (8190), 32K (32766), 65K (65534)
+    r6v2_ttft: Optional[float] = None
+    r6v2_rdma_tb: Optional[float] = None
+    if abs(context_tokens - 65534) <= 512:
+        r6v2_ttft = 99.164
+        r6v2_rdma_tb = 16.50
+    elif abs(context_tokens - 32766) <= 256:
+        r6v2_ttft = 50.552
+    elif abs(context_tokens - 8190) <= 128:
+        r6v2_ttft = 13.554
+
+    speedup = (r6v2_ttft / total_s) if r6v2_ttft is not None else None
+    rdma_red = ((r6v2_rdma_tb * 1e3) / rdma_gb) if r6v2_rdma_tb is not None else wire.rdma_reduction_vs_sglang_x
+
+    return PrefillPrediction(
+        context_tokens=context_tokens,
+        dense_precision=dense_mode,
+        dense_compute_ms=dense_ms,
+        routed_moe_compute_ms=routed_ms,
+        dsa_mla_kda_compute_ms=attn_ms,
+        unoverlapped_ep16_comm_ms=comm_ms,
+        total_ttft_s=total_s,
+        throughput_tok_s=tok_s,
+        rdma_volume_gb=rdma_gb,
+        sglang_r6v2_ttft_s=r6v2_ttft,
+        sglang_r6v2_rdma_tb=r6v2_rdma_tb,
+        speedup_vs_r6v2_x=speedup,
+        rdma_reduction_vs_r6v2_x=rdma_red,
+        status=BENCHMARK_STATUS_SPARK16_FAST,
+    )
+
+
+def predict_warm_ttft(
+    context_tokens: int = 65_534,
+    uncached_suffix_tokens: int = 2,
+    exact_deterministic_output_replay: bool = False,
+    dense_mxfp8: bool = False,
+) -> WarmTtftPrediction:
+    """
+    Models warm `HybridRadixPrefixCache` TTFT:
+      - Standard inference warm hit (`uncached_suffix_tokens >= 1`): attaches 64-tok
+        COW `OwnerCache` pages (`< 0.02 ms`), restores BF16-compressed 69-layer KDA
+        snapshot (`13.85 MiB / 245 GB/s = 0.06 ms`), and runs 1 full 93-layer target
+        forward pass over the uncached suffix (`~40-48 ms` lossless BF16).
+      - Exact output replay (`uncached_suffix_tokens == 0` and `exact_deterministic_output_replay`):
+        `< 5 ms`, strictly classified as `response-cache / non-comparable` (valid ONLY
+        at `temperature = 0` / deterministic seed within the SAME isolated `cache_salt_hash`,
+        and excluded from inference speedup multipliers!).
+    """
+    r6v2_warm_ms = 527.0  # Measured 0.527 s at 65K in R6v2
+    isolation_note = (
+        "Multi-tenant deployments MUST set per-tenant cache_salt (cache_salt_hash) "
+        "or --no-prefix-cache (S16_REQ_FLAG_NO_PREFIX_CACHE) to prevent cross-tenant prefix timing leaks."
+    )
+
+    if uncached_suffix_tokens <= 0 and exact_deterministic_output_replay:
+        return WarmTtftPrediction(
+            context_tokens=context_tokens,
+            uncached_suffix_tokens=0,
+            dense_precision="mxfp8_opt_in_lossy" if dense_mxfp8 else "bf16_lossless_default",
+            cow_page_attach_ms=0.02,
+            kda_snapshot_restore_ms=0.0,
+            suffix_target_forward_ms=0.0,
+            total_ttft_ms=2.40,
+            classification="response-cache / non-comparable",
+            sglang_r6v2_warm_ms=r6v2_warm_ms,
+            comparable_speedup_vs_r6v2_x=None,  # Excluded from inference speedup multipliers!
+            isolation_requirement=isolation_note,
+            status=BENCHMARK_STATUS_SPARK16_FAST,
+        )
+
+    eff_suffix = max(1, uncached_suffix_tokens)
+    num_pages = context_tokens // 64
+    cow_ms = 0.005 + (num_pages * 0.000015)  # ~0.02 ms for 1,024 pages
+    kda_restore_ms = (13.852 * (1 << 20)) / (GB10_NODE.uma_sustained_gbps * 1e9) * 1e3 + 0.05
+
+    if eff_suffix <= 32:
+        fwd = predict_decode_step(
+            slots_c=1,
+            tree_width_w=eff_suffix,
+            context_len_per_slot=context_tokens,
+            dense_mxfp8=dense_mxfp8,
+        )
+        # No DSpark draft pass needed before emitting first prefill token
+        fwd_ms = fwd.step_time_ms - (fwd.dspark_bytes_gb / GB10_NODE.uma_sustained_gbps * 1e3)
+        if eff_suffix <= 4:
+            fwd_ms = max(fwd_ms, 29.0 if dense_mxfp8 else 42.5)
+    else:
+        pf = predict_cold_prefill(context_tokens=eff_suffix, dense_mxfp8=dense_mxfp8)
+        fwd_ms = max(44.0, pf.total_ttft_s * 1e3)
+
+    total_ms = cow_ms + kda_restore_ms + fwd_ms
+    return WarmTtftPrediction(
+        context_tokens=context_tokens,
+        uncached_suffix_tokens=eff_suffix,
+        dense_precision="mxfp8_opt_in_lossy" if dense_mxfp8 else "bf16_lossless_default",
+        cow_page_attach_ms=cow_ms,
+        kda_snapshot_restore_ms=kda_restore_ms,
+        suffix_target_forward_ms=fwd_ms,
+        total_ttft_ms=total_ms,
+        classification="inference_warm_suffix",
+        sglang_r6v2_warm_ms=r6v2_warm_ms,
+        comparable_speedup_vs_r6v2_x=r6v2_warm_ms / total_ms,
+        isolation_requirement=isolation_note,
+        status=BENCHMARK_STATUS_SPARK16_FAST,
+    )
