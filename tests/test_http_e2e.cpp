@@ -1,0 +1,1071 @@
+#include "s16_http_server.hpp"
+#include "s16_image.hpp"
+#include "s16_json.hpp"
+#include "s16_sha256.hpp"
+#include "s16_tiktoken.hpp"
+#include "s16_xtml.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+namespace {
+
+int g_tests_run = 0;
+
+#define S16_CHECK(cond)                                                                       \
+    do {                                                                                      \
+        if (!(cond)) {                                                                        \
+            std::fprintf(stderr, "[FAIL] %s:%d: assertion failed: %s\n", __FILE__, __LINE__,  \
+                         #cond);                                                              \
+            std::exit(1);                                                                     \
+        }                                                                                     \
+    } while (0)
+
+#define S16_RUN_TEST(fn)                                  \
+    do {                                                  \
+        ++g_tests_run;                                    \
+        fn();                                             \
+        std::printf("  [PASS] %-56s\n", #fn);             \
+    } while (0)
+
+using namespace s16::front;
+
+/* ============================================================================
+ * 1. Minimal Raw TCP HTTP/1.1 & Chunked SSE Test Client
+ * ============================================================================ */
+
+struct ClientHttpResponse {
+    int         status_code = 0;
+    std::string raw_headers{};
+    std::string body{}; /* De-chunked if Transfer-Encoding: chunked */
+};
+
+int connect_local(uint16_t port) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    S16_CHECK(fd >= 0);
+    struct sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port   = htons(port);
+    S16_CHECK(::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1);
+    S16_CHECK(::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0);
+    return fd;
+}
+
+ClientHttpResponse http_request_raw(
+    uint16_t port,
+    std::string_view method,
+    std::string_view target,
+    std::string_view body = {},
+    std::string_view content_type = "application/json",
+    const std::vector<std::pair<std::string, std::string>>& extra_headers = {})
+{
+    const int fd = connect_local(port);
+
+    std::string req;
+    req.append(method);
+    req.push_back(' ');
+    req.append(target);
+    req.append(" HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
+    if (!body.empty() || method == "POST") {
+        req.append("Content-Type: ");
+        req.append(content_type);
+        req.append("\r\nContent-Length: " + std::to_string(body.size()) + "\r\n");
+    }
+    for (const auto& kv : extra_headers) {
+        req.append(kv.first + ": " + kv.second + "\r\n");
+    }
+    req.append("\r\n");
+    req.append(body);
+
+    size_t sent = 0u;
+    while (sent < req.size()) {
+        const ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, 0);
+        S16_CHECK(n > 0);
+        sent += static_cast<size_t>(n);
+    }
+
+    std::string raw;
+    char buf[8192];
+    while (true) {
+        struct pollfd pfd{};
+        pfd.fd     = fd;
+        pfd.events = POLLIN;
+        const int pr = ::poll(&pfd, 1u, 30000);
+        S16_CHECK(pr > 0);
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        raw.append(buf, static_cast<size_t>(n));
+    }
+    ::close(fd);
+
+    ClientHttpResponse out;
+    const size_t hend = raw.find("\r\n\r\n");
+    S16_CHECK(hend != std::string::npos);
+    out.raw_headers = raw.substr(0u, hend);
+    const std::string raw_body = raw.substr(hend + 4u);
+
+    const size_t sp1 = out.raw_headers.find(' ');
+    S16_CHECK(sp1 != std::string::npos);
+    out.status_code = static_cast<int>(std::strtol(out.raw_headers.c_str() + sp1 + 1u, nullptr, 10));
+
+    std::string lower_hdr = out.raw_headers;
+    for (char& c : lower_hdr) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+
+    if (lower_hdr.find("transfer-encoding: chunked") != std::string::npos) {
+        size_t pos = 0u;
+        while (pos < raw_body.size()) {
+            const size_t crlf = raw_body.find("\r\n", pos);
+            S16_CHECK(crlf != std::string::npos);
+            const std::string hex_sz = raw_body.substr(pos, crlf - pos);
+            const unsigned long csz = std::strtoul(hex_sz.c_str(), nullptr, 16);
+            pos = crlf + 2u;
+            if (csz == 0ul) break;
+            S16_CHECK(pos + csz + 2u <= raw_body.size());
+            out.body.append(raw_body.data() + pos, csz);
+            pos += csz + 2u;
+        }
+    } else {
+        out.body = raw_body;
+    }
+    return out;
+}
+
+struct ParsedSseEvent {
+    std::string event_type{};
+    std::string data{};
+};
+
+std::vector<ParsedSseEvent> parse_sse_stream(std::string_view sse_text) {
+    std::vector<ParsedSseEvent> events;
+    size_t pos = 0u;
+    while (pos < sse_text.size()) {
+        size_t sep = sse_text.find("\n\n", pos);
+        if (sep == std::string_view::npos) sep = sse_text.size();
+        std::string_view block = sse_text.substr(pos, sep - pos);
+        pos = sep + 2u;
+        if (block.empty()) continue;
+
+        ParsedSseEvent ev;
+        size_t lpos = 0u;
+        while (lpos < block.size()) {
+            size_t nl = block.find('\n', lpos);
+            if (nl == std::string_view::npos) nl = block.size();
+            std::string_view line = block.substr(lpos, nl - lpos);
+            lpos = nl + 1u;
+            if (!line.empty() && line.back() == '\r') line.remove_suffix(1u);
+            if (line.substr(0u, 7u) == "event: ") {
+                ev.event_type = std::string(line.substr(7u));
+            } else if (line.substr(0u, 6u) == "data: ") {
+                ev.data = std::string(line.substr(6u));
+            }
+        }
+        if (!ev.data.empty() || !ev.event_type.empty()) {
+            events.push_back(std::move(ev));
+        }
+    }
+    return events;
+}
+
+/* ============================================================================
+ * 2. Scriptable In-Process C ABI v1 Test Double (`s16_engine_s`)
+ * ============================================================================ */
+
+} // namespace
+
+struct s16_engine_s {
+    TiktokenTokenizer tok = TiktokenTokenizer::build_synthetic();
+    std::mutex        mu;
+
+    struct ActiveSlot {
+        uint64_t                 req_id = 0ULL;
+        std::deque<MarkedToken>  planned{};
+        uint32_t                 prompt_len  = 0u;
+        uint32_t                 cached_toks = 0u;
+        uint32_t                 emitted     = 0u;
+        uint32_t                 max_toks    = 256u;
+    };
+
+    std::vector<ActiveSlot>            active;
+    std::vector<std::vector<int32_t>>  submitted_prompts;
+    std::vector<std::string>           registered_grammars;
+    std::vector<s16_image_ref_t>       submitted_images;
+    std::atomic<uint64_t>              cancelled_count{0};
+    std::atomic<uint64_t>              steps_count{0};
+    std::atomic<uint64_t>              emitted_total{0};
+    std::atomic<int>                   worker_steps_before_shutdown{-1};
+
+    /* Next scripted XTML token stream (or default reasoning + response + tool call) */
+    std::deque<std::vector<MarkedToken>> scripted_queue;
+
+    void enqueue_xtml_reply(
+        std::string_view reasoning,
+        std::string_view content,
+        std::string_view tool_name = {},
+        std::string_view str_arg_key = {},
+        std::string_view str_arg_val = {},
+        std::string_view num_arg_key = {},
+        std::string_view num_arg_lit = {})
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        const auto& sp = tok.specials();
+        std::vector<MarkedToken> seq;
+
+        auto ord = [&](std::string_view s) {
+            for (int32_t id : tok.encode_ordinary(s, 1u)) {
+                seq.push_back(MarkedToken{id, 0u});
+            }
+        };
+        auto spec = [&](int32_t id) {
+            seq.push_back(MarkedToken{id, S16_TOK_FLAG_IS_SPECIAL});
+        };
+
+        if (!reasoning.empty()) {
+            ord(reasoning);
+        }
+        spec(sp.xtml_close); ord("think"); spec(sp.xtml_sep);
+        spec(sp.xtml_open);  ord("response"); spec(sp.xtml_sep);
+        if (!content.empty()) {
+            ord(content);
+        }
+        spec(sp.xtml_close); ord("response"); spec(sp.xtml_sep);
+
+        if (!tool_name.empty()) {
+            spec(sp.xtml_open); ord("tools"); spec(sp.xtml_sep);
+            spec(sp.xtml_open);
+            ord("call tool=\"" + escape_xtml_attr(tool_name) + "\" index=\"1\"");
+            spec(sp.xtml_sep);
+
+            if (!str_arg_key.empty()) {
+                spec(sp.xtml_open);
+                ord("argument key=\"" + escape_xtml_attr(str_arg_key) + "\" type=\"string\"");
+                spec(sp.xtml_sep);
+                ord(str_arg_val);
+                spec(sp.xtml_close); ord("argument"); spec(sp.xtml_sep);
+            }
+            if (!num_arg_key.empty()) {
+                spec(sp.xtml_open);
+                ord("argument key=\"" + escape_xtml_attr(num_arg_key) + "\" type=\"number\"");
+                spec(sp.xtml_sep);
+                ord(num_arg_lit);
+                spec(sp.xtml_close); ord("argument"); spec(sp.xtml_sep);
+            }
+
+            spec(sp.xtml_close); ord("call"); spec(sp.xtml_sep);
+            spec(sp.xtml_close); ord("tools"); spec(sp.xtml_sep);
+        }
+
+        spec(sp.xtml_close); ord("message"); spec(sp.xtml_sep);
+        spec(sp.eos);
+        scripted_queue.push_back(std::move(seq));
+    }
+};
+
+namespace {
+
+uint32_t mock_abi_version() { return S16_ABI_VERSION; }
+const char* mock_status_str(s16_status_t st) {
+    return (st == S16_OK) ? "S16_OK" : "S16_ERR";
+}
+s16_status_t mock_create(const s16_init_cfg_t*, s16_engine_t** out) {
+    *out = new s16_engine_s();
+    return S16_OK;
+}
+void mock_destroy(s16_engine_t* e) { delete e; }
+
+s16_status_t mock_info(const s16_engine_t*, s16_engine_info_t* out) {
+    std::memset(out, 0, sizeof(*out));
+    out->abi_version   = S16_ABI_VERSION;
+    out->world_size    = 16u;
+    out->rank          = 0u;
+    out->ep_size       = 16u;
+    out->moe_tp_size   = 1u;
+    out->num_layers    = 93u;
+    out->hidden_size   = 7168u;
+    out->vocab_size    = S16_K31_VOCAB_SIZE;
+    out->max_model_len = S16_K31_MAX_POSITION_EMBEDDINGS;
+    out->kv_pool_tokens= S16_K31_VERIFIED_KV_POOL_TOKENS;
+    out->max_slots     = 64u;
+    out->max_tree_nodes= 24u;
+    out->capabilities  = S16_CAP_SIM_FABRIC | S16_CAP_OWNER_CACHE_8 |
+                         S16_CAP_DELTA_LOG_KDA | S16_CAP_DSPARK_TREE |
+                         S16_CAP_RADIX_KDA_SNAP | S16_CAP_MOONVIT3D |
+                         S16_CAP_JSON_GRAMMAR;
+    std::snprintf(out->model_id, sizeof(out->model_id), "kimi_k31_pro");
+    return S16_OK;
+}
+
+s16_status_t mock_submit_mm(
+    s16_engine_t* e,
+    const int32_t* token_ids,
+    uint32_t num_tokens,
+    const s16_image_ref_t* images,
+    uint32_t num_images,
+    const s16_submit_opts_t* opts)
+{
+    std::lock_guard<std::mutex> lk(e->mu);
+    std::vector<int32_t> prompt(token_ids, token_ids + num_tokens);
+
+    /* Simulate Longest-Common-Prefix cache hit against prior submitted prompts */
+    uint32_t best_lcp = 0u;
+    for (const auto& prev : e->submitted_prompts) {
+        uint32_t lcp = 0u;
+        const size_t lim = std::min(prev.size(), prompt.size());
+        while (lcp < lim && prev[lcp] == prompt[lcp]) ++lcp;
+        if (lcp > best_lcp) best_lcp = lcp;
+    }
+    e->submitted_prompts.push_back(prompt);
+
+    for (uint32_t i = 0u; i < num_images; ++i) {
+        e->submitted_images.push_back(images[i]);
+    }
+
+    s16_engine_s::ActiveSlot slot{};
+    slot.req_id      = opts->request_id;
+    slot.prompt_len  = num_tokens;
+    slot.cached_toks = best_lcp;
+    slot.max_toks    = (opts->max_new_tokens > 0u) ? opts->max_new_tokens : 256u;
+
+    if (!e->scripted_queue.empty()) {
+        auto vec = std::move(e->scripted_queue.front());
+        e->scripted_queue.pop_front();
+        for (const auto& mt : vec) slot.planned.push_back(mt);
+    } else {
+        const auto& sp = e->tok.specials();
+        if ((opts->req_flags & S16_REQ_FLAG_THINKING_ON) != 0u) {
+            for (int32_t id : e->tok.encode_ordinary("quick thought", 1u)) {
+                slot.planned.push_back(MarkedToken{id, 0u});
+            }
+            slot.planned.push_back(MarkedToken{sp.xtml_close, S16_TOK_FLAG_IS_SPECIAL});
+            for (int32_t id : e->tok.encode_ordinary("think", 1u)) {
+                slot.planned.push_back(MarkedToken{id, 0u});
+            }
+            slot.planned.push_back(MarkedToken{sp.xtml_sep, S16_TOK_FLAG_IS_SPECIAL});
+            slot.planned.push_back(MarkedToken{sp.xtml_open, S16_TOK_FLAG_IS_SPECIAL});
+            for (int32_t id : e->tok.encode_ordinary("response", 1u)) {
+                slot.planned.push_back(MarkedToken{id, 0u});
+            }
+            slot.planned.push_back(MarkedToken{sp.xtml_sep, S16_TOK_FLAG_IS_SPECIAL});
+        }
+        for (int32_t id : e->tok.encode_ordinary("ok from spark16", 1u)) {
+            slot.planned.push_back(MarkedToken{id, 0u});
+        }
+        slot.planned.push_back(MarkedToken{sp.xtml_close, S16_TOK_FLAG_IS_SPECIAL});
+        for (int32_t id : e->tok.encode_ordinary("response", 1u)) {
+            slot.planned.push_back(MarkedToken{id, 0u});
+        }
+        slot.planned.push_back(MarkedToken{sp.xtml_sep, S16_TOK_FLAG_IS_SPECIAL});
+        slot.planned.push_back(MarkedToken{sp.eos, S16_TOK_FLAG_IS_SPECIAL});
+    }
+
+    e->active.push_back(std::move(slot));
+    return S16_OK;
+}
+
+s16_status_t mock_submit(
+    s16_engine_t* e,
+    const int32_t* token_ids,
+    uint32_t num_tokens,
+    const s16_submit_opts_t* opts)
+{
+    return mock_submit_mm(e, token_ids, num_tokens, nullptr, 0u, opts);
+}
+
+s16_status_t mock_step(
+    s16_engine_t* e,
+    s16_step_token_t* out_tokens,
+    uint32_t max_out_tokens,
+    uint32_t* out_num_tokens)
+{
+    const int rem = e->worker_steps_before_shutdown.load();
+    if (rem >= 0) {
+        if (rem == 0) return S16_ERR_NOT_FOUND; /* Simulated CMD_SHUTDOWN */
+        e->worker_steps_before_shutdown.fetch_sub(1);
+        if (out_num_tokens) *out_num_tokens = 0u;
+        return S16_OK;
+    }
+
+    std::this_thread::sleep_for(std::chrono::microseconds(400));
+    std::lock_guard<std::mutex> lk(e->mu);
+    e->steps_count.fetch_add(1ULL);
+
+    uint32_t written = 0u;
+    for (size_t si = 0u; si < e->active.size() && written < max_out_tokens;) {
+        auto& sl = e->active[si];
+        /* Emit up to 3 speculative tree-accepted tokens per step! */
+        uint16_t burst = 0u;
+        bool finished = false;
+        while (!sl.planned.empty() && burst < 3u && written < max_out_tokens) {
+            const MarkedToken mt = sl.planned.front();
+            sl.planned.pop_front();
+            ++sl.emitted;
+            ++burst;
+
+            s16_step_token_t st{};
+            st.request_id           = sl.req_id;
+            st.slot                 = static_cast<int32_t>(si);
+            st.seq_pos              = static_cast<int32_t>(sl.prompt_len + sl.emitted - 1u);
+            st.token_id             = mt.token_id;
+            st.token_flags          = mt.token_flags | S16_TOK_FLAG_SPEC_ACCEPTED;
+            st.draft_tree_size      = 8u;
+            st.accepted_in_step     = burst;
+            st.prompt_tokens        = sl.prompt_len;
+            st.cached_prefix_tokens = sl.cached_toks;
+
+            if (mt.is_genuine_special() && mt.token_id == S16_TOK_EOS) {
+                st.token_flags |= S16_TOK_FLAG_FINISHED_EOS;
+                finished = true;
+            } else if (sl.emitted >= sl.max_toks || sl.planned.empty()) {
+                st.token_flags |= S16_TOK_FLAG_FINISHED_LENGTH;
+                finished = true;
+            }
+
+            out_tokens[written++] = st;
+            e->emitted_total.fetch_add(1ULL);
+            if (finished) break;
+        }
+        if (finished) {
+            e->active.erase(e->active.begin() + static_cast<std::ptrdiff_t>(si));
+        } else {
+            ++si;
+        }
+    }
+
+    if (out_num_tokens) *out_num_tokens = written;
+    return S16_OK;
+}
+
+s16_status_t mock_idle_tick(s16_engine_t*, uint32_t) { return S16_OK; }
+
+s16_status_t mock_cancel(s16_engine_t* e, uint64_t req_id) {
+    std::lock_guard<std::mutex> lk(e->mu);
+    for (auto it = e->active.begin(); it != e->active.end(); ++it) {
+        if (it->req_id == req_id) {
+            e->active.erase(it);
+            e->cancelled_count.fetch_add(1ULL);
+            return S16_OK;
+        }
+    }
+    return S16_ERR_NOT_FOUND;
+}
+
+s16_status_t mock_metrics(const s16_engine_t* e, s16_metrics_t* out) {
+    std::memset(out, 0, sizeof(*out));
+    out->steps_total          = e->steps_count.load();
+    out->emitted_tokens_total = e->emitted_total.load();
+    out->mean_accept_len      = 3.0f;
+    out->max_vrm_acpitz_c     = 72.5f;
+    return S16_OK;
+}
+
+s16_status_t mock_set_pace(s16_engine_t*, uint64_t) { return S16_OK; }
+
+s16_status_t mock_set_grammar(
+    s16_engine_t* e,
+    uint64_t,
+    const char* schema_utf8,
+    uint32_t schema_len)
+{
+    std::lock_guard<std::mutex> lk(e->mu);
+    e->registered_grammars.emplace_back(schema_utf8, schema_len);
+    return S16_OK;
+}
+
+s16_api_table_t make_mock_api_table() {
+    s16_api_table_t t{};
+    t.abi_version              = &mock_abi_version;
+    t.status_str               = &mock_status_str;
+    t.engine_create            = &mock_create;
+    t.engine_destroy           = &mock_destroy;
+    t.engine_info              = &mock_info;
+    t.engine_submit            = &mock_submit;
+    t.engine_submit_multimodal = &mock_submit_mm;
+    t.engine_step              = &mock_step;
+    t.engine_idle_tick         = &mock_idle_tick;
+    t.engine_cancel            = &mock_cancel;
+    t.engine_metrics           = &mock_metrics;
+    t.set_pace_deadline_us     = &mock_set_pace;
+    t.set_request_grammar      = &mock_set_grammar;
+    return t;
+}
+
+/* ============================================================================
+ * 3. Part A: In-Process ABI Double Live TCP HTTP/1.1 & SSE End-to-End Tests
+ * ============================================================================ */
+
+void test_remote_bind_guardrail_and_worker_mode() {
+    const s16_api_table_t api = make_mock_api_table();
+    s16_engine_s eng;
+
+    /* 1. Attempting 0.0.0.0 without allow_remote_bind MUST fail closed! */
+    HttpServerConfig bad_cfg{};
+    bad_cfg.host              = "0.0.0.0";
+    bad_cfg.port              = 0u;
+    bad_cfg.allow_remote_bind = false;
+
+    HttpServer bad_srv(api, &eng, bad_cfg);
+    std::string err;
+    S16_CHECK(!bad_srv.start(&err));
+    S16_CHECK(err.find("--allow-remote-bind") != std::string::npos);
+
+    /* 2. Worker lockstep loop opens ZERO ports and exits cleanly on CMD_SHUTDOWN */
+    eng.worker_steps_before_shutdown.store(5);
+    const int wrc = run_worker_lockstep_loop(api, &eng, nullptr);
+    S16_CHECK(wrc == 0);
+    S16_CHECK(eng.worker_steps_before_shutdown.load() == 0);
+}
+
+void test_openai_chat_sync_sse_lru_grammar_and_vision() {
+    const s16_api_table_t api = make_mock_api_table();
+    s16_engine_s eng;
+
+    HttpServerConfig cfg{};
+    cfg.host              = "127.0.0.1";
+    cfg.port              = 0u; /* Ephemeral OS port */
+    cfg.http_threads      = 6u;
+    cfg.smooth_sse_pacing = true;
+
+    HttpServer srv(api, &eng, cfg);
+    std::string err;
+    S16_CHECK(srv.start(&err));
+    const uint16_t port = srv.bound_port();
+    S16_CHECK(port > 0u);
+
+    /* 1. GET /health & GET /v1/models */
+    const auto h_res = http_request_raw(port, "GET", "/health");
+    S16_CHECK(h_res.status_code == 200);
+    JsonValue hj;
+    S16_CHECK(JsonValue::parse(h_res.body, hj));
+    S16_CHECK(hj.get_or_null("status").as_string() == "ok");
+    S16_CHECK(hj.get_or_null("world_size").as_int64() == 16);
+
+    const auto m_res = http_request_raw(port, "GET", "/v1/models");
+    S16_CHECK(m_res.status_code == 200);
+    JsonValue mj;
+    S16_CHECK(JsonValue::parse(m_res.body, mj));
+    S16_CHECK(mj.get_or_null("data").as_array()[0].get_or_null("id").as_string() == "kimi_k31_pro");
+
+    /* 2. Turn 1: Streaming SSE `/v1/chat/completions` with reasoning + reply + tool_calls */
+    eng.enqueue_xtml_reply(
+        "Need to query weather API for Tokyo.",
+        "Checking Tokyo weather now.",
+        "get_weather",
+        "city", "Tokyo \"JP\"",
+        "days", "3");
+
+    const std::string req1_body = R"({
+        "model": "kimi_k31_pro",
+        "stream": true,
+        "stream_options": {"include_usage": true},
+        "reasoning_effort": "high",
+        "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
+        "messages": [{"role": "user", "content": "Weather in Tokyo?"}]
+    })";
+
+    const auto sse_res = http_request_raw(port, "POST", "/v1/chat/completions", req1_body);
+    S16_CHECK(sse_res.status_code == 200);
+    const auto events = parse_sse_stream(sse_res.body);
+    S16_CHECK(events.size() >= 4u);
+    S16_CHECK(events.back().data == "[DONE]");
+
+    std::string sse_reasoning;
+    std::string sse_content;
+    std::string sse_tool_name;
+    std::string sse_tool_id;
+    std::string sse_tool_args;
+    std::string sse_finish;
+    int64_t     sse_prompt_toks = -1;
+
+    for (const auto& ev : events) {
+        if (ev.data == "[DONE]") break;
+        JsonValue chunk;
+        S16_CHECK(JsonValue::parse(ev.data, chunk));
+        const auto& choices = chunk.get_or_null("choices").as_array();
+        if (!choices.empty()) {
+            const JsonValue& ch0 = choices[0];
+            if (ch0.get_or_null("finish_reason").is_string()) {
+                sse_finish = ch0.get_or_null("finish_reason").as_string();
+            }
+            const JsonValue& delta = ch0.get_or_null("delta");
+            sse_reasoning += delta.get_or_null("reasoning_content").as_string();
+            sse_content   += delta.get_or_null("content").as_string();
+            const auto& tcs = delta.get_or_null("tool_calls").as_array();
+            for (const auto& tc : tcs) {
+                if (tc.get_or_null("id").is_string()) sse_tool_id = tc.get_or_null("id").as_string();
+                const JsonValue& fn = tc.get_or_null("function");
+                if (fn.get_or_null("name").is_string()) {
+                    sse_tool_name = fn.get_or_null("name").as_string();
+                }
+                sse_tool_args += fn.get_or_null("arguments").as_string();
+            }
+        }
+        if (chunk.contains("usage") && chunk.get_or_null("usage").is_object()) {
+            sse_prompt_toks = chunk.get_or_null("usage").get_or_null("prompt_tokens").as_int64();
+        }
+    }
+
+    S16_CHECK(sse_reasoning == "Need to query weather API for Tokyo.");
+    S16_CHECK(sse_content   == "Checking Tokyo weather now.");
+    S16_CHECK(sse_tool_name == "get_weather");
+    S16_CHECK(sse_finish    == "tool_calls");
+    S16_CHECK(sse_prompt_toks > 0);
+
+    /* Verify prompt_tokens == submitted_len - 3 (exact 3-token generation prompt stub subtracted!) */
+    {
+        std::lock_guard<std::mutex> lk(eng.mu);
+        S16_CHECK(eng.submitted_prompts.size() == 1u);
+        S16_CHECK(static_cast<size_t>(sse_prompt_toks) + 3u == eng.submitted_prompts[0].size());
+    }
+
+    JsonValue parsed_targs;
+    S16_CHECK(JsonValue::parse(sse_tool_args, parsed_targs));
+    S16_CHECK(parsed_targs.get_or_null("city").as_string() == "Tokyo \"JP\"");
+    S16_CHECK(parsed_targs.get_or_null("days").as_int64() == 3);
+
+    /* 3. Turn 2 (Sync): Client strips `reasoning_content` when sending tool result!
+     *    Verify SHA-256 <think> LRU transparently re-attaches Turn-1 reasoning AND hits prefix cache! */
+    eng.enqueue_xtml_reply("Synthesizing 3-day forecast.", "Sunny and 22C in Tokyo!");
+
+    JsonValue turn2_req = JsonValue::make_object();
+    turn2_req.set("model", "kimi_k31_pro");
+    turn2_req.set("stream", false);
+    turn2_req.set("reasoning_effort", "high");
+    JsonValue t1_tools;
+    S16_CHECK(JsonValue::parse(
+        R"([{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}}])",
+        t1_tools));
+    turn2_req.set("tools", t1_tools);
+
+    JsonValue m0 = JsonValue::make_object();
+    m0.set("role", "user");
+    m0.set("content", "Weather in Tokyo?");
+
+    JsonValue m1 = JsonValue::make_object();
+    m1.set("role", "assistant");
+    m1.set("content", sse_content);
+    /* Deliberately OMIT `reasoning_content`! */
+    JsonValue fn_obj = JsonValue::make_object();
+    fn_obj.set("name", sse_tool_name);
+    fn_obj.set("arguments", sse_tool_args);
+    JsonValue tc_item = JsonValue::make_object();
+    tc_item.set("id", sse_tool_id);
+    tc_item.set("type", "function");
+    tc_item.set("function", std::move(fn_obj));
+    m1.set("tool_calls", JsonValue::Array{std::move(tc_item)});
+
+    JsonValue m2 = JsonValue::make_object();
+    m2.set("role", "tool");
+    m2.set("tool_call_id", sse_tool_id);
+    m2.set("content", "{\"temp_c\": 22, \"sky\": \"sunny\"}");
+
+    turn2_req.set("messages", JsonValue::Array{std::move(m0), std::move(m1), std::move(m2)});
+
+    const auto sync_res =
+        http_request_raw(port, "POST", "/v1/chat/completions", turn2_req.dump_compact());
+    S16_CHECK(sync_res.status_code == 200);
+    JsonValue sync_j;
+    S16_CHECK(JsonValue::parse(sync_res.body, sync_j));
+    const JsonValue& msg2 =
+        sync_j.get_or_null("choices").as_array()[0].get_or_null("message");
+    S16_CHECK(msg2.get_or_null("reasoning_content").as_string() == "Synthesizing 3-day forecast.");
+    S16_CHECK(msg2.get_or_null("content").as_string() == "Sunny and 22C in Tokyo!");
+    S16_CHECK(sync_j.get_or_null("usage")
+                    .get_or_null("prompt_tokens_details")
+                    .get_or_null("cached_tokens").as_int64() > 20);
+    S16_CHECK(srv.think_cache().hits() >= 1ULL);
+
+    /* Verify Turn 2's submitted tokens literally contain the restored Turn-1 <think> text! */
+    {
+        std::lock_guard<std::mutex> lk(eng.mu);
+        S16_CHECK(eng.submitted_prompts.size() == 2u);
+        const std::string decoded_t2 = srv.tokenizer().decode(eng.submitted_prompts[1]);
+        S16_CHECK(decoded_t2.find("<|open|>think<|sep|>Need to query weather API for Tokyo.<|close|>think<|sep|>")
+                  != std::string::npos);
+    }
+
+    /* 4. JSON Schema (`response_format`) + Multimodal PNG (`image_url`) submission */
+    DecodedImage tiny_img;
+    tiny_img.width  = 28u;
+    tiny_img.height = 28u;
+    tiny_img.rgb_hwc.assign(28u * 28u * 3u, 128u);
+    const auto png_vec = encode_rgb_to_png(tiny_img);
+    const std::string png_uri =
+        "data:image/png;base64," + base64_encode(png_vec.data(), png_vec.size());
+
+    eng.enqueue_xtml_reply("Analyzing 28x28 patch.", R"({"label":"gray_square"})");
+
+    const std::string mm_body =
+        R"({"model":"kimi_k31_pro","response_format":{"type":"json_schema","json_schema":{"schema":{"type":"object","properties":{"label":{"type":"string"}},"required":["label"],"additionalProperties":false}}},"messages":[{"role":"user","content":[{"type":"text","text":"Classify:"},{"type":"image_url","image_url":{"url":")" +
+        png_uri + R"("}}]}]})";
+
+    const auto mm_res = http_request_raw(port, "POST", "/v1/chat/completions", mm_body);
+    S16_CHECK(mm_res.status_code == 200);
+    {
+        std::lock_guard<std::mutex> lk(eng.mu);
+        S16_CHECK(eng.registered_grammars.size() == 1u);
+        S16_CHECK(eng.submitted_images.size() == 1u);
+        S16_CHECK(eng.submitted_images[0].width == 28u &&
+                  eng.submitted_images[0].height == 28u &&
+                  eng.submitted_images[0].num_media_pad_tokens == 1u);
+    }
+
+    /* 5. GET /metrics (Prometheus + JSON) */
+    const auto prom_res = http_request_raw(port, "GET", "/metrics");
+    S16_CHECK(prom_res.status_code == 200);
+    S16_CHECK(prom_res.body.find("s16_think_lru_hits_total 1") != std::string::npos);
+    S16_CHECK(prom_res.body.find("s16_grammar_requests_total 1") != std::string::npos);
+
+    const auto mjson_res = http_request_raw(port, "GET", "/metrics?format=json");
+    S16_CHECK(mjson_res.status_code == 200);
+    JsonValue met_j;
+    S16_CHECK(JsonValue::parse(mjson_res.body, met_j));
+    S16_CHECK(met_j.get_or_null("think_lru_hits_total").as_int64() == 1);
+
+    srv.stop();
+}
+
+void test_openai_responses_and_anthropic_messages_e2e() {
+    const s16_api_table_t api = make_mock_api_table();
+    s16_engine_s eng;
+
+    HttpServerConfig cfg{};
+    cfg.host = "127.0.0.1";
+    cfg.port = 0u;
+    HttpServer srv(api, &eng, cfg);
+    S16_CHECK(srv.start());
+    const uint16_t port = srv.bound_port();
+
+    /* 1. OpenAI Responses API Turn 1 + `previous_response_id` Turn 2 SSE + GET + DELETE */
+    eng.enqueue_xtml_reply("Remembering code 7391.", "Stored secret code 7391.");
+    const auto r1 = http_request_raw(
+        port, "POST", "/v1/responses",
+        R"({"model":"kimi_k31_pro","instructions":"Be concise.","input":"Remember 7391"})");
+    S16_CHECK(r1.status_code == 200);
+    JsonValue r1j;
+    S16_CHECK(JsonValue::parse(r1.body, r1j));
+    const std::string resp1_id = r1j.get_or_null("id").as_string();
+    S16_CHECK(!resp1_id.empty());
+    S16_CHECK(r1j.get_or_null("output_text").as_string() == "Stored secret code 7391.");
+
+    const auto r1_get = http_request_raw(port, "GET", "/v1/responses/" + resp1_id);
+    S16_CHECK(r1_get.status_code == 200);
+
+    eng.enqueue_xtml_reply("Recalling from Turn 1.", "The code was 7391.");
+    const std::string r2_body =
+        R"({"model":"kimi_k31_pro","stream":true,"previous_response_id":")" + resp1_id +
+        R"(","input":"What was the code?"})";
+    const auto r2_sse = http_request_raw(port, "POST", "/v1/responses", r2_body);
+    S16_CHECK(r2_sse.status_code == 200);
+    const auto r2_evs = parse_sse_stream(r2_sse.body);
+    bool saw_created = false, saw_completed = false;
+    std::string r2_stream_txt;
+    for (const auto& ev : r2_evs) {
+        if (ev.event_type == "response.created") saw_created = true;
+        if (ev.event_type == "response.output_text.delta") {
+            JsonValue dj;
+            S16_CHECK(JsonValue::parse(ev.data, dj));
+            r2_stream_txt += dj.get_or_null("delta").as_string();
+        }
+        if (ev.event_type == "response.completed") saw_completed = true;
+    }
+    S16_CHECK(saw_created && saw_completed);
+    S16_CHECK(r2_stream_txt == "The code was 7391.");
+
+    const auto r1_del = http_request_raw(port, "DELETE", "/v1/responses/" + resp1_id);
+    S16_CHECK(r1_del.status_code == 200);
+    const auto r1_gone = http_request_raw(port, "GET", "/v1/responses/" + resp1_id);
+    S16_CHECK(r1_gone.status_code == 404);
+
+    /* 2. Anthropic `/v1/messages` & `/v1/messages/count_tokens` (Claude Code SSE protocol!) */
+    const std::string anth_req = R"({
+        "model": "kimi_k31_pro",
+        "max_tokens": 512,
+        "stream": true,
+        "system": [{"type": "text", "text": "You are Claude Code powered by spark16-fast."}],
+        "thinking": {"type": "enabled", "budget_tokens": 16000},
+        "tools": [{"name": "bash", "description": "Run shell", "input_schema": {"type": "object", "properties": {"cmd": {"type": "string"}}}}],
+        "messages": [
+            {"role": "user", "content": "List files"},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "Run ls and pwd."},
+                {"type": "tool_use", "id": "toolu_1", "name": "bash", "input": {"cmd": "ls"}},
+                {"type": "tool_use", "id": "toolu_2", "name": "bash", "input": {"cmd": "pwd"}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_2", "content": "/workspace"},
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "Makefile"},
+                {"type": "text", "text": "Now run tests"}
+            ]}
+        ]
+    })";
+
+    const auto cnt_res = http_request_raw(port, "POST", "/v1/messages/count_tokens", anth_req);
+    S16_CHECK(cnt_res.status_code == 200);
+    JsonValue cnt_j;
+    S16_CHECK(JsonValue::parse(cnt_res.body, cnt_j));
+    S16_CHECK(cnt_j.get_or_null("input_tokens").as_int64() > 20);
+
+    eng.enqueue_xtml_reply(
+        "Executing make test-all.",
+        "Running test suite.",
+        "bash",
+        "cmd", "make test-all");
+
+    const auto anth_sse = http_request_raw(port, "POST", "/v1/messages", anth_req);
+    S16_CHECK(anth_sse.status_code == 200);
+    const auto a_evs = parse_sse_stream(anth_sse.body);
+
+    std::string a_thinking, a_text, a_tool_json, a_stop_reason;
+    bool saw_msg_start = false, saw_sig = false, saw_msg_stop = false;
+    for (const auto& ev : a_evs) {
+        JsonValue j;
+        S16_CHECK(JsonValue::parse(ev.data, j));
+        if (ev.event_type == "message_start") saw_msg_start = true;
+        if (ev.event_type == "message_stop")  saw_msg_stop  = true;
+        if (ev.event_type == "content_block_delta") {
+            const JsonValue& d = j.get_or_null("delta");
+            const std::string dt = d.get_or_null("type").as_string();
+            if (dt == "thinking_delta")   a_thinking  += d.get_or_null("thinking").as_string();
+            if (dt == "signature_delta")  saw_sig      = true;
+            if (dt == "text_delta")       a_text      += d.get_or_null("text").as_string();
+            if (dt == "input_json_delta") a_tool_json += d.get_or_null("partial_json").as_string();
+        }
+        if (ev.event_type == "message_delta") {
+            a_stop_reason = j.get_or_null("delta").get_or_null("stop_reason").as_string();
+        }
+    }
+
+    S16_CHECK(saw_msg_start && saw_sig && saw_msg_stop);
+    S16_CHECK(a_thinking    == "Executing make test-all.");
+    S16_CHECK(a_text        == "Running test suite.");
+    S16_CHECK(a_stop_reason == "tool_use");
+    JsonValue parsed_cmd;
+    S16_CHECK(JsonValue::parse(a_tool_json, parsed_cmd));
+    S16_CHECK(parsed_cmd.get_or_null("cmd").as_string() == "make test-all");
+
+    /* 3. Concurrent multi-client stress (8 parallel threads) */
+    std::vector<std::thread> clients;
+    std::atomic<int> ok_clients{0};
+    for (int c = 0; c < 8; ++c) {
+        clients.emplace_back([&, c]() {
+            const std::string b =
+                R"({"model":"kimi_k31_pro","stream":true,"messages":[{"role":"user","content":"concurrent )" +
+                std::to_string(c) + R"("}]})";
+            const auto r = http_request_raw(port, "POST", "/v1/chat/completions", b);
+            if (r.status_code == 200 && r.body.find("[DONE]") != std::string::npos) {
+                ok_clients.fetch_add(1);
+            }
+        });
+    }
+    for (auto& th : clients) th.join();
+    S16_CHECK(ok_clients.load() == 8);
+
+    srv.stop();
+}
+
+/* ============================================================================
+ * 4. Part B: Live `dlopen("build/libs16_cpu.{dylib,so}")` 16-Rank Cluster E2E!
+ * ============================================================================ */
+
+std::string find_cpu_engine_shlib() {
+    if (const char* env_p = std::getenv("S16_E2E_CPU_LIB"); env_p && env_p[0] != '\0') {
+        if (::access(env_p, R_OK) == 0) return std::string(env_p);
+    }
+#if defined(__APPLE__)
+    static constexpr const char* kPaths[] = {
+        "build/libs16_cpu.dylib",
+        "./libs16_cpu.dylib"
+    };
+#else
+    static constexpr const char* kPaths[] = {
+        "build/libs16_cpu.so",
+        "./libs16_cpu.so"
+    };
+#endif
+    for (const char* p : kPaths) {
+        if (::access(p, R_OK) == 0) return std::string(p);
+    }
+    return {};
+}
+
+void test_live_dlopen_16rank_cluster_http_sse_e2e() {
+    const std::string shlib_path = find_cpu_engine_shlib();
+    if (shlib_path.empty()) {
+        std::printf("    [INFO] libs16_cpu shared library not built yet; skipping dlopen 16-rank E2E.\n");
+        return;
+    }
+
+    EngineLibraryLoader loader;
+    std::string err;
+    S16_CHECK(loader.load(shlib_path, &err));
+
+    /* Boot a REAL 16-rank simulated Kimi K3.1 Pro (`micro_16rank`) cluster over SimulatedK2K8Fabric! */
+    s16_init_cfg_t init_cfg{};
+    init_cfg.abi_version          = S16_ABI_VERSION;
+    init_cfg.struct_size          = sizeof(s16_init_cfg_t);
+    init_cfg.rank                 = 0u;
+    init_cfg.world_size           = 16u;
+    init_cfg.ep_size              = 16u;
+    init_cfg.moe_tp_size          = 1u;
+    init_cfg.max_slots            = 16u;
+    init_cfg.max_model_len        = 1024u;
+    init_cfg.kv_pool_tokens       = 1024u;
+    init_cfg.max_tree_nodes       = 8u;
+    init_cfg.prefill_chunk_tokens = 256u;
+    init_cfg.init_flags           = S16_INIT_FLAG_SIM_FABRIC |
+                                    S16_INIT_FLAG_CPU_BACKEND |
+                                    S16_INIT_FLAG_MICRO_16RANK |
+                                    S16_INIT_FLAG_DSPARK |
+                                    S16_INIT_FLAG_VISION |
+                                    S16_INIT_FLAG_VRM_PACE;
+    init_cfg.vrm_pace_hold_c      = 81.5f;
+    init_cfg.gpc_clock_cap_mhz    = 2200u;
+
+    s16_engine_t* engine = nullptr;
+    const s16_status_t cst = loader.api().engine_create(&init_cfg, &engine);
+    S16_CHECK(cst == S16_OK && engine != nullptr);
+
+    HttpServerConfig hcfg{};
+    hcfg.host              = "127.0.0.1";
+    hcfg.port              = 0u;
+    hcfg.http_threads      = 4u;
+    hcfg.smooth_sse_pacing = false;
+
+    {
+        HttpServer srv(loader.api(), engine, hcfg);
+        S16_CHECK(srv.start(&err));
+        const uint16_t port = srv.bound_port();
+        S16_CHECK(port > 0u);
+        S16_CHECK(srv.engine_info().world_size == 16u);
+        S16_CHECK(srv.engine_info().vocab_size == 512u);
+
+        /* 1. GET /health & /v1/models on live 16-rank cluster */
+        const auto health = http_request_raw(port, "GET", "/health");
+        S16_CHECK(health.status_code == 200);
+        JsonValue hj;
+        S16_CHECK(JsonValue::parse(health.body, hj));
+        S16_CHECK(hj.get_or_null("status").as_string() == "ok");
+        S16_CHECK(hj.get_or_null("world_size").as_int64() == 16);
+
+        /* 2. Live OpenAI `/v1/chat/completions` SSE streaming across all 16 simulated Sparks! */
+        const std::string chat_sse_req = R"({
+            "model": "micro_16rank",
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "max_tokens": 6,
+            "temperature": 0.0,
+            "chat_template_kwargs": {"thinking": false},
+            "messages": [{"role": "user", "content": "Hello 16-Spark cluster!"}]
+        })";
+        const auto chat_sse = http_request_raw(port, "POST", "/v1/chat/completions", chat_sse_req);
+        S16_CHECK(chat_sse.status_code == 200);
+        const auto evs = parse_sse_stream(chat_sse.body);
+        S16_CHECK(evs.size() >= 3u && evs.back().data == "[DONE]");
+
+        int64_t completion_toks = 0;
+        for (const auto& ev : evs) {
+            if (ev.data == "[DONE]") break;
+            JsonValue cj;
+            S16_CHECK(JsonValue::parse(ev.data, cj));
+            if (cj.contains("usage") && cj.get_or_null("usage").is_object()) {
+                completion_toks = cj.get_or_null("usage").get_or_null("completion_tokens").as_int64();
+            }
+        }
+        S16_CHECK(completion_toks >= 1 && completion_toks <= 6);
+
+        /* 3. Warm Prefix Cache Hit on Turn 2 over the 16-rank HybridRadixPrefixCache! */
+        /* Send >64 tokens (`OwnerCachePage64` boundary!) on Turn 1, then extend on Turn 2 */
+        const std::string long_sys(220u, 'A');
+        const std::string warm_req1 =
+            R"({"model":"micro_16rank","stream":false,"max_tokens":3,"temperature":0.0,"chat_template_kwargs":{"thinking":false},"messages":[{"role":"system","content":")" +
+            long_sys + R"("},{"role":"user","content":"Turn 1 query"}]})";
+        const auto w1_res = http_request_raw(port, "POST", "/v1/chat/completions", warm_req1);
+        S16_CHECK(w1_res.status_code == 200);
+
+        const std::string warm_req2 =
+            R"({"model":"micro_16rank","stream":false,"max_tokens":3,"temperature":0.0,"chat_template_kwargs":{"thinking":false},"messages":[{"role":"system","content":")" +
+            long_sys + R"("},{"role":"user","content":"Turn 2 extended follow-up"}]})";
+        const auto w2_res = http_request_raw(port, "POST", "/v1/chat/completions", warm_req2);
+        S16_CHECK(w2_res.status_code == 200);
+
+        /* 4. Live OpenAI `/v1/responses` + Anthropic `/v1/messages` SSE over 16-rank engine */
+        const auto resp_api = http_request_raw(
+            port, "POST", "/v1/responses",
+            R"({"model":"micro_16rank","max_output_tokens":4,"input":"Ping 16 ranks"})");
+        S16_CHECK(resp_api.status_code == 200);
+
+        const auto anth_api = http_request_raw(
+            port, "POST", "/v1/messages",
+            R"({"model":"micro_16rank","max_tokens":4,"stream":true,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"Anthropic 16-rank check"}]})");
+        S16_CHECK(anth_api.status_code == 200);
+        S16_CHECK(anth_api.body.find("event: message_stop") != std::string::npos);
+
+        /* 5. Multimodal PNG `image_url` over 16-rank MoonViT3d (`patch_size=4, merge=2 -> 8x8`) */
+        DecodedImage img8;
+        img8.width  = 8u;
+        img8.height = 8u;
+        img8.rgb_hwc.assign(8u * 8u * 3u, 200u);
+        const auto png8 = encode_rgb_to_png(img8);
+        const std::string uri8 =
+            "data:image/png;base64," + base64_encode(png8.data(), png8.size());
+        const std::string mm16_req =
+            R"({"model":"micro_16rank","max_tokens":3,"chat_template_kwargs":{"thinking":false},"messages":[{"role":"user","content":[{"type":"text","text":"Img:"},{"type":"image_url","image_url":{"url":")" +
+            uri8 + R"("}}]}]})";
+        const auto mm16_res = http_request_raw(port, "POST", "/v1/chat/completions", mm16_req);
+        if (mm16_res.status_code != 200) {
+            std::fprintf(stderr, "mm16_res failed (%d): %s\n",
+                         mm16_res.status_code, mm16_res.body.c_str());
+        }
+        S16_CHECK(mm16_res.status_code == 200);
+
+        /* 6. Verify 16-rank RDMA / Step / Emitted telemetry via GET /metrics */
+        const auto met = http_request_raw(port, "GET", "/metrics?format=json");
+        S16_CHECK(met.status_code == 200);
+        JsonValue met_j;
+        S16_CHECK(JsonValue::parse(met.body, met_j));
+        S16_CHECK(met_j.get_or_null("steps_total").as_uint64() > 0ULL);
+        S16_CHECK(met_j.get_or_null("emitted_tokens_total").as_uint64() >= 10ULL);
+        S16_CHECK(met_j.get_or_null("rdma_bytes_tx_total").as_uint64() > 0ULL);
+
+        std::printf(
+            "    [16-RANK LIVE E2E] lib=%s steps=%llu emitted=%llu rdma_tx=%llu B\n",
+            shlib_path.c_str(),
+            static_cast<unsigned long long>(met_j.get_or_null("steps_total").as_uint64()),
+            static_cast<unsigned long long>(met_j.get_or_null("emitted_tokens_total").as_uint64()),
+            static_cast<unsigned long long>(met_j.get_or_null("rdma_bytes_tx_total").as_uint64()));
+
+        srv.stop();
+    }
+
+    loader.api().engine_destroy(engine);
+}
+
+} // namespace
+
+int main() {
+    std::printf("=== spark16-fast Live HTTP/1.1 + Chunked SSE E2E Test Suite ===\n");
+    S16_RUN_TEST(test_remote_bind_guardrail_and_worker_mode);
+    S16_RUN_TEST(test_openai_chat_sync_sse_lru_grammar_and_vision);
+    S16_RUN_TEST(test_openai_responses_and_anthropic_messages_e2e);
+    S16_RUN_TEST(test_live_dlopen_16rank_cluster_http_sse_e2e);
+    std::printf("=== ALL %d LIVE HTTP/SSE E2E TESTS PASSED ===\n", g_tests_run);
+    return 0;
+}
