@@ -38,7 +38,7 @@ Before projecting `spark16-fast` targets, `s16sim` hindcasts measured 16-node SG
 | **`R6v4` (`2026-12-26`)** | `C=1` `DSpark8` `M=8` verify + 7-step split-graph draft | **`126.33 ms/step`** | `130.66 ms/step` | `3.43%` |
 | **`R6v4` (`2026-12-26`)** | `C=1` `DSpark8` decode throughput (`accept_len = 3.514`) | **`28.15 tok/s`** | `26.89 tok/s` | `4.46%` |
 | **`R6v2` (`2026-12-25`)** | `65K` (`65,534`-tok) replicated-`TP=16` cold switch RDMA | **`16.50 TB`** | `16.41 TB` | `0.53%` |
-| **`R6v2` (`2026-12-25`)** | `65K` (`65,534`-tok) replicated-`TP=16` cold prefill speed | **`660.87 tok/s`** | `669.72 tok/s` | `1.34%` |
+| **`R6v2` (`2026-12-25`)** | `65K` (`65,534`-tok) replicated-`TP=16` cold prefill speed | **`660.87 tok/s`** | `669.56 tok/s` | `1.31%` |
 
 ---
 

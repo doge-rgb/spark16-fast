@@ -35,6 +35,7 @@ import json
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Dict, List, Set
@@ -437,6 +438,67 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
             check=True,
         )
         self.assertIn("PASS", qf.stdout)
+
+        # Verify bringup_sm121_kernels.sh --offline-selftest AND explicit --audit-ptxas-log
+        # fail-closed rejection on CUDA 13 `used 1 barriers, 110000 bytes smem`, spills, and 0-entry logs
+        bringup = REPO_ROOT / "scripts" / "bringup_sm121_kernels.sh"
+        bu_st = subprocess.run(
+            [str(bringup), "--offline-selftest"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=True,
+        )
+        self.assertIn("PASS", bu_st.stdout)
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            tdir = Path(tmpd)
+            good_log = tdir / "good.log"
+            good_log.write_text(
+                "ptxas info : Compiling entry function 'k_ok' for 'sm_121a'\n"
+                "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"
+                "ptxas info : Used 96 registers, used 2 barriers, 101376 bytes smem, 384 bytes cmem[0]\n",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [str(bringup), "--audit-ptxas-log", str(good_log)],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=True,
+            )
+
+            for bad_name, bad_body in (
+                (
+                    "barrier_smem_overflow.log",
+                    "ptxas info : Compiling entry function 'k_bad_smem' for 'sm_121a'\n"
+                    "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"
+                    "ptxas info : Used 72 registers, used 1 barriers, 110000 bytes smem, 384 bytes cmem[0]\n",
+                ),
+                (
+                    "spill.log",
+                    "ptxas info : Compiling entry function 'k_spill' for 'sm_121a'\n"
+                    "    0 bytes stack frame, 4 bytes spill stores, 4 bytes spill loads\n"
+                    "ptxas info : Used 128 registers, used 1 barriers, 32768 bytes smem\n",
+                ),
+                ("empty_cached.log", "nvcc: nothing compiled\n"),
+            ):
+                bad_log = tdir / bad_name
+                bad_log.write_text(bad_body, encoding="utf-8")
+                bad_res = subprocess.run(
+                    [str(bringup), "--audit-ptxas-log", str(bad_log)],
+                    cwd=REPO_ROOT,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertNotEqual(
+                    bad_res.returncode,
+                    0,
+                    f"expected fail-closed rejection on {bad_name}",
+                )
 
     def test_documentation_completeness_links_and_mermaid(self) -> None:
         required_docs = [
