@@ -13,8 +13,8 @@ ifeq ($(UNAME_S),Darwin)
     CXX         ?= clang++
     CC          ?= clang
     SHLIB_EXT   := dylib
-    SHLIB_FLAGS := -dynamiclib
-    RPATH_FLAGS := -Wl,-rpath,@loader_path
+    SHLIB_FLAGS := -dynamiclib -Wl,-install_name,@rpath/libs16_cpu.dylib
+    RPATH_FLAGS := -Wl,-rpath,@loader_path -Wl,-rpath,$(CURDIR)/$(BUILD_DIR)
     HOST_LIBS   := -lpthread -ldl
     ARCH_FLAGS  :=
 else
@@ -67,8 +67,9 @@ C_COMPAT_HEADERS := \
     include/s16_pack.h \
     include/s16_fast.h
 
-CUDA_SRCS := $(wildcard src/*.cu src/cuda_runtime/*.cu kernels/*.cu)
-CPU_SRCS  := $(wildcard src/cpu_ref/*.cpp src/pack/*.cpp src/rdma/*.cpp src/engine/*.cpp src/cuda_host/*.cpp)
+CUDA_SRCS      := $(wildcard src/*.cu src/cuda_runtime/*.cu kernels/*.cu)
+CUDA_HOST_SRCS := $(wildcard src/cuda_host/*.cpp)
+CPU_SRCS       := $(wildcard src/cpu_ref/*.cpp src/pack/*.cpp src/rdma/*.cpp src/engine/*.cpp)
 
 MODULE_TESTS      :=
 MODULE_ASAN_TESTS :=
@@ -114,9 +115,9 @@ $(BUILD_DIR)/libs16_cpu.$(SHLIB_EXT): $(ALL_CPU_HEADERS) $(CPU_SRCS) | $(BUILD_D
 lib-cpu: $(BUILD_DIR)/libs16_cpu.$(SHLIB_EXT)
 
 # GB10 sm_121a native CUDA + ConnectX-7 ibverbs shared library target
-lib-cuda: $(PUBLIC_HEADERS) $(CUDA_SRCS) $(CPU_SRCS) | $(BUILD_DIR)
+lib-cuda: $(PUBLIC_HEADERS) $(CUDA_SRCS) $(CUDA_HOST_SRCS) $(CPU_SRCS) | $(BUILD_DIR)
 	@if [ -n "$(CUDA_SRCS)" ]; then \
-		$(NVCC) $(NVCCFLAGS) -shared -Xlinker -z -Xlinker nodelete $(CUDA_SRCS) $(CPU_SRCS) \
+		$(NVCC) $(NVCCFLAGS) -shared -Xlinker -z -Xlinker nodelete $(CUDA_SRCS) $(CUDA_HOST_SRCS) $(CPU_SRCS) \
 			-o $(BUILD_DIR)/libs16_fast.$(SHLIB_EXT) $(IBVERBS_LIBS) $(HOST_LIBS); \
 	else \
 		echo "No CUDA TUs present yet; sm_121a build flags configured."; \
