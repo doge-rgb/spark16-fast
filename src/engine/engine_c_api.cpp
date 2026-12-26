@@ -2,17 +2,231 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
+
+#if defined(__linux__) || defined(__APPLE__)
+#include <dirent.h>
+#include <dlfcn.h>
+#include <sys/stat.h>
+#endif
 
 #include "s16_cpu_ref.hpp"
 #include "s16_fast.h"
+#include "s16_gpu_engine.cuh"
+#include "s16_pack_loader.hpp"
+
+namespace s16::gpu_engine {
+
+namespace {
+
+std::atomic<const GpuBackendVtable*> g_gpu_vtable{nullptr};
+
+struct EngineGpuBinding {
+    GpuRunnerHandle* runner           = nullptr;
+    void*            direct_mr_handle = nullptr;
+};
+
+std::mutex& gpu_binding_mutex() noexcept {
+    static std::mutex mu;
+    return mu;
+}
+
+std::unordered_map<const s16_engine_s*, EngineGpuBinding>& gpu_binding_map() noexcept {
+    static std::unordered_map<const s16_engine_s*, EngineGpuBinding> mp;
+    return mp;
+}
+
+} // namespace
+
+void register_gpu_backend_vtable(const GpuBackendVtable* vtable) noexcept {
+    if (vtable && vtable->abi_magic == 0x53313647u) {
+        g_gpu_vtable.store(vtable, std::memory_order_release);
+    }
+}
+
+const GpuBackendVtable* query_gpu_backend_vtable() noexcept {
+    const GpuBackendVtable* vt = g_gpu_vtable.load(std::memory_order_acquire);
+    if (vt) return vt;
+#if defined(__linux__) || defined(__APPLE__)
+    using GetterFn = const GpuBackendVtable* (*)(void);
+    void* sym = ::dlsym(RTLD_DEFAULT, "s16_get_cuda_gpu_backend_vtable");
+    if (sym != nullptr) {
+        GetterFn fn = nullptr;
+        std::memcpy(&fn, &sym, sizeof(fn));
+        if (fn) {
+            vt = fn();
+            if (vt && vt->abi_magic == 0x53313647u) {
+                g_gpu_vtable.store(vt, std::memory_order_release);
+                return vt;
+            }
+        }
+    }
+#endif
+    return nullptr;
+}
+
+void bind_engine_gpu_runner(
+    const s16_engine_s* eng,
+    GpuRunnerHandle* runner,
+    void* direct_mr_alloc_handle) noexcept
+{
+    if (!eng) return;
+    std::lock_guard<std::mutex> lk(gpu_binding_mutex());
+    auto& slot = gpu_binding_map()[eng];
+    if (runner != nullptr) slot.runner = runner;
+    if (direct_mr_alloc_handle != nullptr) slot.direct_mr_handle = direct_mr_alloc_handle;
+}
+
+GpuRunnerHandle* lookup_engine_gpu_runner(const s16_engine_s* eng) noexcept {
+    if (!eng) return nullptr;
+    std::lock_guard<std::mutex> lk(gpu_binding_mutex());
+    const auto& mp = gpu_binding_map();
+    const auto it  = mp.find(eng);
+    return (it != mp.end()) ? it->second.runner : nullptr;
+}
+
+void* lookup_engine_direct_mr_handle(const s16_engine_s* eng) noexcept {
+    if (!eng) return nullptr;
+    std::lock_guard<std::mutex> lk(gpu_binding_mutex());
+    const auto& mp = gpu_binding_map();
+    const auto it  = mp.find(eng);
+    return (it != mp.end()) ? it->second.direct_mr_handle : nullptr;
+}
+
+void unbind_engine_gpu_runner(const s16_engine_s* eng) noexcept {
+    if (!eng) return;
+    std::lock_guard<std::mutex> lk(gpu_binding_mutex());
+    gpu_binding_map().erase(eng);
+}
+
+uint64_t query_host_mem_available_bytes_c() noexcept {
+#if defined(__linux__)
+    static std::mutex              s_mu;
+    static uint64_t                s_last_tick_ms = 0ULL;
+    static uint64_t                s_cached_bytes = (64ULL << 30);
+
+    const uint64_t now_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    {
+        std::lock_guard<std::mutex> lk(s_mu);
+        if (s_last_tick_ms != 0ULL && (now_ms - s_last_tick_ms) < 100ULL) {
+            return s_cached_bytes;
+        }
+        FILE* fp = std::fopen("/proc/meminfo", "r");
+        if (fp) {
+            char line[256]{};
+            while (std::fgets(line, sizeof(line), fp)) {
+                unsigned long long kb = 0ULL;
+                if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                    s_cached_bytes = static_cast<uint64_t>(kb) * 1024ULL;
+                    s_last_tick_ms = now_ms;
+                    std::fclose(fp);
+                    return s_cached_bytes;
+                }
+            }
+            std::fclose(fp);
+        }
+        s_last_tick_ms = now_ms;
+        return s_cached_bytes;
+    }
+#else
+    return (64ULL << 30);
+#endif
+}
+
+void poll_local_thermal_sensors_c(float& out_vrm_acpitz_c, float& out_gpu_temp_c) noexcept {
+#if defined(__linux__)
+    static std::mutex s_mu;
+    static uint64_t   s_last_ms = 0ULL;
+    static float      s_vrm_c   = 55.0f;
+    static float      s_gpu_c   = 52.0f;
+
+    const uint64_t now_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    std::lock_guard<std::mutex> lk(s_mu);
+    if (s_last_ms != 0ULL && (now_ms - s_last_ms) < 100ULL) {
+        out_vrm_acpitz_c = s_vrm_c;
+        out_gpu_temp_c   = s_gpu_c;
+        return;
+    }
+
+    float best_vrm = -1.0f;
+    float best_gpu = -1.0f;
+    float max_any  = -1.0f;
+
+    DIR* dir = ::opendir("/sys/class/thermal");
+    if (dir) {
+        while (const dirent* ent = ::readdir(dir)) {
+            if (std::strncmp(ent->d_name, "thermal_zone", 12) != 0) continue;
+            char type_path[512]{};
+            char temp_path[512]{};
+            std::snprintf(type_path, sizeof(type_path), "/sys/class/thermal/%s/type", ent->d_name);
+            std::snprintf(temp_path, sizeof(temp_path), "/sys/class/thermal/%s/temp", ent->d_name);
+
+            char ztype[64]{};
+            FILE* tf = std::fopen(type_path, "r");
+            if (!tf) continue;
+            const bool got_type = (std::fgets(ztype, sizeof(ztype), tf) != nullptr);
+            std::fclose(tf);
+            if (!got_type) continue;
+
+            FILE* vf = std::fopen(temp_path, "r");
+            if (!vf) continue;
+            long milli_c = 0L;
+            const int got = std::fscanf(vf, "%ld", &milli_c);
+            std::fclose(vf);
+            if (got != 1 || milli_c <= 0L) continue;
+
+            const float deg_c = (milli_c > 250L)
+                                    ? (static_cast<float>(milli_c) * 0.001f)
+                                    : static_cast<float>(milli_c);
+            if (deg_c <= 1.0f || deg_c >= 150.0f) continue;
+
+            if (deg_c > max_any) max_any = deg_c;
+            if (std::strstr(ztype, "acpitz") != nullptr || std::strstr(ztype, "vrm") != nullptr ||
+                std::strstr(ztype, "tj") != nullptr) {
+                if (deg_c > best_vrm) best_vrm = deg_c;
+            }
+            if (std::strstr(ztype, "gpu") != nullptr || std::strstr(ztype, "GPU") != nullptr ||
+                std::strstr(ztype, "soc") != nullptr) {
+                if (deg_c > best_gpu) best_gpu = deg_c;
+            }
+        }
+        ::closedir(dir);
+    }
+
+    if (best_vrm > 0.0f) s_vrm_c = best_vrm;
+    else if (max_any > 0.0f) s_vrm_c = max_any;
+
+    if (best_gpu > 0.0f) s_gpu_c = best_gpu;
+    else if (max_any > 0.0f) s_gpu_c = max_any;
+
+    s_last_ms        = now_ms;
+    out_vrm_acpitz_c = s_vrm_c;
+    out_gpu_temp_c   = s_gpu_c;
+#else
+    out_vrm_acpitz_c = 55.0f;
+    out_gpu_temp_c   = 52.0f;
+#endif
+}
+
+} // namespace s16::gpu_engine
 
 namespace {
 
@@ -86,39 +300,110 @@ s16_status_t init_single_rank_instance(
         eng->init_cfg.kv_pool_tokens = std::min<uint32_t>(eng->init_cfg.max_model_len, 4096u);
     }
 
-    eng->is_worker = ((eng->init_cfg.init_flags & S16_INIT_FLAG_WORKER) != 0u) || (eng->init_cfg.rank > 0u);
-    eng->record_probes = true;
-    if (!eng->is_worker) {
-        eng->vocab_table.init_for_model(eng->model_cfg, cfg->pack_path);
-    }
-
-    if (cfg->pack_path && cfg->pack_path[0] != '\0') {
-        if (!eng->weights.load_from_s16p_file(
-                cfg->pack_path, eng->model_cfg,
-                eng->init_cfg.rank, eng->init_cfg.world_size,
-                eng->init_cfg.ep_size, eng->init_cfg.moe_tp_size,
-                nullptr, cfg->dspark_pack_path)) {
+    /* Auto-adopt pre-sharded SafeTensors directory topology (e.g. `part16`: EP=8 x MoE-TP=2)
+     * BEFORE weight loading and cluster StartupAgreement verification! */
+    if (cfg->pack_path && cfg->pack_path[0] != '\0' &&
+        s16::pack::is_safetensors_path(cfg->pack_path)) {
+        if (!s16::pack::probe_safetensors_pack_topology(
+                cfg->pack_path,
+                eng->model_cfg,
+                eng->init_cfg.rank,
+                eng->init_cfg.world_size,
+                eng->init_cfg.ep_size,
+                eng->init_cfg.moe_tp_size,
+                nullptr)) {
             return S16_ERR_PACK_CORRUPT;
         }
-    } else {
-        eng->weights.init_from_seed(
-            eng->model_cfg,
+        if (eng->init_cfg.ep_size * eng->init_cfg.moe_tp_size != eng->init_cfg.world_size) {
+            return S16_ERR_INVALID_ARG;
+        }
+    }
+
+    eng->is_worker = ((eng->init_cfg.init_flags & S16_INIT_FLAG_WORKER) != 0u) || (eng->init_cfg.rank > 0u);
+    eng->record_probes =
+        ((cfg->init_flags & (S16_INIT_FLAG_CPU_BACKEND | S16_INIT_FLAG_MICRO_16RANK |
+                             S16_INIT_FLAG_MINI_GOLDEN)) != 0u) ||
+        (std::getenv("S16_ENABLE_PARITY_PROBES") != nullptr);
+
+    if (!eng->is_worker) {
+        std::string tok_hint;
+        if (cfg->tokenizer_path && cfg->tokenizer_path[0] != '\0') {
+            tok_hint = cfg->tokenizer_path;
+        } else if (cfg->pack_path && cfg->pack_path[0] != '\0') {
+            tok_hint = cfg->pack_path;
+#if defined(__linux__) || defined(__APPLE__)
+            struct stat st{};
+            if (::stat(cfg->pack_path, &st) == 0 && S_ISDIR(st.st_mode)) {
+                if (!tok_hint.empty() && tok_hint.back() != '/') tok_hint.push_back('/');
+                tok_hint += "tiktoken.model";
+            }
+#endif
+        }
+        eng->vocab_table.init_for_model(
+            eng->model_cfg, tok_hint.empty() ? nullptr : tok_hint.c_str());
+    }
+
+    const auto* gpu_vt =
+        ((cfg->init_flags & S16_INIT_FLAG_CPU_BACKEND) == 0u)
+            ? s16::gpu_engine::query_gpu_backend_vtable()
+            : nullptr;
+
+    if (gpu_vt && gpu_vt->create_runner_and_load_weights && gpu_vt->bind_fabric_and_alloc_state) {
+        /* 100% Native sm_121a GPU Execution Path (0 CPU weight duplicate, 0 mmap, full 24 MiB L2!) */
+        s16::gpu_engine::GpuRunnerHandle* gpu_runner = nullptr;
+        const s16_status_t wst = gpu_vt->create_runner_and_load_weights(
+            eng->init_cfg, eng->model_cfg, &eng->weights.pack_digest, &gpu_runner, nullptr);
+        if (wst != S16_OK || !gpu_runner) {
+            return (wst != S16_OK) ? wst : S16_ERR_INTERNAL;
+        }
+        s16::gpu_engine::bind_engine_gpu_runner(eng.get(), gpu_runner, nullptr);
+
+        const s16_status_t hs = s16::engine::cluster_init_and_handshake(eng.get(), nullptr);
+        if (hs != S16_OK) {
+            s16::engine::cluster_shutdown(eng.get());
+            return hs;
+        }
+
+        s16::gpu_engine::init_kv_kda_metadata_only_for_gpu(
+            eng->kv_kda, eng->model_cfg, eng->topo,
             eng->init_cfg.rank, eng->init_cfg.world_size,
-            eng->init_cfg.ep_size, eng->init_cfg.moe_tp_size,
-            42ULL);
-    }
+            eng->init_cfg.max_slots, eng->init_cfg.kv_pool_tokens);
 
-    const s16_status_t hs = s16::engine::cluster_init_and_handshake(eng.get(), nullptr);
-    if (hs != S16_OK) {
-        s16::engine::cluster_shutdown(eng.get());
-        return hs;
-    }
+        const s16_status_t bst = gpu_vt->bind_fabric_and_alloc_state(
+            gpu_runner, eng->topo, eng->fabric.get(), eng->coherent_slab, eng->slab_layout, nullptr);
+        if (bst != S16_OK) {
+            s16::engine::cluster_shutdown(eng.get());
+            return bst;
+        }
+    } else {
+        if (cfg->pack_path && cfg->pack_path[0] != '\0') {
+            if (!eng->weights.load_from_s16p_file(
+                    cfg->pack_path, eng->model_cfg,
+                    eng->init_cfg.rank, eng->init_cfg.world_size,
+                    eng->init_cfg.ep_size, eng->init_cfg.moe_tp_size,
+                    nullptr, cfg->dspark_pack_path)) {
+                return S16_ERR_PACK_CORRUPT;
+            }
+        } else {
+            eng->weights.init_from_seed(
+                eng->model_cfg,
+                eng->init_cfg.rank, eng->init_cfg.world_size,
+                eng->init_cfg.ep_size, eng->init_cfg.moe_tp_size,
+                42ULL);
+        }
 
-    eng->kv_kda.init(
-        eng->model_cfg, eng->topo,
-        eng->init_cfg.rank, eng->init_cfg.world_size,
-        eng->init_cfg.max_slots, eng->init_cfg.kv_pool_tokens,
-        false);
+        const s16_status_t hs = s16::engine::cluster_init_and_handshake(eng.get(), nullptr);
+        if (hs != S16_OK) {
+            s16::engine::cluster_shutdown(eng.get());
+            return hs;
+        }
+
+        eng->kv_kda.init(
+            eng->model_cfg, eng->topo,
+            eng->init_cfg.rank, eng->init_cfg.world_size,
+            eng->init_cfg.max_slots, eng->init_cfg.kv_pool_tokens,
+            false);
+    }
 
     eng->slots.resize(eng->init_cfg.max_slots);
     for (uint32_t s = 0u; s < eng->init_cfg.max_slots; ++s) {
@@ -373,16 +658,19 @@ s16_status_t s16_engine_parity_probe(s16_engine_t* engine, s16_parity_probe_t* i
     if (!engine || !inout_probe) return S16_ERR_INVALID_ARG;
     std::lock_guard<std::mutex> lk(engine->api_mu);
 
-    /* Ensure any queued CoalescedTruncate + Delta-Log Replay KDA Commit has executed! */
-    if (!engine->is_worker) {
+    const auto kind = static_cast<s16_probe_kind_t>(inout_probe->probe_kind);
+    /* Ensure any queued CoalescedTruncate + Delta-Log Replay KDA Commit has executed
+     * (except when querying `token_pos == -2` pre-commit verify-stage in-flight leaf state!) */
+    if (!engine->is_worker &&
+        !(kind == S16_PROBE_KDA_SSM_STATE && inout_probe->token_pos == -2)) {
         (void)s16::engine::cluster_flush_pending_truncates(engine);
     }
 
+    std::vector<float> gpu_ssm_buf;
     const float* src = nullptr;
     size_t count = 0u;
     uint32_t nvb = 0u;
 
-    const auto kind = static_cast<s16_probe_kind_t>(inout_probe->probe_kind);
     if (kind == S16_PROBE_FINAL_LOGITS) {
         const uint32_t V = engine->model_cfg.vocab_size;
         if (engine->last_fwd.full_logits_f32.empty()) return S16_ERR_NOT_FOUND;
@@ -395,17 +683,29 @@ s16_status_t s16_engine_parity_probe(s16_engine_t* engine, s16_parity_probe_t* i
         count = V;
     } else if (kind == S16_PROBE_KDA_SSM_STATE) {
         const uint32_t sl = static_cast<uint32_t>(std::max<int32_t>(0, inout_probe->slot));
-        if (sl >= engine->kv_kda.slot_kda_ssm.size()) return S16_ERR_NOT_FOUND;
-        /* If token_pos == -2, return verify-stage in-flight leaf state for leaf = layer_idx! */
-        if (inout_probe->token_pos == -2) {
-            const uint32_t leaf = static_cast<uint32_t>(std::max<int32_t>(0, inout_probe->layer_idx));
-            const auto& dl = engine->kv_kda.slot_inflight_deltas[sl];
-            if (leaf >= dl.verify_inflight_ssm.size()) return S16_ERR_NOT_FOUND;
-            src   = dl.verify_inflight_ssm[leaf].data();
-            count = dl.verify_inflight_ssm[leaf].size();
+        auto* gpu         = s16::gpu_engine::lookup_engine_gpu_runner(engine);
+        const auto* vt    = s16::gpu_engine::query_gpu_backend_vtable();
+        if (gpu && vt && vt->read_kda_ssm_probe) {
+            if (!vt->read_kda_ssm_probe(
+                    gpu, sl, inout_probe->token_pos, inout_probe->layer_idx, gpu_ssm_buf) ||
+                gpu_ssm_buf.empty()) {
+                return S16_ERR_NOT_FOUND;
+            }
+            src   = gpu_ssm_buf.data();
+            count = gpu_ssm_buf.size();
         } else {
-            src   = engine->kv_kda.slot_kda_ssm[sl].data();
-            count = engine->kv_kda.slot_kda_ssm[sl].size();
+            if (sl >= engine->kv_kda.slot_kda_ssm.size()) return S16_ERR_NOT_FOUND;
+            /* If token_pos == -2, return verify-stage in-flight leaf state for leaf = layer_idx! */
+            if (inout_probe->token_pos == -2) {
+                const uint32_t leaf = static_cast<uint32_t>(std::max<int32_t>(0, inout_probe->layer_idx));
+                const auto& dl = engine->kv_kda.slot_inflight_deltas[sl];
+                if (leaf >= dl.verify_inflight_ssm.size()) return S16_ERR_NOT_FOUND;
+                src   = dl.verify_inflight_ssm[leaf].data();
+                count = dl.verify_inflight_ssm[leaf].size();
+            } else {
+                src   = engine->kv_kda.slot_kda_ssm[sl].data();
+                count = engine->kv_kda.slot_kda_ssm[sl].size();
+            }
         }
     } else {
         const int32_t L = inout_probe->layer_idx;

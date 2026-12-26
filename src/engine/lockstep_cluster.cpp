@@ -1,9 +1,12 @@
 #include "s16_spec_planner.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <thread>
+
+#include "s16_gpu_engine.cuh"
 
 namespace s16::engine {
 
@@ -33,6 +36,76 @@ inline bool read_bytes(const uint8_t* buf, size_t cap, size_t& cursor, void* dst
     return true;
 }
 
+inline uint32_t highest_page_id_in_table(const std::vector<uint32_t>& pt) noexcept {
+    uint32_t mx = 0u;
+    for (uint32_t pid : pt) {
+        if (pid != kInvalidPageId && pid > mx) mx = pid;
+    }
+    return mx;
+}
+
+inline bool sync_gpu_slot_pages_for_range(
+    s16_engine_s* eng,
+    gpu_engine::GpuRunnerHandle* gpu,
+    const gpu_engine::GpuBackendVtable* vt,
+    uint32_t slot,
+    uint32_t start_pos,
+    uint32_t end_pos_inclusive)
+{
+    if (!eng || !gpu || !vt || slot >= eng->kv_kda.slot_page_tables.size()) return false;
+    const uint32_t first_blk = start_pos / kKvPageTokens;
+    const uint32_t last_blk  = end_pos_inclusive / kKvPageTokens;
+    for (uint32_t blk = first_blk; blk <= last_blk; ++blk) {
+        const uint32_t probe_pos = std::min<uint32_t>(end_pos_inclusive, blk * kKvPageTokens + (kKvPageTokens - 1u));
+        int32_t cow_src = -1;
+        int32_t cow_dst = -1;
+        if (!gpu_engine::ensure_slot_pages_for_pos_ex(eng->kv_kda, slot, probe_pos, cow_src, cow_dst)) {
+            return false;
+        }
+        if (cow_src >= 0 && cow_dst >= 0) {
+            const auto& pt = eng->kv_kda.slot_page_tables[slot];
+            if (!vt->sync_slot_pages_and_cow(
+                    gpu, slot, pt.data(), static_cast<uint32_t>(pt.size()),
+                    highest_page_id_in_table(pt), cow_src, cow_dst)) {
+                return false;
+            }
+        }
+    }
+    const auto& pt = eng->kv_kda.slot_page_tables[slot];
+    return vt->sync_slot_pages_and_cow(
+        gpu, slot, pt.data(), static_cast<uint32_t>(pt.size()),
+        highest_page_id_in_table(pt), -1, -1);
+}
+
+inline void apply_single_truncate_local(
+    s16_engine_s* eng,
+    const CoalescedTruncateItem& item,
+    const WireTreeCmd* tree_ptr)
+{
+    auto* gpu       = gpu_engine::lookup_engine_gpu_runner(eng);
+    const auto* vt  = gpu_engine::query_gpu_backend_vtable();
+    const uint32_t slot = static_cast<uint32_t>(item.slot);
+
+    if (gpu && vt && vt->commit_tree_truncation && slot < eng->kv_kda.slot_page_tables.size()) {
+        const uint32_t new_len = static_cast<uint32_t>(std::max<int32_t>(0, item.new_seq_len));
+        if (new_len > 0u && tree_ptr && (item.flags & kTruncFlagReplayDeltaLog) != 0u) {
+            const uint32_t bpos = static_cast<uint32_t>(std::max<int32_t>(0, tree_ptr->base_pos));
+            if (new_len > bpos) {
+                (void)sync_gpu_slot_pages_for_range(eng, gpu, vt, slot, bpos, new_len - 1u);
+            }
+        }
+        const uint32_t keep_pages =
+            (new_len == 0u) ? 0u : ((new_len + kKvPageTokens - 1u) / kKvPageTokens);
+        const auto& pt = eng->kv_kda.slot_page_tables[slot];
+        const uint32_t post_pages = std::min<uint32_t>(keep_pages, static_cast<uint32_t>(pt.size()));
+        (void)vt->commit_tree_truncation(
+            gpu, item, tree_ptr, post_pages > 0u ? pt.data() : nullptr, post_pages);
+    }
+
+    eng->kv_kda.commit_tree_truncation(
+        eng->model_cfg, eng->init_cfg.world_size, item, tree_ptr);
+}
+
 inline void serialize_pending_truncates(
     s16_engine_s* eng,
     std::vector<uint8_t>& payload,
@@ -50,8 +123,7 @@ inline void serialize_pending_truncates(
             append_bytes(payload, &b.tree, sizeof(b.tree));
         }
         /* Apply locally on Rank 0 simultaneously with worker serialization! */
-        eng->kv_kda.commit_tree_truncation(
-            eng->model_cfg, eng->init_cfg.world_size, b.item, b.has_tree ? &b.tree : nullptr);
+        apply_single_truncate_local(eng, b.item, b.has_tree ? &b.tree : nullptr);
     }
     eng->pending_truncates.clear();
 }
@@ -73,8 +145,99 @@ inline bool apply_deserialized_truncates(
         if (!read_bytes(payload, cap, cursor, &item, sizeof(item))) return false;
         if (!read_bytes(payload, cap, cursor, &ht, sizeof(ht))) return false;
         if (ht != 0u && !read_bytes(payload, cap, cursor, &tree, sizeof(tree))) return false;
-        eng->kv_kda.commit_tree_truncation(
-            eng->model_cfg, eng->init_cfg.world_size, item, (ht != 0u) ? &tree : nullptr);
+        apply_single_truncate_local(eng, item, (ht != 0u) ? &tree : nullptr);
+    }
+    return true;
+}
+
+inline void serialize_gpu_verify_metas(
+    const WireTreeCmd* trees,
+    const gpu_engine::GpuVerifyTreeSamplingMeta* metas,
+    uint32_t num_trees,
+    uint32_t vocab_size,
+    std::vector<uint8_t>& out)
+{
+    const uint32_t glob_words = (vocab_size + 31u) / 32u;
+    for (uint32_t t = 0u; t < num_trees; ++t) {
+        const auto& tr = trees[t];
+        const auto& mt = metas[t];
+        append_bytes(out, &mt.top_k, sizeof(mt.top_k));
+        append_bytes(out, &mt.presence_penalty, sizeof(mt.presence_penalty));
+        append_bytes(out, &mt.frequency_penalty, sizeof(mt.frequency_penalty));
+        append_bytes(out, &mt.has_grammar, sizeof(mt.has_grammar));
+
+        const uint32_t ncnt = static_cast<uint32_t>(mt.sparse_gen_counts.size());
+        append_bytes(out, &ncnt, sizeof(ncnt));
+        for (const auto& kv : mt.sparse_gen_counts) {
+            append_bytes(out, &kv.first, sizeof(kv.first));
+            append_bytes(out, &kv.second, sizeof(kv.second));
+        }
+
+        if (mt.has_grammar != 0u &&
+            mt.node_grammar_armed.size() >= tr.num_nodes &&
+            mt.node_grammar_any_allowed.size() >= tr.num_nodes &&
+            mt.global_grammar_bits.size() >= static_cast<size_t>(tr.num_nodes) * glob_words) {
+            append_bytes(out, mt.node_grammar_armed.data(), tr.num_nodes * sizeof(uint8_t));
+            append_bytes(out, mt.node_grammar_any_allowed.data(), tr.num_nodes * sizeof(uint8_t));
+            /* Serialize full bitmask ONLY for nodes where grammar is armed (dormant <think> nodes take 0 B!) */
+            for (uint16_t u = 0u; u < tr.num_nodes; ++u) {
+                if (mt.node_grammar_armed[u] != 0u) {
+                    append_bytes(out,
+                                 mt.global_grammar_bits.data() + static_cast<size_t>(u) * glob_words,
+                                 glob_words * sizeof(uint32_t));
+                }
+            }
+        }
+    }
+}
+
+inline bool deserialize_gpu_verify_metas(
+    const uint8_t* payload,
+    size_t cap,
+    size_t& cursor,
+    const WireTreeCmd* trees,
+    uint32_t num_trees,
+    uint32_t vocab_size,
+    std::vector<gpu_engine::GpuVerifyTreeSamplingMeta>& out_metas)
+{
+    const uint32_t glob_words = (vocab_size + 31u) / 32u;
+    out_metas.assign(num_trees, gpu_engine::GpuVerifyTreeSamplingMeta{});
+    for (uint32_t t = 0u; t < num_trees; ++t) {
+        const auto& tr = trees[t];
+        auto& mt       = out_metas[t];
+        uint32_t ncnt  = 0u;
+        if (!read_bytes(payload, cap, cursor, &mt.top_k, sizeof(mt.top_k)) ||
+            !read_bytes(payload, cap, cursor, &mt.presence_penalty, sizeof(mt.presence_penalty)) ||
+            !read_bytes(payload, cap, cursor, &mt.frequency_penalty, sizeof(mt.frequency_penalty)) ||
+            !read_bytes(payload, cap, cursor, &mt.has_grammar, sizeof(mt.has_grammar)) ||
+            !read_bytes(payload, cap, cursor, &ncnt, sizeof(ncnt))) {
+            return false;
+        }
+        mt.sparse_gen_counts.resize(ncnt);
+        for (uint32_t i = 0u; i < ncnt; ++i) {
+            if (!read_bytes(payload, cap, cursor, &mt.sparse_gen_counts[i].first, sizeof(int32_t)) ||
+                !read_bytes(payload, cap, cursor, &mt.sparse_gen_counts[i].second, sizeof(uint32_t))) {
+                return false;
+            }
+        }
+        if (mt.has_grammar != 0u) {
+            mt.node_grammar_armed.resize(tr.num_nodes, 0u);
+            mt.node_grammar_any_allowed.resize(tr.num_nodes, 1u);
+            mt.global_grammar_bits.assign(static_cast<size_t>(tr.num_nodes) * glob_words, 0xFFFFFFFFu);
+            if (!read_bytes(payload, cap, cursor, mt.node_grammar_armed.data(), tr.num_nodes * sizeof(uint8_t)) ||
+                !read_bytes(payload, cap, cursor, mt.node_grammar_any_allowed.data(), tr.num_nodes * sizeof(uint8_t))) {
+                return false;
+            }
+            for (uint16_t u = 0u; u < tr.num_nodes; ++u) {
+                if (mt.node_grammar_armed[u] != 0u) {
+                    if (!read_bytes(payload, cap, cursor,
+                                    mt.global_grammar_bits.data() + static_cast<size_t>(u) * glob_words,
+                                    glob_words * sizeof(uint32_t))) {
+                        return false;
+                    }
+                }
+            }
+        }
     }
     return true;
 }
@@ -114,15 +277,32 @@ s16_status_t cluster_init_and_handshake(s16_engine_s* eng, std::string* out_err)
         eng->topo.world_size = W;
     }
 
-    /* Allocate 4096B-aligned coherent Direct-MR ring + control slab */
+    /* Allocate 4096B/2MiB-aligned coherent Direct-MR ring + control slab */
     const size_t max_coll_bytes =
         std::max<size_t>(262144u, static_cast<size_t>(eng->model_cfg.vocab_size) * sizeof(float) * 8u);
     eng->slab_layout = DirectSlabLayout::compute(W, max_coll_bytes);
-    if (::posix_memalign(&eng->coherent_slab, 4096u, eng->slab_layout.total_slab_bytes) != 0 ||
-        !eng->coherent_slab) {
-        return S16_ERR_OOM_UMA_FLOOR;
+
+    auto* gpu      = gpu_engine::lookup_engine_gpu_runner(eng);
+    const auto* vt = gpu_engine::query_gpu_backend_vtable();
+    if (gpu && vt && vt->alloc_coherent_direct_mr_slab) {
+        int dev_ord = 0;
+        if (const char* dev_env = std::getenv("S16_CUDA_DEVICE")) {
+            dev_ord = std::max(0, std::atoi(dev_env));
+        }
+        void* mr_hdl = nullptr;
+        eng->coherent_slab = vt->alloc_coherent_direct_mr_slab(
+            eng->slab_layout, W, R, dev_ord, &mr_hdl);
+        if (!eng->coherent_slab || !mr_hdl) {
+            return S16_ERR_OOM_UMA_FLOOR;
+        }
+        gpu_engine::bind_engine_gpu_runner(eng, gpu, mr_hdl);
+    } else {
+        if (::posix_memalign(&eng->coherent_slab, 4096u, eng->slab_layout.total_slab_bytes) != 0 ||
+            !eng->coherent_slab) {
+            return S16_ERR_OOM_UMA_FLOOR;
+        }
+        std::memset(eng->coherent_slab, 0, eng->slab_layout.total_slab_bytes);
     }
-    std::memset(eng->coherent_slab, 0, eng->slab_layout.total_slab_bytes);
 
     auto* ring_ctrl = static_cast<GpuDirectRingControl*>(eng->coherent_slab);
     ring_ctrl->magic              = GpuDirectRingControl::kMagic;
@@ -180,7 +360,7 @@ s16_status_t cluster_init_and_handshake(s16_engine_s* eng, std::string* out_err)
     sa.max_tree_nodes      = static_cast<uint16_t>(eng->init_cfg.max_tree_nodes);
     sa.max_model_len       = eng->init_cfg.max_model_len;
     sa.kv_pool_tokens      = eng->init_cfg.kv_pool_tokens;
-    sa.min_avail_ram_bytes = (16ULL << 30); /* >= 16 GiB healthy host margin */
+    sa.min_avail_ram_bytes = gpu_engine::query_host_mem_available_bytes_c();
     sa.pack_digest         = eng->weights.pack_digest;
     sa.model_cfg_digest    = fnv1a64_bytes(&eng->model_cfg, sizeof(S16ModelConfig));
     sa.runtime_env_digest  = static_cast<uint64_t>(sflags) * 0x9E3779B97F4A7C15ULL;
@@ -198,13 +378,14 @@ s16_status_t cluster_init_and_handshake(s16_engine_s* eng, std::string* out_err)
             }
         }
         const uint64_t worst_ram = agree_cluster_min_avail_ram(peers, W);
+        eng->startup_agree.min_avail_ram_bytes = worst_ram;
         if (worst_ram < eng->init_cfg.uma_free_floor_bytes) {
             return S16_ERR_OOM_UMA_FLOOR;
         }
     }
 
     eng->startup_digest = fnv1a64_bytes(&eng->startup_agree, sizeof(StartupAgreement));
-    eng->thermal_state  = ThermalPaceState::compute(55.0f, 52.0f, 0u, false);
+    gpu_engine::refresh_cluster_thermal_state(eng, eng->fabric != nullptr && W > 1u);
     return S16_OK;
 }
 
@@ -236,24 +417,39 @@ void cluster_shutdown(s16_engine_s* eng) noexcept {
     }
     eng->owned_worker_threads.clear();
 
+    const auto* vt = gpu_engine::query_gpu_backend_vtable();
+
+    auto teardown_rank_resources = [&](s16_engine_s* inst) noexcept {
+        if (!inst) return;
+        auto* gpu    = gpu_engine::lookup_engine_gpu_runner(inst);
+        void* mr_hdl = gpu_engine::lookup_engine_direct_mr_handle(inst);
+        gpu_engine::unbind_engine_gpu_runner(inst);
+
+        if (gpu && vt && vt->destroy_runner) {
+            vt->destroy_runner(gpu);
+        }
+        if (inst->fabric) {
+            inst->fabric->shutdown();
+            inst->fabric.reset();
+        }
+        if (mr_hdl && vt && vt->free_coherent_direct_mr_slab) {
+            vt->free_coherent_direct_mr_slab(mr_hdl);
+            inst->coherent_slab = nullptr;
+        } else if (inst->coherent_slab) {
+            std::free(inst->coherent_slab);
+            inst->coherent_slab = nullptr;
+        }
+    };
+
     for (s16_engine_s* w : eng->owned_workers) {
         if (w) {
-            if (w->fabric) w->fabric->shutdown();
-            std::free(w->coherent_slab);
-            w->coherent_slab = nullptr;
+            teardown_rank_resources(w);
             delete w;
         }
     }
     eng->owned_workers.clear();
 
-    if (eng->fabric) {
-        eng->fabric->shutdown();
-        eng->fabric.reset();
-    }
-    if (eng->coherent_slab) {
-        std::free(eng->coherent_slab);
-        eng->coherent_slab = nullptr;
-    }
+    teardown_rank_resources(eng);
 }
 
 /* ============================================================================
@@ -297,7 +493,66 @@ bool cluster_bcast_reset_slot(s16_engine_s* eng, uint32_t slot) {
     append_bytes(body, &slot, sizeof(slot));
     if (!send_ctrl_with_truncates(eng, StepOpcode::CMD_RESET_SLOT, 0u, 1u, body)) return false;
     eng->kv_kda.reset_slot(slot);
+    auto* gpu      = gpu_engine::lookup_engine_gpu_runner(eng);
+    const auto* vt = gpu_engine::query_gpu_backend_vtable();
+    if (gpu && vt && vt->reset_slot) {
+        vt->reset_slot(gpu, slot);
+    }
     return true;
+}
+
+static uint32_t capture_slot_kda_snapshot_any_backend(s16_engine_s* eng, uint32_t slot) {
+    auto* gpu      = gpu_engine::lookup_engine_gpu_runner(eng);
+    const auto* vt = gpu_engine::query_gpu_backend_vtable();
+    if (gpu && vt && vt->capture_kda_snapshot) {
+        uint32_t sid = eng->kv_kda.kda_snap_pool.alloc_snapshot();
+        if (sid == kInvalidKdaSnapshotId) {
+            eng->kv_kda.radix_cache.evict_lru_leaves(4u);
+            sid = eng->kv_kda.kda_snap_pool.alloc_snapshot();
+            if (sid == kInvalidKdaSnapshotId) return kInvalidKdaSnapshotId;
+        }
+        if (!vt->capture_kda_snapshot(gpu, slot, sid)) {
+            eng->kv_kda.kda_snap_pool.release(sid);
+            return kInvalidKdaSnapshotId;
+        }
+        return sid;
+    }
+    return eng->kv_kda.capture_kda_snapshot(slot, false);
+}
+
+static void restore_slot_radix_hit_any_backend(
+    s16_engine_s* eng,
+    uint32_t slot,
+    const std::vector<uint32_t>& page_ids,
+    uint32_t matched_tokens,
+    uint32_t kda_snapshot_id)
+{
+    eng->kv_kda.reset_slot(slot);
+    for (uint32_t pid : page_ids) {
+        (void)eng->kv_kda.kv_vmm.retain_cow(pid);
+        eng->kv_kda.slot_page_tables[slot].push_back(pid);
+    }
+    eng->kv_kda.slot_seq_lens[slot] = matched_tokens;
+
+    auto* gpu      = gpu_engine::lookup_engine_gpu_runner(eng);
+    const auto* vt = gpu_engine::query_gpu_backend_vtable();
+    if (gpu && vt) {
+        if (vt->reset_slot) vt->reset_slot(gpu, slot);
+        const auto& pt = eng->kv_kda.slot_page_tables[slot];
+        if (vt->sync_slot_pages_and_cow) {
+            (void)vt->sync_slot_pages_and_cow(
+                gpu, slot, pt.data(), static_cast<uint32_t>(pt.size()),
+                highest_page_id_in_table(pt), -1, -1);
+        }
+        if (vt->update_slot_seq_len) {
+            (void)vt->update_slot_seq_len(gpu, slot, matched_tokens);
+        }
+        if (vt->restore_kda_snapshot) {
+            (void)vt->restore_kda_snapshot(gpu, slot, kda_snapshot_id);
+        }
+    } else {
+        (void)eng->kv_kda.restore_kda_snapshot(slot, kda_snapshot_id);
+    }
 }
 
 bool cluster_bcast_park_radix(
@@ -317,7 +572,7 @@ bool cluster_bcast_park_radix(
         return false;
     }
 
-    const uint32_t kda_sid = eng->kv_kda.capture_kda_snapshot(slot, false);
+    const uint32_t kda_sid = capture_slot_kda_snapshot_any_backend(eng, slot);
     if (kda_sid == kInvalidKdaSnapshotId) return false;
     const bool ok = eng->kv_kda.radix_cache.insert_checkpoint(
         salt, toks, num_blocks, eng->kv_kda.slot_page_tables[slot].data(), kda_sid);
@@ -350,13 +605,8 @@ bool cluster_bcast_resume_radix(
         return false;
     }
 
-    eng->kv_kda.reset_slot(slot);
-    for (uint32_t pid : local_hit.mla_page_ids) {
-        (void)eng->kv_kda.kv_vmm.retain_cow(pid);
-        eng->kv_kda.slot_page_tables[slot].push_back(pid);
-    }
-    eng->kv_kda.slot_seq_lens[slot] = local_hit.matched_tokens;
-    (void)eng->kv_kda.restore_kda_snapshot(slot, local_hit.kda_snapshot_id);
+    restore_slot_radix_hit_any_backend(
+        eng, slot, local_hit.mla_page_ids, local_hit.matched_tokens, local_hit.kda_snapshot_id);
     out_matched_tokens = local_hit.matched_tokens;
     return true;
 }
@@ -382,6 +632,11 @@ bool cluster_bcast_vision_encode(
     if (!send_ctrl_with_truncates(eng, StepOpcode::CMD_VISION_ENCODE, 0u, num_imgs, body)) {
         return false;
     }
+    auto* gpu      = gpu_engine::lookup_engine_gpu_runner(eng);
+    const auto* vt = gpu_engine::query_gpu_backend_vtable();
+    if (gpu && vt && vt->encode_vision_into_slot) {
+        return vt->encode_vision_into_slot(gpu, slot, imgs, num_imgs);
+    }
     encode_multimodal_images_into_slot(eng->model_cfg, eng->weights, eng->kv_kda, slot, imgs, num_imgs);
     return true;
 }
@@ -396,6 +651,8 @@ bool cluster_bcast_prefill_step(
     bool need_logits)
 {
     if (!toks || count == 0u) return false;
+    gpu_engine::refresh_cluster_thermal_state(eng, false);
+
     uint16_t flags = kStepFlagCompactPrefill;
     if (sp16_ep16) flags |= kStepFlagSp16Ep16;
     if ((eng->init_cfg.init_flags & S16_INIT_FLAG_VRM_PACE) != 0u) flags |= kStepFlagThermalPace;
@@ -425,6 +682,10 @@ bool cluster_bcast_prefill_step(
         return false;
     }
 
+    if ((flags & kStepFlagThermalPace) != 0u && eng->fabric && eng->init_cfg.world_size > 1u) {
+        gpu_engine::refresh_cluster_thermal_state(eng, true);
+    }
+
     std::vector<WireRowMeta> rows(count);
     for (uint32_t i = 0u; i < count; ++i) {
         rows[i].slot       = static_cast<int32_t>(slot);
@@ -433,6 +694,23 @@ bool cluster_bcast_prefill_step(
         rows[i].parent_row = -1;
     }
     eng->last_active_slot = static_cast<int32_t>(slot);
+
+    auto* gpu      = gpu_engine::lookup_engine_gpu_runner(eng);
+    const auto* vt = gpu_engine::query_gpu_backend_vtable();
+    if (gpu && vt && vt->execute_forward) {
+        const uint32_t s_pos = static_cast<uint32_t>(std::max<int32_t>(0, start_pos));
+        if (!sync_gpu_slot_pages_for_range(eng, gpu, vt, slot, s_pos, s_pos + count - 1u)) {
+            return false;
+        }
+        if (!vt->execute_forward(
+                gpu, eng->rdma_seq, rows.data(), count,
+                sp16_ep16, need_logits, eng->record_probes, true, eng->last_fwd)) {
+            return false;
+        }
+        eng->kv_kda.slot_seq_lens[slot] = s_pos + count;
+        return true;
+    }
+
     return execute_distributed_forward(
         eng->model_cfg, eng->topo, eng->weights, eng->kv_kda,
         eng->fabric.get(), eng->rdma_seq,
@@ -462,6 +740,13 @@ bool cluster_bcast_dspark_draft(
         return false;
     }
 
+    auto* gpu      = gpu_engine::lookup_engine_gpu_runner(eng);
+    const auto* vt = gpu_engine::query_gpu_backend_vtable();
+    if (gpu && vt && vt->run_dspark_draft_gpu) {
+        return vt->run_dspark_draft_gpu(
+            gpu, eng->rdma_seq, anchor_tok, anchor_pos, taps.data(), max_depth, out_branches);
+    }
+
     DSparkTreePlanner::run_dspark_sharded_rollout(
         eng->model_cfg, eng->weights.dspark, eng->weights.lm_head_vocab_shard.data(),
         eng->init_cfg.rank, eng->init_cfg.world_size,
@@ -476,41 +761,9 @@ bool cluster_bcast_tree_verify(
     uint32_t num_trees,
     bool need_full_logits)
 {
-    if (!trees || num_trees == 0u) return false;
-    const uint8_t nl = need_full_logits ? 1u : 0u;
-    const uint8_t pr = eng->record_probes ? 1u : 0u;
-
-    std::vector<uint8_t> body;
-    append_bytes(body, &num_trees, sizeof(num_trees));
-    append_bytes(body, &nl, sizeof(nl));
-    append_bytes(body, &pr, sizeof(pr));
-    append_bytes(body, trees, static_cast<size_t>(num_trees) * sizeof(WireTreeCmd));
-
-    if (!send_ctrl_with_truncates(eng, StepOpcode::CMD_TREE_VERIFY, kStepFlagTreeVerify, num_trees, body)) {
-        return false;
-    }
-
-    std::vector<WireRowMeta> rows;
-    for (uint32_t t = 0u; t < num_trees; ++t) {
-        const auto& tr = trees[t];
-        const int32_t base_batch_row = static_cast<int32_t>(rows.size());
-        for (uint16_t n = 0u; n < tr.num_nodes; ++n) {
-            WireRowMeta rm{};
-            rm.slot       = tr.slot;
-            rm.pos        = tr.base_pos + static_cast<int32_t>(n);
-            rm.token_id   = tr.nodes[n].token_id;
-            rm.parent_row = (tr.nodes[n].parent_idx < 0)
-                                ? -1
-                                : (base_batch_row + static_cast<int32_t>(tr.nodes[n].parent_idx));
-            rows.push_back(rm);
-        }
-    }
-    eng->last_active_slot = trees[0].slot;
-    return execute_distributed_forward(
-        eng->model_cfg, eng->topo, eng->weights, eng->kv_kda,
-        eng->fabric.get(), eng->rdma_seq,
-        rows.data(), static_cast<uint32_t>(rows.size()),
-        false, need_full_logits, eng->record_probes, eng->last_fwd);
+    bool used_sharded = false;
+    return gpu_engine::cluster_bcast_tree_verify_gpu(
+        eng, trees, nullptr, num_trees, need_full_logits, nullptr, used_sharded);
 }
 
 bool cluster_worker_step_once(s16_engine_s* eng) {
@@ -532,11 +785,18 @@ bool cluster_worker_step_once(s16_engine_s* eng) {
         return false;
     }
 
+    auto* gpu      = gpu_engine::lookup_engine_gpu_runner(eng);
+    const auto* vt = gpu_engine::query_gpu_backend_vtable();
+
     const auto op = static_cast<StepOpcode>(hdr.opcode);
     switch (op) {
         case StepOpcode::CMD_NOP:
         case StepOpcode::CMD_TRUNCATE_SLOT:
         case StepOpcode::CMD_HEALTH_PING:
+            return true;
+
+        case StepOpcode::CMD_THERMAL_PACE_SYNC:
+            gpu_engine::refresh_cluster_thermal_state(eng, eng->fabric != nullptr && eng->init_cfg.world_size > 1u);
             return true;
 
         case StepOpcode::CMD_SHUTDOWN:
@@ -547,6 +807,9 @@ bool cluster_worker_step_once(s16_engine_s* eng) {
             uint32_t sl = 0u;
             if (!read_bytes(payload.data(), cap, cursor, &sl, sizeof(sl))) return false;
             eng->kv_kda.reset_slot(sl);
+            if (gpu && vt && vt->reset_slot) {
+                vt->reset_slot(gpu, sl);
+            }
             return true;
         }
 
@@ -563,7 +826,7 @@ bool cluster_worker_step_once(s16_engine_s* eng) {
             if (!read_bytes(payload.data(), cap, cursor, toks.data(), ntok * sizeof(int32_t))) {
                 return false;
             }
-            const uint32_t kda_sid = eng->kv_kda.capture_kda_snapshot(sl, false);
+            const uint32_t kda_sid = capture_slot_kda_snapshot_any_backend(eng, sl);
             if (kda_sid != kInvalidKdaSnapshotId) {
                 (void)eng->kv_kda.radix_cache.insert_checkpoint(
                     salt, toks.data(), nblks, eng->kv_kda.slot_page_tables[sl].data(), kda_sid);
@@ -586,13 +849,8 @@ bool cluster_worker_step_once(s16_engine_s* eng) {
             }
             const auto hit = eng->kv_kda.radix_cache.match_longest_valid_prefix(salt, toks.data(), plen);
             if (hit.matched_tokens > 0u && hit.kda_snapshot_id != kInvalidKdaSnapshotId) {
-                eng->kv_kda.reset_slot(sl);
-                for (uint32_t pid : hit.mla_page_ids) {
-                    (void)eng->kv_kda.kv_vmm.retain_cow(pid);
-                    eng->kv_kda.slot_page_tables[sl].push_back(pid);
-                }
-                eng->kv_kda.slot_seq_lens[sl] = hit.matched_tokens;
-                (void)eng->kv_kda.restore_kda_snapshot(sl, hit.kda_snapshot_id);
+                restore_slot_radix_hit_any_backend(
+                    eng, sl, hit.mla_page_ids, hit.matched_tokens, hit.kda_snapshot_id);
             }
             return true;
         }
@@ -613,6 +871,9 @@ bool cluster_worker_step_once(s16_engine_s* eng) {
                     imgs[i].pixels_or_bytes = pix_bufs[i].data();
                 }
             }
+            if (gpu && vt && vt->encode_vision_into_slot) {
+                return vt->encode_vision_into_slot(gpu, sl, imgs.data(), nimg);
+            }
             encode_multimodal_images_into_slot(eng->model_cfg, eng->weights, eng->kv_kda, sl, imgs.data(), nimg);
             return true;
         }
@@ -632,6 +893,9 @@ bool cluster_worker_step_once(s16_engine_s* eng) {
             }
             if ((hdr.flags & kStepFlagThermalPace) != 0u) {
                 (void)read_bytes(payload.data(), cap, cursor, &eng->thermal_state, sizeof(eng->thermal_state));
+                if (eng->fabric && eng->init_cfg.world_size > 1u) {
+                    gpu_engine::refresh_cluster_thermal_state(eng, true);
+                }
             }
             std::vector<WireRowMeta> rows(bh.frame_tokens);
             for (uint32_t i = 0u; i < bh.frame_tokens; ++i) {
@@ -641,6 +905,23 @@ bool cluster_worker_step_once(s16_engine_s* eng) {
                 rows[i].parent_row = -1;
             }
             eng->record_probes = (pr != 0u);
+
+            if (gpu && vt && vt->execute_forward) {
+                const uint32_t sl    = static_cast<uint32_t>(std::max<int32_t>(0, bh.slot));
+                const uint32_t s_pos = static_cast<uint32_t>(std::max<int32_t>(0, bh.start_pos));
+                if (!sync_gpu_slot_pages_for_range(eng, gpu, vt, sl, s_pos, s_pos + bh.frame_tokens - 1u)) {
+                    return false;
+                }
+                if (!vt->execute_forward(
+                        gpu, eng->rdma_seq, rows.data(), bh.frame_tokens,
+                        (hdr.flags & kStepFlagSp16Ep16) != 0u,
+                        nl != 0u, pr != 0u, true, eng->last_fwd)) {
+                    return false;
+                }
+                eng->kv_kda.slot_seq_lens[sl] = s_pos + bh.frame_tokens;
+                return true;
+            }
+
             return execute_distributed_forward(
                 eng->model_cfg, eng->topo, eng->weights, eng->kv_kda,
                 eng->fabric.get(), eng->rdma_seq,
@@ -664,6 +945,10 @@ bool cluster_worker_step_once(s16_engine_s* eng) {
                 return false;
             }
             std::vector<DraftCandidateBranch> dummy_branches;
+            if (gpu && vt && vt->run_dspark_draft_gpu) {
+                return vt->run_dspark_draft_gpu(
+                    gpu, eng->rdma_seq, atok, apos, taps.data(), max_d, dummy_branches);
+            }
             DSparkTreePlanner::run_dspark_sharded_rollout(
                 eng->model_cfg, eng->weights.dspark, eng->weights.lm_head_vocab_shard.data(),
                 eng->init_cfg.rank, eng->init_cfg.world_size,
@@ -686,6 +971,19 @@ bool cluster_worker_step_once(s16_engine_s* eng) {
                             static_cast<size_t>(ntrees) * sizeof(WireTreeCmd))) {
                 return false;
             }
+            std::vector<gpu_engine::GpuVerifyTreeSamplingMeta> metas;
+            const bool do_sharded_verify = ((hdr.flags & gpu_engine::kStepFlagGpuShardedVerify) != 0u);
+            if (do_sharded_verify) {
+                if (!deserialize_gpu_verify_metas(
+                        payload.data(), cap, cursor, trees.data(), ntrees,
+                        eng->model_cfg.vocab_size, metas)) {
+                    return false;
+                }
+            }
+            if ((hdr.flags & kStepFlagThermalPace) != 0u && eng->fabric && eng->init_cfg.world_size > 1u) {
+                gpu_engine::refresh_cluster_thermal_state(eng, true);
+            }
+
             std::vector<WireRowMeta> rows;
             for (uint32_t t = 0u; t < ntrees; ++t) {
                 const auto& tr = trees[t];
@@ -702,6 +1000,32 @@ bool cluster_worker_step_once(s16_engine_s* eng) {
                 }
             }
             eng->record_probes = (pr != 0u);
+
+            if (gpu && vt && vt->execute_forward) {
+                for (uint32_t t = 0u; t < ntrees; ++t) {
+                    const auto& tr = trees[t];
+                    const uint32_t sl   = static_cast<uint32_t>(std::max<int32_t>(0, tr.slot));
+                    const uint32_t bpos = static_cast<uint32_t>(std::max<int32_t>(0, tr.base_pos));
+                    if (!sync_gpu_slot_pages_for_range(
+                            eng, gpu, vt, sl, bpos, bpos + std::max<uint16_t>(1u, tr.num_nodes) - 1u)) {
+                        return false;
+                    }
+                }
+                if (!vt->execute_forward(
+                        gpu, eng->rdma_seq, rows.data(), static_cast<uint32_t>(rows.size()),
+                        false, nl != 0u, pr != 0u, false, eng->last_fwd)) {
+                    return false;
+                }
+                if (do_sharded_verify && vt->verify_trees_sharded_gpu) {
+                    std::vector<gpu_engine::GpuVerifiedTreeResult> dummy_out(ntrees);
+                    if (!vt->verify_trees_sharded_gpu(
+                            gpu, eng->rdma_seq, trees.data(), metas.data(), ntrees, dummy_out.data())) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+
             return execute_distributed_forward(
                 eng->model_cfg, eng->topo, eng->weights, eng->kv_kda,
                 eng->fabric.get(), eng->rdma_seq,
@@ -715,3 +1039,142 @@ bool cluster_worker_step_once(s16_engine_s* eng) {
 }
 
 } // namespace s16::engine
+
+namespace s16::gpu_engine {
+
+void refresh_cluster_thermal_state(
+    s16_engine_s* eng,
+    bool reduce_across_fabric) noexcept
+{
+    if (!eng) return;
+    float local_pair[2]{55.0f, 52.0f};
+    poll_local_thermal_sensors_c(local_pair[0], local_pair[1]);
+
+    float max_vrm = local_pair[0];
+    float max_gpu = local_pair[1];
+    if (reduce_across_fabric && eng->fabric && eng->init_cfg.world_size > 1u) {
+        float gathered[S16_DEFAULT_WORLD_SIZE * 2u]{};
+        if (eng->fabric->pair_ag16(eng->rdma_seq++, local_pair, sizeof(local_pair), gathered)) {
+            for (uint32_t r = 0u; r < eng->init_cfg.world_size && r < S16_DEFAULT_WORLD_SIZE; ++r) {
+                if (gathered[r * 2u] > max_vrm) max_vrm = gathered[r * 2u];
+                if (gathered[r * 2u + 1u] > max_gpu) max_gpu = gathered[r * 2u + 1u];
+            }
+        }
+    }
+
+    const bool pace_enabled = ((eng->init_cfg.init_flags & S16_INIT_FLAG_VRM_PACE) != 0u);
+    eng->thermal_state = ThermalPaceState::compute(
+        max_vrm, max_gpu, eng->thermal_state.throttle_level, pace_enabled);
+}
+
+bool cluster_bcast_tree_verify_gpu(
+    s16_engine_s* eng,
+    const WireTreeCmd* trees,
+    const GpuVerifyTreeSamplingMeta* metas,
+    uint32_t num_trees,
+    bool need_full_logits,
+    GpuVerifiedTreeResult* out_gpu_results,
+    bool& out_used_sharded_gpu)
+{
+    out_used_sharded_gpu = false;
+    if (!eng || !trees || num_trees == 0u) return false;
+
+    auto* gpu      = lookup_engine_gpu_runner(eng);
+    const auto* vt = query_gpu_backend_vtable();
+
+    std::vector<uint8_t> meta_bytes;
+    bool can_use_sharded =
+        (gpu != nullptr) && (vt != nullptr) && (vt->verify_trees_sharded_gpu != nullptr) &&
+        (metas != nullptr) && (out_gpu_results != nullptr);
+
+    if (can_use_sharded) {
+        engine::serialize_gpu_verify_metas(
+            trees, metas, num_trees, eng->model_cfg.vocab_size, meta_bytes);
+        /* Keep total control frame strictly within a single 320 KiB RDMA control slot */
+        const size_t est_hdr =
+            64u + eng->pending_truncates.size() * (sizeof(CoalescedTruncateItem) + sizeof(WireTreeCmd) + 8u) +
+            static_cast<size_t>(num_trees) * sizeof(WireTreeCmd);
+        if (est_hdr + meta_bytes.size() > RdmaCtrlRingConfig::kSlotBytes - 8192u) {
+            can_use_sharded = false;
+            meta_bytes.clear();
+        }
+    }
+
+    const bool effective_full_logits = need_full_logits || !can_use_sharded;
+    const uint8_t nl = effective_full_logits ? 1u : 0u;
+    const uint8_t pr = eng->record_probes ? 1u : 0u;
+
+    uint16_t flags = kStepFlagTreeVerify;
+    if (can_use_sharded) flags |= kStepFlagGpuShardedVerify;
+    if ((eng->init_cfg.init_flags & S16_INIT_FLAG_VRM_PACE) != 0u &&
+        ((eng->ctrl_seq & 31ULL) == 0ULL)) {
+        flags |= kStepFlagThermalPace;
+    }
+
+    std::vector<uint8_t> body;
+    engine::append_bytes(body, &num_trees, sizeof(num_trees));
+    engine::append_bytes(body, &nl, sizeof(nl));
+    engine::append_bytes(body, &pr, sizeof(pr));
+    engine::append_bytes(body, trees, static_cast<size_t>(num_trees) * sizeof(WireTreeCmd));
+    if (can_use_sharded && !meta_bytes.empty()) {
+        engine::append_bytes(body, meta_bytes.data(), meta_bytes.size());
+    }
+
+    if (!engine::send_ctrl_with_truncates(eng, StepOpcode::CMD_TREE_VERIFY, flags, num_trees, body)) {
+        return false;
+    }
+
+    if ((flags & kStepFlagThermalPace) != 0u && eng->fabric && eng->init_cfg.world_size > 1u) {
+        refresh_cluster_thermal_state(eng, true);
+    }
+
+    std::vector<WireRowMeta> rows;
+    for (uint32_t t = 0u; t < num_trees; ++t) {
+        const auto& tr = trees[t];
+        const int32_t base_batch_row = static_cast<int32_t>(rows.size());
+        for (uint16_t n = 0u; n < tr.num_nodes; ++n) {
+            WireRowMeta rm{};
+            rm.slot       = tr.slot;
+            rm.pos        = tr.base_pos + static_cast<int32_t>(n);
+            rm.token_id   = tr.nodes[n].token_id;
+            rm.parent_row = (tr.nodes[n].parent_idx < 0)
+                                ? -1
+                                : (base_batch_row + static_cast<int32_t>(tr.nodes[n].parent_idx));
+            rows.push_back(rm);
+        }
+    }
+    eng->last_active_slot = trees[0].slot;
+
+    if (gpu && vt && vt->execute_forward) {
+        for (uint32_t t = 0u; t < num_trees; ++t) {
+            const auto& tr = trees[t];
+            const uint32_t sl   = static_cast<uint32_t>(std::max<int32_t>(0, tr.slot));
+            const uint32_t bpos = static_cast<uint32_t>(std::max<int32_t>(0, tr.base_pos));
+            if (!engine::sync_gpu_slot_pages_for_range(
+                    eng, gpu, vt, sl, bpos, bpos + std::max<uint16_t>(1u, tr.num_nodes) - 1u)) {
+                return false;
+            }
+        }
+        if (!vt->execute_forward(
+                gpu, eng->rdma_seq, rows.data(), static_cast<uint32_t>(rows.size()),
+                false, effective_full_logits, eng->record_probes, false, eng->last_fwd)) {
+            return false;
+        }
+        if (can_use_sharded) {
+            if (!vt->verify_trees_sharded_gpu(
+                    gpu, eng->rdma_seq, trees, metas, num_trees, out_gpu_results)) {
+                return false;
+            }
+            out_used_sharded_gpu = true;
+        }
+        return true;
+    }
+
+    return engine::execute_distributed_forward(
+        eng->model_cfg, eng->topo, eng->weights, eng->kv_kda,
+        eng->fabric.get(), eng->rdma_seq,
+        rows.data(), static_cast<uint32_t>(rows.size()),
+        false, effective_full_logits, eng->record_probes, eng->last_fwd);
+}
+
+} // namespace s16::gpu_engine

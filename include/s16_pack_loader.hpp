@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -151,6 +152,35 @@ public:
     size_t      slab_bytes() const noexcept { return slab_bytes_; }
     uint64_t    windows_streamed() const noexcept { return windows_streamed_; }
 
+    /* Adopts a pre-allocated and populated payload slab (e.g., streamed directly from
+     * read-only SafeTensors into cuMemCreate(DEVICE) / cudaMalloc) without temporary files. */
+    void adopt_loaded_slab(
+        const S16PackHeader& hdr,
+        std::vector<S16TensorEntry>&& entries,
+        void* slab_ptr,
+        size_t slab_bytes,
+        const SlabAllocatorHooks& hooks,
+        uint64_t windows_streamed = 0ULL)
+    {
+        close();
+        header_           = hdr;
+        entries_          = std::move(entries);
+        slab_ptr_         = slab_ptr;
+        slab_bytes_       = slab_bytes;
+        hooks_            = hooks;
+        windows_streamed_ = windows_streamed;
+        name_to_idx_.clear();
+        name_to_idx_.reserve(entries_.size());
+        for (size_t i = 0u; i < entries_.size(); ++i) {
+            size_t nlen = 0u;
+            while (nlen < sizeof(entries_[i].name) && entries_[i].name[nlen] != '\0') {
+                ++nlen;
+            }
+            name_to_idx_.emplace(std::string(entries_[i].name, nlen), i);
+        }
+        loaded_ = true;
+    }
+
 private:
     bool                                     loaded_           = false;
     S16PackHeader                            header_{};
@@ -269,6 +299,101 @@ bool write_synthetic_s16p_shards(
     const std::string& filename_prefix,
     const SyntheticPackOptions& opts,
     std::vector<std::string>* out_paths = nullptr,
+    std::string* out_err = nullptr);
+
+/* ============================================================================
+ * 5B. Non-Destructive Read-Only SafeTensors (`part16` + Unsharded + `DSpark`)
+ *     Multi-Threaded `O_RDONLY` + `POSIX_FADV_DONTNEED` Streamer & Local Packer
+ *
+ *     - Zero writes to checkpoint directories; zero mmap; zero page-cache OOM.
+ *     - Slices 1/W dense TP shards, stacks routed w1+w3 -> w13, and swizzles
+ *       UE8M0 scales into SfAtom32x4 directly into SlabAllocatorHooks
+ *       (DeviceWeightSlabAllocator cuMemCreate(DEVICE) / cudaMalloc on GPU).
+ * ============================================================================ */
+
+inline constexpr uint64_t kMinFreeDiskForLocalPackBytes = (120ULL << 30); /* >= 120 GiB guard */
+
+struct SafetensorsLoadOptions {
+    uint32_t        worker_threads        = 0u;    /* 0 = auto (up to 16 threads) */
+    bool            stack_w13             = true;  /* Stack routed w1+w3 -> w13 [2*I_loc, H_lat/2] */
+    bool            swizzle_sfatom        = true;  /* Swizzle UE8M0 scales into SfAtom32x4 */
+    bool            compute_tensor_sha256 = false; /* Compute per-tensor SHA-256 while streaming */
+    bool            drop_page_cache       = true;  /* posix_fadvise(POSIX_FADV_DONTNEED) every 64 MiB */
+    PackLoadOptions pack_opts{};                   /* Carries SlabAllocatorHooks & section_mask */
+};
+
+/* Returns true when `path` is an existing SafeTensors directory or `.safetensors` file
+ * (and NOT an `.s16p` S16PACK1 binary file). */
+bool is_safetensors_path(const char* path) noexcept;
+
+/* Inspects SafeTensors headers (read-only) to validate or auto-adopt pre-sliced EP x MoE-TP
+ * geometry (e.g., `part16` `exp-n*-r{rank:02d}.safetensors` with EP=8, MoE-TP=2) BEFORE
+ * cluster handshake so StartupAgreement agrees across all ranks. */
+bool probe_safetensors_pack_topology(
+    const char* path,
+    const S16ModelConfig& cfg,
+    uint32_t rank,
+    uint32_t world_size,
+    uint32_t& inout_ep_size,
+    uint32_t& inout_moe_tp_size,
+    std::string* out_err = nullptr);
+
+/* Streams a `part16` (`dense-n*.safetensors` + `exp-n*-r{rank:02d}.safetensors`) or unsharded
+ * SafeTensors checkpoint directory/file (plus optional companion DSpark SafeTensors dir/file)
+ * directly into `out_loader`'s configured slab allocator. */
+s16_status_t load_safetensors_into_pack_loader(
+    const char* main_safetensors_path,
+    const char* optional_dspark_safetensors_path,
+    const S16ModelConfig& cfg,
+    uint32_t rank,
+    uint32_t world_size,
+    uint32_t ep_size,
+    uint32_t moe_tp_size,
+    PackVmmLoader& out_loader,
+    const SafetensorsLoadOptions& opts = {},
+    std::string* out_err = nullptr);
+
+/* Streams ONLY a companion DSpark SafeTensors directory or `model.safetensors` file into
+ * `out_loader` (used when main model was loaded from a standalone `.s16p` without DSpark). */
+s16_status_t load_dspark_safetensors_into_pack_loader(
+    const char* dspark_safetensors_path,
+    const S16ModelConfig& cfg,
+    uint32_t rank,
+    uint32_t world_size,
+    PackVmmLoader& out_loader,
+    const SafetensorsLoadOptions& opts = {},
+    std::string* out_err = nullptr);
+
+/* Unified dual loader: seamlessly loads EITHER a `.s16p` file (`O_DIRECT` double-buffered)
+ * OR a read-only SafeTensors directory (`part16` / unsharded + optional `DSpark`) into
+ * `out_main_loader` (and `*out_optional_dspark_loader` if separate). */
+s16_status_t load_pack_or_safetensors_auto(
+    const char* main_path,
+    const char* optional_dspark_path,
+    const S16ModelConfig& cfg,
+    uint32_t rank,
+    uint32_t world_size,
+    uint32_t ep_size,
+    uint32_t moe_tp_size,
+    PackVmmLoader& out_main_loader,
+    PackVmmLoader* out_optional_dspark_loader,
+    const SafetensorsLoadOptions& opts = {},
+    std::string* out_err = nullptr);
+
+/* Optional offline/cold-boot materializer (`s16-pack-local`): streams read-only `part16` +
+ * `DSpark` SafeTensors into a 64 KiB-aligned `.s16p` shard on nodes with >= 120 GiB free disk,
+ * using < 512 MiB host RAM and atomic `.tmp -> .s16p` rename. */
+s16_status_t materialize_rank_s16p_from_safetensors(
+    const char* main_safetensors_path,
+    const char* optional_dspark_path,
+    const char* out_s16p_path,
+    const S16ModelConfig& cfg,
+    uint32_t rank,
+    uint32_t world_size,
+    uint32_t ep_size,
+    uint32_t moe_tp_size,
+    uint64_t min_free_disk_bytes = kMinFreeDiskForLocalPackBytes,
+    uint32_t worker_threads = 0u,
     std::string* out_err = nullptr);
 
 } // namespace s16::pack

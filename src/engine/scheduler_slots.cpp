@@ -8,6 +8,7 @@
 #include <thread>
 
 #include "s16_cpu_ref.hpp"
+#include "s16_gpu_engine.cuh"
 
 namespace s16::engine {
 
@@ -712,10 +713,12 @@ s16_status_t scheduler_driver_step(
         if (is_final_chunk) {
             sl.last_dspark_taps = eng->last_fwd.dspark_last_row_taps;
             const uint32_t V = eng->model_cfg.vocab_size;
+            const size_t avail_logit_rows =
+                (V > 0u) ? (eng->last_fwd.full_logits_f32.size() / V) : 0u;
             float* last_logits =
-                eng->last_fwd.full_logits_f32.empty()
+                (avail_logit_rows == 0u)
                     ? nullptr
-                    : (eng->last_fwd.full_logits_f32.data() + static_cast<size_t>(chunk - 1u) * V);
+                    : (eng->last_fwd.full_logits_f32.data() + (avail_logit_rows - 1u) * V);
 
             int32_t first_tok = eng->last_fwd.certified_argmax_ids.back();
             const bool need_logit_transform =
@@ -910,7 +913,96 @@ s16_status_t scheduler_driver_step(
     }
 
     /* Execute single-pass target tree verification across all 16 ranks (piggybacking prior CoalescedTruncates!) */
-    if (!cluster_bcast_tree_verify(eng, verify_trees.data(), static_cast<uint32_t>(verify_trees.size()), true)) {
+    const uint32_t V = eng->model_cfg.vocab_size;
+    auto* gpu_runner = gpu_engine::lookup_engine_gpu_runner(eng);
+    std::vector<gpu_engine::GpuVerifyTreeSamplingMeta> gpu_metas;
+    std::vector<gpu_engine::GpuVerifiedTreeResult>     gpu_outcomes(verify_trees.size());
+    bool used_sharded_gpu_verify = false;
+
+    if (gpu_runner != nullptr) {
+        const uint32_t glob_words = (V + 31u) / 32u;
+        gpu_metas.resize(verify_trees.size());
+        for (size_t t = 0u; t < verify_trees.size(); ++t) {
+            const auto& tr = verify_trees[t];
+            const auto& sl = eng->slots[static_cast<size_t>(tr.slot)];
+            auto& mt       = gpu_metas[t];
+            mt.top_k             = sl.top_k;
+            mt.presence_penalty  = sl.presence_penalty;
+            mt.frequency_penalty = sl.frequency_penalty;
+
+            if ((sl.presence_penalty != 0.0f || sl.frequency_penalty != 0.0f) &&
+                sl.generated_tok_counts.size() == V) {
+                for (uint32_t v = 0u; v < V; ++v) {
+                    const uint32_t c = sl.generated_tok_counts[v];
+                    if (c > 0u) mt.sparse_gen_counts.emplace_back(static_cast<int32_t>(v), c);
+                }
+            }
+
+            if (sl.has_grammar) {
+                mt.has_grammar = 1u;
+                mt.node_grammar_armed.assign(tr.num_nodes, 0u);
+                mt.node_grammar_any_allowed.assign(tr.num_nodes, 1u);
+                mt.global_grammar_bits.assign(static_cast<size_t>(tr.num_nodes) * glob_words, 0u);
+
+                if (sl.grammar_state.grammar != nullptr) {
+                    std::vector<EngineDeferredGrammarState> ng(tr.num_nodes);
+                    std::vector<uint8_t> gmask;
+                    ng[0] = sl.grammar_state.clone();
+                    for (uint16_t u = 1u; u < tr.num_nodes; ++u) {
+                        const int16_t p = tr.nodes[u].parent_idx;
+                        if (p < 0 || static_cast<uint16_t>(p) >= u ||
+                            ng[static_cast<size_t>(p)].phase == EngineDeferredGrammarState::Phase::kDead) {
+                            ng[u].phase = EngineDeferredGrammarState::Phase::kDead;
+                        } else {
+                            ng[u] = ng[static_cast<size_t>(p)].clone();
+                            (void)ng[u].advance_token(eng->model_cfg, eng->vocab_table, tr.nodes[u].token_id);
+                        }
+                    }
+                    for (uint16_t u = 0u; u < tr.num_nodes; ++u) {
+                        if (ng[u].phase == EngineDeferredGrammarState::Phase::kDormantInThink) {
+                            mt.node_grammar_armed[u]       = 0u;
+                            mt.node_grammar_any_allowed[u] = 1u;
+                        } else {
+                            mt.node_grammar_armed[u] = 1u;
+                            const uint32_t n_ok =
+                                ng[u].compute_allowed_mask(eng->model_cfg, eng->vocab_table, gmask);
+                            mt.node_grammar_any_allowed[u] = (n_ok > 0u) ? 1u : 0u;
+                            uint32_t* dst_b = mt.global_grammar_bits.data() + static_cast<size_t>(u) * glob_words;
+                            for (uint32_t v = 0u; v < V && v < gmask.size(); ++v) {
+                                if (gmask[v] != 0u) dst_b[v >> 5u] |= (1u << (v & 31u));
+                            }
+                        }
+                    }
+                } else if (sl.grammar_allowed_vocab.size() == V) {
+                    bool any_ok = false;
+                    std::vector<uint32_t> one_row(glob_words, 0u);
+                    for (uint32_t v = 0u; v < V; ++v) {
+                        if (sl.grammar_allowed_vocab[v] != 0u) {
+                            any_ok = true;
+                            one_row[v >> 5u] |= (1u << (v & 31u));
+                        }
+                    }
+                    for (uint16_t u = 0u; u < tr.num_nodes; ++u) {
+                        mt.node_grammar_armed[u]       = 1u;
+                        mt.node_grammar_any_allowed[u] = any_ok ? 1u : 0u;
+                        std::memcpy(
+                            mt.global_grammar_bits.data() + static_cast<size_t>(u) * glob_words,
+                            one_row.data(),
+                            glob_words * sizeof(uint32_t));
+                    }
+                }
+            }
+        }
+    }
+
+    if (!gpu_engine::cluster_bcast_tree_verify_gpu(
+            eng,
+            verify_trees.data(),
+            gpu_runner ? gpu_metas.data() : nullptr,
+            static_cast<uint32_t>(verify_trees.size()),
+            eng->record_probes,
+            gpu_runner ? gpu_outcomes.data() : nullptr,
+            used_sharded_gpu_verify)) {
         return S16_ERR_RDMA_FAULT;
     }
     ++eng->metrics.steps_total;
@@ -920,53 +1012,62 @@ s16_status_t scheduler_driver_step(
     eng->metrics.last_step_ms = step_ms;
 
     /* Verify each slot's tree losslessly and queue CoalescedTruncate + Delta-Log Replay KDA Commit */
-    const uint32_t V = eng->model_cfg.vocab_size;
     size_t row_cursor = 0u;
     uint32_t total_verify_rows = 0u;
     for (const auto& tr : verify_trees) total_verify_rows += tr.num_nodes;
 
-    for (const auto& tr : verify_trees) {
+    for (size_t t_idx = 0u; t_idx < verify_trees.size(); ++t_idx) {
+        const auto& tr = verify_trees[t_idx];
         auto& sl = eng->slots[static_cast<size_t>(tr.slot)];
         const size_t tree_row_base = row_cursor;
-
-        float* tree_logits = eng->last_fwd.full_logits_f32.data() + row_cursor * V;
         row_cursor += tr.num_nodes;
 
-        const uint8_t* static_gmask =
-            (sl.has_grammar && sl.grammar_state.grammar == nullptr &&
-             sl.grammar_allowed_vocab.size() == V)
-                ? sl.grammar_allowed_vocab.data()
-                : nullptr;
-        const EngineDeferredGrammarState* pda_gstate =
-            (sl.has_grammar && sl.grammar_state.grammar != nullptr)
-                ? &sl.grammar_state
-                : nullptr;
-        const uint32_t* base_counts =
-            (sl.generated_tok_counts.size() == V) ? sl.generated_tok_counts.data() : nullptr;
+        uint16_t accepted_leaf_idx = 0u;
+        int32_t  bonus_token_id    = 0;
+        float*   tree_logits       = nullptr;
 
-        WireTreeCmd verify_cmd{};
-        prepare_penalized_filtered_tree_logits(
-            tr,
-            base_counts,
-            V,
-            sl.temperature,
-            sl.top_k,
-            sl.top_p,
-            sl.presence_penalty,
-            sl.frequency_penalty,
-            static_gmask,
-            tree_logits,
-            verify_cmd,
-            &eng->model_cfg,
-            &eng->vocab_table,
-            pda_gstate);
+        if (used_sharded_gpu_verify) {
+            accepted_leaf_idx = gpu_outcomes[t_idx].accepted_leaf_idx;
+            bonus_token_id    = gpu_outcomes[t_idx].bonus_token_id;
+        } else {
+            tree_logits = eng->last_fwd.full_logits_f32.data() + tree_row_base * V;
 
-        const auto outcome = cpu_ref::verify_speculative_tree_ref(verify_cmd, tree_logits, V);
-        /* Number of newly generated tokens accepted from draft + 1 bonus token:
-         * outcome.committed_count is path length tau (root + tau-1 draft tokens), plus bonus_token_id!
-         * Total new tokens emitted in this step = (tau - 1) draft tokens + 1 bonus token = tau! */
+            const uint8_t* static_gmask =
+                (sl.has_grammar && sl.grammar_state.grammar == nullptr &&
+                 sl.grammar_allowed_vocab.size() == V)
+                    ? sl.grammar_allowed_vocab.data()
+                    : nullptr;
+            const EngineDeferredGrammarState* pda_gstate =
+                (sl.has_grammar && sl.grammar_state.grammar != nullptr)
+                    ? &sl.grammar_state
+                    : nullptr;
+            const uint32_t* base_counts =
+                (sl.generated_tok_counts.size() == V) ? sl.generated_tok_counts.data() : nullptr;
+
+            WireTreeCmd verify_cmd{};
+            prepare_penalized_filtered_tree_logits(
+                tr,
+                base_counts,
+                V,
+                sl.temperature,
+                sl.top_k,
+                sl.top_p,
+                sl.presence_penalty,
+                sl.frequency_penalty,
+                static_gmask,
+                tree_logits,
+                verify_cmd,
+                &eng->model_cfg,
+                &eng->vocab_table,
+                pda_gstate);
+
+            const auto outcome = cpu_ref::verify_speculative_tree_ref(verify_cmd, tree_logits, V);
+            accepted_leaf_idx = outcome.accepted_leaf_idx;
+            bonus_token_id    = outcome.bonus_token_id;
+        }
+
         uint16_t path_indices[kMaxWireTreeNodes]{};
-        const uint32_t tau = tr.extract_root_to_leaf_path(outcome.accepted_leaf_idx, path_indices);
+        const uint32_t tau = tr.extract_root_to_leaf_path(accepted_leaf_idx, path_indices);
 
         eng->metrics.accepted_tokens_total += (tau > 0u ? (tau - 1u) : 0u);
         eng->tree_cost.observe_step(total_verify_rows, std::max<uint32_t>(1u, tau), step_ms / static_cast<float>(num_active));
@@ -978,8 +1079,8 @@ s16_status_t scheduler_driver_step(
             new_toks.push_back(tr.nodes[path_indices[k]].token_id);
             logit_src_nodes.push_back(path_indices[k - 1u]);
         }
-        new_toks.push_back(outcome.bonus_token_id);
-        logit_src_nodes.push_back(outcome.accepted_leaf_idx);
+        new_toks.push_back(bonus_token_id);
+        logit_src_nodes.push_back(accepted_leaf_idx);
 
         /* Truncate if stop/EOS/max_new_tokens is reached midway along the accepted speculative burst! */
         uint32_t actually_committed_path_nodes = 0u;
@@ -996,8 +1097,10 @@ s16_status_t scheduler_driver_step(
 
             const int32_t emit_t   = new_toks[i];
             const int32_t emit_pos = static_cast<int32_t>(sl.tokens.size());
-            const float lp = compute_selected_token_logprob(
-                tree_logits + static_cast<size_t>(src_node) * V, V, emit_t);
+            const float lp = used_sharded_gpu_verify
+                                 ? gpu_outcomes[t_idx].emitted_token_logprobs[std::min<size_t>(i, kMaxWireTreeNodes - 1u)]
+                                 : compute_selected_token_logprob(
+                                       tree_logits + static_cast<size_t>(src_node) * V, V, emit_t);
 
             sl.tokens.push_back(emit_t);
             if (emit_t >= 0 && static_cast<uint32_t>(emit_t) < V &&
@@ -1049,7 +1152,8 @@ s16_status_t scheduler_driver_step(
         pb.item.committed_count    = static_cast<int32_t>(actually_committed_path_nodes);
         pb.item.bonus_token_id     = sl.tokens.back();
         pb.item.accepted_tree_leaf = static_cast<int16_t>(effective_leaf);
-        pb.item.flags              = kTruncFlagReplayDeltaLog | (slot_finished ? kTruncFlagFinishedEos : 0u);
+        pb.item.flags              = static_cast<uint16_t>(kTruncFlagReplayDeltaLog) |
+                                     (slot_finished ? static_cast<uint16_t>(kTruncFlagFinishedEos) : 0u);
         pb.item.accepted_path_mask = accepted_mask;
         pb.has_tree                = true;
         pb.tree                    = tr;
@@ -1082,15 +1186,27 @@ void scheduler_refresh_metrics(s16_engine_s* eng) noexcept {
     for (const auto& sl : eng->slots) {
         if (sl.lifecycle != SlotLifecycle::kFree) ++act;
     }
-    eng->metrics.active_slots        = act;
-    eng->metrics.kv_used_pages       = eng->kv_kda.kv_vmm.used_pages();
-    eng->metrics.kv_free_pages       = eng->kv_kda.kv_vmm.free_pages();
-    eng->metrics.uma_allocated_bytes =
-        eng->slab_layout.total_slab_bytes + eng->kv_kda.kv_vmm.mapped_vmm_bytes() +
-        eng->kv_kda.kda_delta_mgr.total_committed_bytes();
-    eng->metrics.uma_available_bytes = eng->startup_agree.min_avail_ram_bytes;
-    eng->metrics.max_vrm_acpitz_c    = eng->thermal_state.max_vrm_acpitz_c;
-    eng->metrics.max_gpu_temp_c      = eng->thermal_state.max_gpu_temp_c;
+    eng->metrics.active_slots  = act;
+    eng->metrics.kv_used_pages = eng->kv_kda.kv_vmm.used_pages();
+    eng->metrics.kv_free_pages = eng->kv_kda.kv_vmm.free_pages();
+
+    const auto* gpu = gpu_engine::lookup_engine_gpu_runner(eng);
+    const auto* vt  = gpu_engine::query_gpu_backend_vtable();
+    if (gpu && vt && vt->allocated_device_bytes) {
+        eng->metrics.uma_allocated_bytes =
+            eng->slab_layout.total_slab_bytes + vt->allocated_device_bytes(gpu);
+    } else {
+        eng->metrics.uma_allocated_bytes =
+            eng->slab_layout.total_slab_bytes + eng->kv_kda.kv_vmm.mapped_vmm_bytes() +
+            eng->kv_kda.kda_delta_mgr.total_committed_bytes();
+    }
+    eng->metrics.uma_available_bytes = gpu_engine::query_host_mem_available_bytes_c();
+    eng->metrics.rdma_fault_code =
+        (eng->coherent_slab != nullptr)
+            ? static_cast<const GpuDirectRingControl*>(eng->coherent_slab)->fault.status
+            : 0u;
+    eng->metrics.max_vrm_acpitz_c = eng->thermal_state.max_vrm_acpitz_c;
+    eng->metrics.max_gpu_temp_c   = eng->thermal_state.max_gpu_temp_c;
     if (eng->fabric) {
         eng->metrics.rdma_bytes_tx_total = eng->fabric->total_tx_bytes();
         eng->metrics.rdma_bytes_rx_total = eng->fabric->total_rx_bytes();

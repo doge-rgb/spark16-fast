@@ -9,6 +9,7 @@
 
 #include "s16_cpu_ref.hpp"
 #include "s16_fast.h"
+#include "s16_gpu_engine.cuh"
 #include "s16_pack.h"
 #include "s16_pack_loader.hpp"
 #include "s16_rdma.hpp"
@@ -453,7 +454,10 @@ bool ShardedModelWeights::load_from_s16p_file(
     }
 
     pack::PackVmmLoader loader;
-    if (loader.load_file(path, {}, out_err) != S16_OK || !loader.is_loaded()) {
+    if (pack::load_pack_or_safetensors_auto(
+            path, nullptr, cfg, my_rank, world_sz, ep_sz, moe_tp_sz,
+            loader, nullptr, {}, out_err) != S16_OK ||
+        !loader.is_loaded()) {
         return false;
     }
 
@@ -740,7 +744,11 @@ bool ShardedModelWeights::load_from_s16p_file(
         bool dsp_prefixed = true;
 
         if (optional_dspark_path && optional_dspark_path[0] != '\0') {
-            if (dedicated_dsp_loader.load_file(optional_dspark_path, {}, out_err) != S16_OK) {
+            const s16_status_t dst = pack::is_safetensors_path(optional_dspark_path)
+                ? pack::load_dspark_safetensors_into_pack_loader(
+                      optional_dspark_path, cfg, my_rank, world_sz, dedicated_dsp_loader, {}, out_err)
+                : dedicated_dsp_loader.load_file(optional_dspark_path, {}, out_err);
+            if (dst != S16_OK) {
                 return false;
             }
             if (dedicated_dsp_loader.header().world_size != world_sz ||
@@ -908,44 +916,110 @@ void DistributedKvKdaStore::reset_slot(uint32_t slot) {
 }
 
 bool DistributedKvKdaStore::ensure_slot_pages_for_pos(uint32_t slot, uint32_t max_pos) {
-    if (slot >= slot_page_tables.size()) return false;
+    int32_t cow_src = -1;
+    int32_t cow_dst = -1;
+    return gpu_engine::ensure_slot_pages_for_pos_ex(*this, slot, max_pos, cow_src, cow_dst);
+}
+
+} // namespace s16::engine
+
+namespace s16::gpu_engine {
+
+void init_kv_kda_metadata_only_for_gpu(
+    engine::DistributedKvKdaStore& store,
+    const S16ModelConfig& cfg,
+    const S16ClusterTopology& topo,
+    uint32_t my_rank,
+    uint32_t world_size,
+    uint32_t max_slots,
+    uint32_t kv_pool_tokens)
+{
+    const uint32_t owner_ways = (world_size == 16u) ? 8u : 1u;
+    const OwnerCacheGeometry kv_geom = OwnerCacheGeometry::from_config(cfg, owner_ways);
+    store.kv_vmm.init(kv_geom, kv_pool_tokens);
+
+    const KdaStateGeometry kda_geom = KdaStateGeometry::from_config(cfg, world_size);
+    const uint32_t clamped_slots = std::clamp<uint32_t>(max_slots, 1u, S16_MAX_SLOTS);
+    store.kda_delta_mgr.init(kda_geom, clamped_slots, std::max<uint32_t>(2048u, clamped_slots * 8u));
+
+    const uint32_t max_snaps = std::max<uint32_t>(64u, store.kv_vmm.max_pages());
+    store.kda_snap_pool.init(max_snaps, true);
+    store.radix_cache.init(&store.kv_vmm, &store.kda_snap_pool, 0x533136ULL);
+
+    store.mla_ord_to_owned_slot.fill(-1);
+    store.owned_mla_count = 0u;
+    for (uint32_t ord = 0u; ord < cfg.num_mla_layers; ++ord) {
+        const bool owns = (world_size < 16u) || topo.is_mla_owner(my_rank, ord);
+        if (owns) {
+            store.mla_ord_to_owned_slot[ord] = static_cast<int32_t>(store.owned_mla_count++);
+        }
+    }
+
+    /* Omit multi-GiB host mla_pages / dsa_pages / slot_kda_ssm arrays when GPU runner owns device VMM! */
+    store.mla_pages.clear();
+    store.dsa_pages.clear();
+    store.slot_page_tables.assign(clamped_slots, {});
+    store.slot_seq_lens.assign(clamped_slots, 0u);
+    store.slot_kda_ssm.assign(clamped_slots, {});
+    store.slot_kda_conv.assign(clamped_slots, {});
+    store.slot_inflight_deltas.assign(clamped_slots, engine::DistributedKvKdaStore::InFlightTreeDelta{});
+    store.saved_kda_snapshots.clear();
+    store.slot_visual_embeds.assign(clamped_slots, {});
+    store.slot_visual_cursor.assign(clamped_slots, 0u);
+}
+
+bool ensure_slot_pages_for_pos_ex(
+    engine::DistributedKvKdaStore& store,
+    uint32_t slot,
+    uint32_t max_pos,
+    int32_t& out_cow_src_pid,
+    int32_t& out_cow_dst_pid)
+{
+    out_cow_src_pid = -1;
+    out_cow_dst_pid = -1;
+    if (slot >= store.slot_page_tables.size()) return false;
+
     const uint32_t needed_blocks = (max_pos / kKvPageTokens) + 1u;
-    auto& pt = slot_page_tables[slot];
+    auto& pt = store.slot_page_tables[slot];
     while (pt.size() < needed_blocks) {
-        uint32_t pid = kv_vmm.alloc_page();
+        uint32_t pid = store.kv_vmm.alloc_page();
         if (pid == kInvalidPageId) {
-            /* Evict unpinned Radix leaves on KV pressure */
-            radix_cache.evict_lru_leaves(8u);
-            pid = kv_vmm.alloc_page();
+            store.radix_cache.evict_lru_leaves(8u);
+            pid = store.kv_vmm.alloc_page();
             if (pid == kInvalidPageId) return false;
         }
         pt.push_back(pid);
     }
 
-    /* Ensure the trailing active write page is exclusively owned (COW split if shared with Radix!) */
     const uint32_t last_blk = max_pos / kKvPageTokens;
     bool copied = false;
     const uint32_t old_pid = pt[last_blk];
-    const uint32_t writable_pid = kv_vmm.ensure_writable_cow(old_pid, copied);
+    const uint32_t writable_pid = store.kv_vmm.ensure_writable_cow(old_pid, copied);
     if (writable_pid == kInvalidPageId) return false;
     if (copied) {
-        if (owned_mla_count > 0u) {
-            const size_t mla_stride = static_cast<size_t>(owned_mla_count) * kKvPageTokens;
-            std::memcpy(mla_pages.data() + static_cast<size_t>(writable_pid) * mla_stride,
-                        mla_pages.data() + static_cast<size_t>(old_pid) * mla_stride,
+        out_cow_src_pid = static_cast<int32_t>(old_pid);
+        out_cow_dst_pid = static_cast<int32_t>(writable_pid);
+        if (!store.mla_pages.empty() && store.owned_mla_count > 0u) {
+            const size_t mla_stride = static_cast<size_t>(store.owned_mla_count) * kKvPageTokens;
+            std::memcpy(store.mla_pages.data() + static_cast<size_t>(writable_pid) * mla_stride,
+                        store.mla_pages.data() + static_cast<size_t>(old_pid) * mla_stride,
                         mla_stride * sizeof(MlaFp8TokenEntry));
         }
-        const uint32_t num_mla = kv_vmm.geometry().num_mla_layers;
-        if (num_mla > 0u) {
+        const uint32_t num_mla = store.kv_vmm.geometry().num_mla_layers;
+        if (!store.dsa_pages.empty() && num_mla > 0u) {
             const size_t dsa_stride = static_cast<size_t>(num_mla) * kKvPageTokens;
-            std::memcpy(dsa_pages.data() + static_cast<size_t>(writable_pid) * dsa_stride,
-                        dsa_pages.data() + static_cast<size_t>(old_pid) * dsa_stride,
+            std::memcpy(store.dsa_pages.data() + static_cast<size_t>(writable_pid) * dsa_stride,
+                        store.dsa_pages.data() + static_cast<size_t>(old_pid) * dsa_stride,
                         dsa_stride * sizeof(DsaIndexKTokenEntry));
         }
         pt[last_blk] = writable_pid;
     }
     return true;
 }
+
+} // namespace s16::gpu_engine
+
+namespace s16::engine {
 
 void DistributedKvKdaStore::commit_tree_truncation(
     const S16ModelConfig& cfg,
