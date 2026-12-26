@@ -1251,6 +1251,10 @@ protected:
         return static_cast<uint32_t>(S16ClusterTopology::kMaxBlueFlameInlineBytes);
     }
 
+    virtual bool transport_is_hardware_rdma() const noexcept {
+        return false;
+    }
+
     /* Byte offsets of control cells inside coherent_slab_base */
     size_t peer_rx_flag_slab_offset(uint32_t slot_idx, uint32_t src_rank, S16HcaRole rail) const noexcept;
     size_t rx_consumed_flag_slab_offset(uint32_t slot_idx, uint32_t consumer_rank) const noexcept;
@@ -1286,6 +1290,7 @@ protected:
         S16HcaRole rail,
         uint64_t expected_seq) noexcept;
 
+    void note_peer_wire_seq(uint32_t src_rank, uint64_t wseq) noexcept;
     bool wait_for_tx_slot_credit(uint32_t slot_idx, uint32_t dst_rank) noexcept;
     bool release_rx_slot_credit(
         uint32_t slot_idx,
@@ -1333,16 +1338,25 @@ protected:
     /* Data-plane monotonic sequence & per-slot/peer backpressure tracking */
     uint64_t wire_op_seq_ = 0ULL;
     std::array<std::array<uint64_t, kMaxFabricPeers>, kGpuDirectRingSlots> last_sent_slot_seq_{};
+    std::array<std::atomic<uint64_t>, kMaxFabricPeers> max_observed_peer_seq_{};
     std::atomic<uint32_t> ep_num_experts_{0u};
 
+    /* Reusable collective scratch buffers (eliminates per-call heap allocations) */
+    std::array<std::vector<float>, 8> scratch_island_a_f32_{};
+    std::array<std::vector<float>, 8> scratch_island_b_f32_{};
+    std::array<std::vector<float>, 6> scratch_sub_f32_{};
+    std::vector<uint8_t>              scratch_bundle_u8_{};
+
     /* 1-Sided RDMA Control Ring state (protected against concurrent proxy relay on Rank 3) */
-    std::mutex          ctrl_mu_;
-    RdmaCtrlCreditState ctrl_credits_{};
-    uint64_t            next_ctrl_rx_seq_             = 1ULL;
-    uint64_t            next_ctrl_relay_seq_          = 1ULL;
-    uint64_t            ctrl_sync_floor_seq_          = 0ULL;
-    uint64_t            last_forwarded_subtree_b_ack_ = 0ULL;
-    uint16_t            next_burst_id_                = 1u;
+    std::mutex            ctrl_mu_;
+    RdmaCtrlCreditState   ctrl_credits_{};
+    uint64_t              next_ctrl_rx_seq_             = 1ULL;
+    uint64_t              next_ctrl_relay_seq_          = 1ULL;
+    uint64_t              ctrl_sync_floor_seq_          = 0ULL;
+    uint64_t              last_forwarded_subtree_b_ack_ = 0ULL;
+    uint16_t              next_burst_id_                = 1u;
+    std::atomic<bool>     ctrl_dirty_since_sync_{false};
+    std::atomic<uint64_t> ctrl_next_relay_seq_hint_{1ULL};
 
     struct LoopbackCtrlMsg {
         StepCmdHeader        hdr{};
@@ -1359,6 +1373,7 @@ protected:
     };
     std::mutex                proxy_mu_;
     std::vector<ArmedGpuStep> armed_gpu_steps_;
+    std::atomic<uint32_t>     armed_gpu_step_count_{0u};
     std::thread               proxy_thread_;
     std::atomic<uint64_t>     proxy_completed_steps_{0ULL};
 

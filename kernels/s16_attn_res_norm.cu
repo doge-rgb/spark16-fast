@@ -92,6 +92,25 @@ __global__ void s16_attn_res_init_l0_kernel(
         }
     }
 
+    /* Pad SfAtom32x4 unused K-blocks & trailing 128-row atom padding with neutral 0x7Fu (1.0f) */
+    if (out_h_attn0_fp8 != nullptr && out_h_attn0_sfatom != nullptr) {
+        for (uint32_t kb = num_k_blocks + tid; kb < padded_k_blocks; kb += blockDim.x) {
+            out_h_attn0_sfatom[SfAtom32x4::swizzled_offset(row, kb, padded_k_blocks)] =
+                sm121::dev_ue8m0_from_bits(0x7Fu);
+        }
+        if (row + 1u == num_tokens) {
+            const size_t padded_rows = sm121::dev_padded_rows_128(num_tokens);
+            const size_t pad_rows_cnt = padded_rows - num_tokens;
+            const size_t total_pad = pad_rows_cnt * padded_k_blocks;
+            for (size_t idx = tid; idx < total_pad; idx += blockDim.x) {
+                const size_t pr = num_tokens + (idx / padded_k_blocks);
+                const size_t pk = idx % padded_k_blocks;
+                out_h_attn0_sfatom[SfAtom32x4::swizzled_offset(pr, pk, padded_k_blocks)] =
+                    sm121::dev_ue8m0_from_bits(0x7Fu);
+            }
+        }
+    }
+
     /* Handle any tail elements if hidden_size is not a multiple of 32 in synthetic tests */
     for (uint32_t col = (num_k_blocks << 5u) + tid; col < hidden_size; col += blockDim.x) {
         const float xf = x_embed[row_off + col].to_float();
@@ -176,21 +195,29 @@ __global__ void s16_attn_res_fused_aggregate_kernel(
         const float c_score =
             res_norm_weight[col].to_float() * res_proj_weight[col].to_float();
 
-        for (uint32_t r = 0u; r < nvb; ++r) {
-            const float vr = inout_bank[bank_row + static_cast<size_t>(r) * hidden_size + col].to_float();
-            local_dot[r] += vr * c_score;
-            local_sq[r]  += vr * vr;
+        #pragma unroll
+        for (uint32_t r = 0u; r < kMaxAttnResCandidates; ++r) {
+            if (r < nvb) {
+                const float vr =
+                    inout_bank[bank_row + static_cast<size_t>(r) * hidden_size + col].to_float();
+                local_dot[r] += vr * c_score;
+                local_sq[r]  += vr * vr;
+            } else if (r == nvb) {
+                local_dot[r] += p_val * c_score;
+                local_sq[r]  += p_val * p_val;
+            }
         }
-        local_dot[nvb] += p_val * c_score;
-        local_sq[nvb]  += p_val * p_val;
     }
 
-    for (uint32_t r = 0u; r < num_cands; ++r) {
-        const float wd = sm121::warp_sum_f32(local_dot[r]);
-        const float ws = sm121::warp_sum_f32(local_sq[r]);
-        if (lane == 0u) {
-            smem.cand_dot[r][warp_id] = wd;
-            smem.cand_sq[r][warp_id]  = ws;
+    #pragma unroll
+    for (uint32_t r = 0u; r < kMaxAttnResCandidates; ++r) {
+        if (r < num_cands) {
+            const float wd = sm121::warp_sum_f32(local_dot[r]);
+            const float ws = sm121::warp_sum_f32(local_sq[r]);
+            if (lane == 0u) {
+                smem.cand_dot[r][warp_id] = wd;
+                smem.cand_sq[r][warp_id]  = ws;
+            }
         }
     }
     __syncthreads();
@@ -294,6 +321,24 @@ __global__ void s16_attn_res_fused_aggregate_kernel(
                     const size_t sf_off = SfAtom32x4::swizzled_offset(row, kb, padded_k_blocks);
                     out_normed_sfatom[sf_off] = sm121::dev_ue8m0_from_bits(sc_ue8);
                 }
+            }
+        }
+    }
+
+    if (out_normed_fp8 != nullptr && out_normed_sfatom != nullptr) {
+        for (uint32_t kb = num_k_blocks + tid; kb < padded_k_blocks; kb += blockDim.x) {
+            out_normed_sfatom[SfAtom32x4::swizzled_offset(row, kb, padded_k_blocks)] =
+                sm121::dev_ue8m0_from_bits(0x7Fu);
+        }
+        if (row + 1u == num_tokens) {
+            const size_t padded_rows = sm121::dev_padded_rows_128(num_tokens);
+            const size_t pad_rows_cnt = padded_rows - num_tokens;
+            const size_t total_pad = pad_rows_cnt * padded_k_blocks;
+            for (size_t idx = tid; idx < total_pad; idx += blockDim.x) {
+                const size_t pr = num_tokens + (idx / padded_k_blocks);
+                const size_t pk = idx % padded_k_blocks;
+                out_normed_sfatom[SfAtom32x4::swizzled_offset(pr, pk, padded_k_blocks)] =
+                    sm121::dev_ue8m0_from_bits(0x7Fu);
             }
         }
     }

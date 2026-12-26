@@ -1106,6 +1106,26 @@ __global__ void s16_gpu_sharded_penalty_grammar_gumbel_max_kernel(
     }
 }
 
+__device__ __forceinline__ uint32_t dev_extract_root_to_leaf_path(
+    const WireTreeCmd& tree,
+    uint16_t leaf_idx,
+    uint16_t* out_path)
+{
+    if (leaf_idx >= tree.num_nodes) return 0u;
+    uint32_t len = 0u;
+    int16_t cur = static_cast<int16_t>(leaf_idx);
+    while (cur >= 0 && len < kMaxWireTreeNodes) {
+        ++len;
+        cur = tree.nodes[cur].parent_idx;
+    }
+    cur = static_cast<int16_t>(leaf_idx);
+    for (uint32_t s = 0u; s < len && cur >= 0; ++s) {
+        out_path[len - 1u - s] = static_cast<uint16_t>(cur);
+        cur = tree.nodes[cur].parent_idx;
+    }
+    return len;
+}
+
 __global__ void s16_gpu_sharded_nucleus_tree_verify_kernel(
     const WireTreeCmd* __restrict__ d_tree_cmd,
     const float* __restrict__ local_logits,
@@ -1158,7 +1178,8 @@ __global__ void s16_gpu_sharded_nucleus_tree_verify_kernel(
         const uint64_t s_seed = dev_derive_philox_step_seed(tree.philox_seed, tree.philox_step);
         const uint32_t c_dom  = (mode == SpecVerifyMode::kBlockVerify) ? kDomainBlockU : kDomainUniform;
 
-        uint16_t subtree_sz[32]{};
+        uint16_t* subtree_sz = smem.p1_subtree_sz;
+        for (uint32_t i = 0u; i < 32u; ++i) subtree_sz[i] = 0u;
         if (mode == SpecVerifyMode::kBlockVerify) {
             for (int i = static_cast<int>(W) - 1; i >= 0; --i) {
                 subtree_sz[i] = static_cast<uint16_t>(subtree_sz[i] + 1u);
@@ -1190,7 +1211,7 @@ __global__ void s16_gpu_sharded_nucleus_tree_verify_kernel(
         float    bonus_lp  = 0.0f;
 
         while (true) {
-            uint16_t children[32]{};
+            uint16_t* children = smem.p1_children;
             uint32_t n_ch = 0u;
             for (uint16_t c = static_cast<uint16_t>(cur_node + 1u); c < W; ++c) {
                 if (tree.nodes[c].parent_idx == static_cast<int16_t>(cur_node)) {
@@ -1251,7 +1272,7 @@ __global__ void s16_gpu_sharded_nucleus_tree_verify_kernel(
             double   rem            = 1.0;
             int32_t  accepted_child = -1;
             int32_t  last_pos_child = -1;
-            int32_t  tested_toks[32]{};
+            int32_t* tested_toks    = smem.p1_tested_toks;
             uint32_t n_tested       = 0u;
 
             for (uint32_t j = 0u; j < n_ch; ++j) {
@@ -1308,8 +1329,8 @@ __global__ void s16_gpu_sharded_nucleus_tree_verify_kernel(
             break;
         }
 
-        uint16_t path[32]{};
-        const uint32_t tau = tree.extract_root_to_leaf_path(cur_node, path);
+        uint16_t* path = smem.p1_path;
+        const uint32_t tau = dev_extract_root_to_leaf_path(tree, cur_node, path);
         uint32_t pmask = 0u;
         for (uint32_t s = 0u; s < tau; ++s) {
             pmask |= (1u << path[s]);
@@ -1335,8 +1356,8 @@ __global__ void s16_gpu_sharded_nucleus_tree_verify_kernel(
 
     /* Reconstruct root -> u draft ancestor tokens (excluding root node 0 anchor) */
     if (tid == 0u) {
-        uint16_t path[32]{};
-        const uint32_t plen = tree.extract_root_to_leaf_path(static_cast<uint16_t>(u), path);
+        uint16_t* path = smem.p1_path;
+        const uint32_t plen = dev_extract_root_to_leaf_path(tree, static_cast<uint16_t>(u), path);
         const uint32_t alen = (plen > 1u) ? (plen - 1u) : 0u;
         for (uint32_t i = 0u; i < 32u; ++i) {
             smem.anc_toks[i] = (i < alen) ? tree.nodes[path[i + 1u]].token_id : -1;

@@ -19,6 +19,22 @@
 
 namespace s16 {
 
+S16_HOST_DEVICE inline uint32_t f32_to_bits_hd(float f) noexcept {
+#if defined(__CUDA_ARCH__)
+    return __float_as_uint(f);
+#else
+    return std::bit_cast<uint32_t>(f);
+#endif
+}
+
+S16_HOST_DEVICE inline float bits_to_f32_hd(uint32_t u) noexcept {
+#if defined(__CUDA_ARCH__)
+    return __uint_as_float(u);
+#else
+    return std::bit_cast<float>(u);
+#endif
+}
+
 /* ============================================================================
  * 1. IEEE 754 BFloat16 (Round-to-Nearest-Even)
  * ============================================================================ */
@@ -27,14 +43,14 @@ struct bf16_t {
     uint16_t bits;
 
     constexpr bf16_t() noexcept = default;
-    constexpr explicit bf16_t(uint16_t raw_bits) noexcept : bits(raw_bits) {}
+    S16_HOST_DEVICE constexpr explicit bf16_t(uint16_t raw_bits) noexcept : bits(raw_bits) {}
 
-    static constexpr bf16_t from_bits(uint16_t raw_bits) noexcept {
+    S16_HOST_DEVICE static constexpr bf16_t from_bits(uint16_t raw_bits) noexcept {
         return bf16_t{raw_bits};
     }
 
     S16_HOST_DEVICE static inline bf16_t from_float(float f) noexcept {
-        const uint32_t u = std::bit_cast<uint32_t>(f);
+        const uint32_t u = f32_to_bits_hd(f);
         /* NaN: exp == 0xFF and mantissa != 0 -> force quiet NaN bit 0x0040 */
         if (((u & 0x7F800000u) == 0x7F800000u) && ((u & 0x007FFFFFu) != 0u)) {
             return bf16_t{static_cast<uint16_t>((u >> 16u) | 0x0040u)};
@@ -47,11 +63,11 @@ struct bf16_t {
 
     S16_HOST_DEVICE inline float to_float() const noexcept {
         const uint32_t u = static_cast<uint32_t>(bits) << 16u;
-        return std::bit_cast<float>(u);
+        return bits_to_f32_hd(u);
     }
 
-    constexpr bool operator==(const bf16_t& o) const noexcept { return bits == o.bits; }
-    constexpr bool operator!=(const bf16_t& o) const noexcept { return bits != o.bits; }
+    S16_HOST_DEVICE constexpr bool operator==(const bf16_t& o) const noexcept { return bits == o.bits; }
+    S16_HOST_DEVICE constexpr bool operator!=(const bf16_t& o) const noexcept { return bits != o.bits; }
 };
 static_assert(sizeof(bf16_t) == 2, "bf16_t must be 2 bytes");
 static_assert(alignof(bf16_t) == 2, "bf16_t must be 2-byte aligned");
@@ -66,13 +82,13 @@ struct fp8_e4m3_t {
     static constexpr float kMaxFinite = 448.0f;
 
     constexpr fp8_e4m3_t() noexcept = default;
-    constexpr explicit fp8_e4m3_t(uint8_t raw_bits) noexcept : bits(raw_bits) {}
+    S16_HOST_DEVICE constexpr explicit fp8_e4m3_t(uint8_t raw_bits) noexcept : bits(raw_bits) {}
 
-    static constexpr fp8_e4m3_t from_bits(uint8_t raw_bits) noexcept {
+    S16_HOST_DEVICE static constexpr fp8_e4m3_t from_bits(uint8_t raw_bits) noexcept {
         return fp8_e4m3_t{raw_bits};
     }
 
-    constexpr bool is_nan() const noexcept {
+    S16_HOST_DEVICE constexpr bool is_nan() const noexcept {
         return (bits & 0x7Fu) == 0x7Fu;
     }
 
@@ -83,23 +99,23 @@ struct fp8_e4m3_t {
 
         if (exp == 0xFu && mant == 0x7u) {
             const uint32_t qnan = (sign << 31u) | 0x7FC00000u;
-            return std::bit_cast<float>(qnan);
+            return bits_to_f32_hd(qnan);
         }
         if (exp == 0u) {
             /* Subnormal: (-1)^sign * (mant / 8) * 2^-6 = mant * 2^-9 */
             if (mant == 0u) {
-                return std::bit_cast<float>(sign << 31u);
+                return bits_to_f32_hd(sign << 31u);
             }
             const float val = static_cast<float>(mant) * (1.0f / 512.0f);
             return sign ? -val : val;
         }
         /* Normal: exp in 1..15 -> FP32 biased exp = (exp - 7) + 127 = exp + 120 */
         const uint32_t f32_bits = (sign << 31u) | ((exp + 120u) << 23u) | (mant << 20u);
-        return std::bit_cast<float>(f32_bits);
+        return bits_to_f32_hd(f32_bits);
     }
 
     S16_HOST_DEVICE static inline fp8_e4m3_t from_float_sat(float x) noexcept {
-        const uint32_t u = std::bit_cast<uint32_t>(x);
+        const uint32_t u = f32_to_bits_hd(x);
         const uint8_t sign = static_cast<uint8_t>((u >> 24u) & 0x80u);
         const uint32_t abs_u = u & 0x7FFFFFFFu;
 
@@ -108,7 +124,7 @@ struct fp8_e4m3_t {
             return fp8_e4m3_t{static_cast<uint8_t>(sign | 0x7Fu)};
         }
         /* Saturate Inf and values >= 448.0f (0x43E00000) to +-448.0 (0x7E / 0xFE) */
-        const float ax = std::bit_cast<float>(abs_u);
+        const float ax = bits_to_f32_hd(abs_u);
         if (ax >= kMaxFinite) {
             return fp8_e4m3_t{static_cast<uint8_t>(sign | 0x7Eu)};
         }
@@ -116,7 +132,11 @@ struct fp8_e4m3_t {
         if (ax < 0.015625f) {
             /* Scale by 2^9 = 512.0f and apply exact IEEE RNE */
             const float scaled = ax * 512.0f;
+#if defined(__CUDA_ARCH__)
+            const float fl = floorf(scaled);
+#else
             const float fl = std::floor(scaled);
+#endif
             const float diff = scaled - fl;
             uint32_t m = static_cast<uint32_t>(fl);
             if (diff > 0.5f || (diff == 0.5f && ((m & 1u) != 0u))) {
@@ -152,8 +172,8 @@ struct fp8_e4m3_t {
                                                static_cast<uint8_t>(m3))};
     }
 
-    constexpr bool operator==(const fp8_e4m3_t& o) const noexcept { return bits == o.bits; }
-    constexpr bool operator!=(const fp8_e4m3_t& o) const noexcept { return bits != o.bits; }
+    S16_HOST_DEVICE constexpr bool operator==(const fp8_e4m3_t& o) const noexcept { return bits == o.bits; }
+    S16_HOST_DEVICE constexpr bool operator!=(const fp8_e4m3_t& o) const noexcept { return bits != o.bits; }
 };
 static_assert(sizeof(fp8_e4m3_t) == 1, "fp8_e4m3_t must be 1 byte");
 
@@ -165,30 +185,30 @@ struct ue8m0_t {
     uint8_t bits;
 
     constexpr ue8m0_t() noexcept = default;
-    constexpr explicit ue8m0_t(uint8_t raw_bits) noexcept : bits(raw_bits) {}
+    S16_HOST_DEVICE constexpr explicit ue8m0_t(uint8_t raw_bits) noexcept : bits(raw_bits) {}
 
-    static constexpr ue8m0_t from_bits(uint8_t raw_bits) noexcept {
+    S16_HOST_DEVICE static constexpr ue8m0_t from_bits(uint8_t raw_bits) noexcept {
         return ue8m0_t{raw_bits};
     }
 
-    constexpr bool is_nan() const noexcept {
+    S16_HOST_DEVICE constexpr bool is_nan() const noexcept {
         return bits == 0xFFu;
     }
 
     S16_HOST_DEVICE inline float to_float() const noexcept {
         if (bits == 0xFFu) {
-            return std::bit_cast<float>(0x7FC00000u);
+            return bits_to_f32_hd(0x7FC00000u);
         }
         if (bits == 0x00u) {
             /* Exact 2^-127 in IEEE 754 FP32 subnormal form (0x00400000) */
-            return std::bit_cast<float>(0x00400000u);
+            return bits_to_f32_hd(0x00400000u);
         }
-        return std::bit_cast<float>(static_cast<uint32_t>(bits) << 23u);
+        return bits_to_f32_hd(static_cast<uint32_t>(bits) << 23u);
     }
 
     /* Matches PTX 9.1/9.2 cvt.rp.ue8m0x2.f32: smallest 2^(e - 127) >= positive_scale */
     S16_HOST_DEVICE static inline ue8m0_t ceil_pow2(float positive_scale) noexcept {
-        const uint32_t u = std::bit_cast<uint32_t>(positive_scale);
+        const uint32_t u = f32_to_bits_hd(positive_scale);
         const uint32_t abs_u = u & 0x7FFFFFFFu;
         if (abs_u >= 0x7F800000u) {
             /* Inf or NaN -> 0xFF */
@@ -217,21 +237,23 @@ struct ue8m0_t {
     }
 
     S16_HOST_DEVICE static inline ue8m0_t from_amax_for_e4m3(float amax) noexcept {
-        if (std::isnan(amax) || std::isinf(amax)) {
+        const uint32_t abs_u = f32_to_bits_hd(amax) & 0x7FFFFFFFu;
+        if (abs_u >= 0x7F800000u) {
             return ue8m0_t{0xFFu};
         }
-        return ceil_pow2(std::fabs(amax) * (1.0f / fp8_e4m3_t::kMaxFinite));
+        return ceil_pow2(bits_to_f32_hd(abs_u) * (1.0f / fp8_e4m3_t::kMaxFinite));
     }
 
     S16_HOST_DEVICE static inline ue8m0_t from_amax_for_e2m1(float amax) noexcept {
-        if (std::isnan(amax) || std::isinf(amax)) {
+        const uint32_t abs_u = f32_to_bits_hd(amax) & 0x7FFFFFFFu;
+        if (abs_u >= 0x7F800000u) {
             return ue8m0_t{0xFFu};
         }
-        return ceil_pow2(std::fabs(amax) * (1.0f / 6.0f));
+        return ceil_pow2(bits_to_f32_hd(abs_u) * (1.0f / 6.0f));
     }
 
-    constexpr bool operator==(const ue8m0_t& o) const noexcept { return bits == o.bits; }
-    constexpr bool operator!=(const ue8m0_t& o) const noexcept { return bits != o.bits; }
+    S16_HOST_DEVICE constexpr bool operator==(const ue8m0_t& o) const noexcept { return bits == o.bits; }
+    S16_HOST_DEVICE constexpr bool operator!=(const ue8m0_t& o) const noexcept { return bits != o.bits; }
 };
 static_assert(sizeof(ue8m0_t) == 1, "ue8m0_t must be 1 byte");
 
@@ -250,12 +272,12 @@ struct mxfp4_e2m1x2_t {
     static constexpr float kMaxFinite = 6.0f;
 
     constexpr mxfp4_e2m1x2_t() noexcept = default;
-    constexpr explicit mxfp4_e2m1x2_t(uint8_t raw_bits) noexcept : bits(raw_bits) {}
-    constexpr mxfp4_e2m1x2_t(uint8_t even_nibble, uint8_t odd_nibble) noexcept
+    S16_HOST_DEVICE constexpr explicit mxfp4_e2m1x2_t(uint8_t raw_bits) noexcept : bits(raw_bits) {}
+    S16_HOST_DEVICE constexpr mxfp4_e2m1x2_t(uint8_t even_nibble, uint8_t odd_nibble) noexcept
         : bits(static_cast<uint8_t>((even_nibble & 0x0Fu) | ((odd_nibble & 0x0Fu) << 4u))) {}
 
-    constexpr uint8_t even_nibble() const noexcept { return static_cast<uint8_t>(bits & 0x0Fu); }
-    constexpr uint8_t odd_nibble() const noexcept { return static_cast<uint8_t>((bits >> 4u) & 0x0Fu); }
+    S16_HOST_DEVICE constexpr uint8_t even_nibble() const noexcept { return static_cast<uint8_t>(bits & 0x0Fu); }
+    S16_HOST_DEVICE constexpr uint8_t odd_nibble() const noexcept { return static_cast<uint8_t>((bits >> 4u) & 0x0Fu); }
 
     S16_HOST_DEVICE static constexpr float decode_nibble(uint8_t nib) noexcept {
         constexpr float lut[16] = {
@@ -277,13 +299,13 @@ struct mxfp4_e2m1x2_t {
      * 0.25 -> 0.0 (000), 0.75 -> 1.0 (010), 1.25 -> 1.0 (010), 1.75 -> 2.0 (100),
      * 2.50 -> 2.0 (100), 3.50 -> 4.0 (110), 5.00 -> 4.0 (110). */
     S16_HOST_DEVICE static inline uint8_t encode_e2m1_rne(float x) noexcept {
-        const uint32_t u = std::bit_cast<uint32_t>(x);
+        const uint32_t u = f32_to_bits_hd(x);
         const uint8_t sign = static_cast<uint8_t>((u >> 28u) & 0x08u);
         const uint32_t abs_u = u & 0x7FFFFFFFu;
         if (abs_u > 0x7F800000u) {
             return 0u; /* satfinite maps NaN to +0.0 */
         }
-        const float ax = std::bit_cast<float>(abs_u);
+        const float ax = bits_to_f32_hd(abs_u);
         uint8_t mag = 0u;
         if (ax <= 0.25f) {
             mag = 0u; /* 0.0 (even) */
@@ -550,12 +572,12 @@ struct InlineW2ScaleDesc {
     static constexpr uint32_t kMaxBlocks1Bit = 22u;
     static constexpr uint32_t kMaxBlocks2Bit = 11u;
 
-    constexpr InlineW2ScaleDesc() noexcept : word(0u) {}
-    constexpr explicit InlineW2ScaleDesc(uint32_t raw) noexcept : word(raw) {}
+    S16_HOST_DEVICE constexpr InlineW2ScaleDesc() noexcept : word(0u) {}
+    S16_HOST_DEVICE constexpr explicit InlineW2ScaleDesc(uint32_t raw) noexcept : word(raw) {}
 
-    constexpr uint32_t mode() const noexcept { return word & 0x3u; }
-    constexpr bool is_inline() const noexcept { return mode() != 0u; }
-    constexpr uint8_t min_exp() const noexcept { return static_cast<uint8_t>((word >> 2u) & 0xFFu); }
+    S16_HOST_DEVICE constexpr uint32_t mode() const noexcept { return word & 0x3u; }
+    S16_HOST_DEVICE constexpr bool is_inline() const noexcept { return mode() != 0u; }
+    S16_HOST_DEVICE constexpr uint8_t min_exp() const noexcept { return static_cast<uint8_t>((word >> 2u) & 0xFFu); }
 
     static inline bool try_pack(
         const ue8m0_t* scales,

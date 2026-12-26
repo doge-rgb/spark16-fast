@@ -51,6 +51,10 @@ struct alignas(16) float4 {
     float x, y, z, w;
 };
 
+constexpr inline uint2 make_uint2(uint32_t x, uint32_t y) noexcept {
+    return uint2{x, y};
+}
+
 constexpr inline uint4 make_uint4(uint32_t x, uint32_t y, uint32_t z, uint32_t w) noexcept {
     return uint4{x, y, z, w};
 }

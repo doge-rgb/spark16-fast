@@ -31,7 +31,15 @@ $(BUILD_DIR)/test_cuda_host_launchers_asan: tests/test_cuda_host_launchers.cpp $
 $(BUILD_DIR)/test_cuda_host_launchers_tsan: tests/test_cuda_host_launchers.cpp $(CUDA_HOST_TU_SRCS) $(CUDA_TEST_CPUREF_SRCS) $(CUDA_TRACK_HEADERS) | $(BUILD_DIR)
 	$(CXX) $(SANITIZE_TSAN_FLAGS) $(CUDA_TEST_CPUREF_FLAGS) tests/test_cuda_host_launchers.cpp $(CUDA_HOST_TU_SRCS) $(CUDA_TEST_CPUREF_SRCS) -o $@ $(HOST_LIBS)
 
-.PHONY: audit-sm121 check-cuda-device-syntax test-cuda-host test-cuda-host-asan test-cuda-host-tsan
+.PHONY: audit-sm121 check-cuda-device-syntax test-cuda-host test-cuda-host-asan test-cuda-host-tsan test-cuda-gpu-parity
+
+CUDA_KERNEL_TUS := $(wildcard kernels/*.cu)
+
+$(BUILD_DIR)/test_cuda_sm121_gpu_parity: tests/test_cuda_sm121_gpu_parity.cu $(CUDA_KERNEL_TUS) $(CUDA_HOST_TU_SRCS) $(CUDA_PURE_CPU_REF) $(CUDA_TRACK_HEADERS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) tests/test_cuda_sm121_gpu_parity.cu $(CUDA_KERNEL_TUS) $(CUDA_HOST_TU_SRCS) $(CUDA_PURE_CPU_REF) -o $@ $(HOST_LIBS)
+
+test-cuda-gpu-parity: $(BUILD_DIR)/test_cuda_sm121_gpu_parity
+	./$(BUILD_DIR)/test_cuda_sm121_gpu_parity
 
 audit-sm121:
 	python3 tools/audit_sm121_kernels.py --selftest

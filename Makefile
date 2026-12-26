@@ -47,7 +47,7 @@ SANITIZE_TSAN_FLAGS := -std=c++20 -O1 -g $(WARN_FLAGS) -fsanitize=thread -fno-om
 NVCC               ?= nvcc
 NVCC_SM121_GENCODE := -gencode arch=compute_121a,code=sm_121a
 NVCC_PTXAS_FLAGS   := -Xptxas=-v,--warn-on-spills
-NVCCFLAGS          := -std=c++20 -O3 --cudart=static $(NVCC_SM121_GENCODE) $(NVCC_PTXAS_FLAGS) \
+NVCCFLAGS          := -std=c++20 -O3 --cudart=static --expt-relaxed-constexpr $(NVCC_SM121_GENCODE) $(NVCC_PTXAS_FLAGS) \
                       $(INC_DIRS) $(IBVERBS_FLAGS) \
                       -Xcompiler "-fPIC -Wall -Wextra $(ARCH_FLAGS)"
 

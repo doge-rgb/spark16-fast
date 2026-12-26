@@ -510,8 +510,7 @@ __device__ __forceinline__ uint32_t dev_inline_w2_unpack_4scales(uint32_t word, 
 #define S16_DEV_HAS_SM121_MMA 0
 #endif
 
-#if S16_DEV_HAS_SM121_MMA && defined(__CUDACC_VER_MAJOR__) && \
-    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
+#if S16_DEV_HAS_SM121_MMA && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ >= 13)
 #define S16_DEV_HAS_PTX92_CVT 1
 #else
 #define S16_DEV_HAS_PTX92_CVT 0
@@ -679,6 +678,17 @@ __device__ __forceinline__ uint16_t bf16x2_scale_to_e4m3x2_ptx(
     return static_cast<uint16_t>(e0) | (static_cast<uint16_t>(e1) << 8u);
 }
 
+/* Single-lane FP32 -> saturating E4M3 via PTX cvt.rn.satfinite.e4m3x2.f32 */
+__device__ __forceinline__ uint8_t f32_to_e4m3_rn_sat_ptx(float val) {
+#if S16_DEV_HAS_PTX92_CVT
+    uint16_t out2 = 0u;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(out2) : "f"(0.0f), "f"(val));
+    return static_cast<uint8_t>(out2 & 0xFFu);
+#else
+    return fp8_e4m3_t::from_float_sat(val).bits;
+#endif
+}
+
 /* Warp-cooperative block-32 dynamic MXFP8 quantizer (32 lanes = 1 block of 32 elements) */
 __device__ __forceinline__ void warp_quantize_block32_mxfp8(
     float lane_val,
@@ -693,7 +703,56 @@ __device__ __forceinline__ void warp_quantize_block32_mxfp8(
         return;
     }
     const float inv_s = ue8m0_inv_scale_f32(sc);
-    out_lane_e4m3 = fp8_e4m3_t::from_float_sat(lane_val * inv_s).bits;
+    out_lane_e4m3 = f32_to_e4m3_rn_sat_ptx(lane_val * inv_s);
+}
+
+/* Quad-vectorized (4 lanes x uint4 = 32 BF16s, 8 blocks/warp = 256 BF16s/pass) MXFP8 quantizer */
+__device__ __forceinline__ void quad_quantize_8x_block32_bf16_to_mxfp8(
+    const uint4& v_bf16x8,
+    uint2& out_e4m3x8,
+    uint8_t& out_ue8m0)
+{
+    const float f0 = dev_bf16_from_bits(static_cast<uint16_t>(v_bf16x8.x & 0xFFFFu)).to_float();
+    const float f1 = dev_bf16_from_bits(static_cast<uint16_t>(v_bf16x8.x >> 16u)).to_float();
+    const float f2 = dev_bf16_from_bits(static_cast<uint16_t>(v_bf16x8.y & 0xFFFFu)).to_float();
+    const float f3 = dev_bf16_from_bits(static_cast<uint16_t>(v_bf16x8.y >> 16u)).to_float();
+    const float f4 = dev_bf16_from_bits(static_cast<uint16_t>(v_bf16x8.z & 0xFFFFu)).to_float();
+    const float f5 = dev_bf16_from_bits(static_cast<uint16_t>(v_bf16x8.z >> 16u)).to_float();
+    const float f6 = dev_bf16_from_bits(static_cast<uint16_t>(v_bf16x8.w & 0xFFFFu)).to_float();
+    const float f7 = dev_bf16_from_bits(static_cast<uint16_t>(v_bf16x8.w >> 16u)).to_float();
+
+    float amax = fmaxf(fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3))),
+                       fmaxf(fmaxf(fabsf(f4), fabsf(f5)), fmaxf(fabsf(f6), fabsf(f7))));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+
+    const uint8_t sc = ue8m0_from_amax_e4m3_ptx(amax);
+    out_ue8m0 = sc;
+    if (sc == 0xFFu) {
+        out_e4m3x8 = make_uint2(0x7F7F7F7Fu, 0x7F7F7F7Fu);
+        return;
+    }
+    const float inv_s = ue8m0_inv_scale_f32(sc);
+#if S16_DEV_HAS_PTX92_CVT
+    uint16_t p01 = 0u, p23 = 0u, p45 = 0u, p67 = 0u;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(p01) : "f"(f1 * inv_s), "f"(f0 * inv_s));
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(p23) : "f"(f3 * inv_s), "f"(f2 * inv_s));
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(p45) : "f"(f5 * inv_s), "f"(f4 * inv_s));
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(p67) : "f"(f7 * inv_s), "f"(f6 * inv_s));
+    out_e4m3x8 = make_uint2(
+        static_cast<uint32_t>(p01) | (static_cast<uint32_t>(p23) << 16u),
+        static_cast<uint32_t>(p45) | (static_cast<uint32_t>(p67) << 16u));
+#else
+    const uint32_t w0 = static_cast<uint32_t>(fp8_e4m3_t::from_float_sat(f0 * inv_s).bits)
+                      | (static_cast<uint32_t>(fp8_e4m3_t::from_float_sat(f1 * inv_s).bits) << 8u)
+                      | (static_cast<uint32_t>(fp8_e4m3_t::from_float_sat(f2 * inv_s).bits) << 16u)
+                      | (static_cast<uint32_t>(fp8_e4m3_t::from_float_sat(f3 * inv_s).bits) << 24u);
+    const uint32_t w1 = static_cast<uint32_t>(fp8_e4m3_t::from_float_sat(f4 * inv_s).bits)
+                      | (static_cast<uint32_t>(fp8_e4m3_t::from_float_sat(f5 * inv_s).bits) << 8u)
+                      | (static_cast<uint32_t>(fp8_e4m3_t::from_float_sat(f6 * inv_s).bits) << 16u)
+                      | (static_cast<uint32_t>(fp8_e4m3_t::from_float_sat(f7 * inv_s).bits) << 24u);
+    out_e4m3x8 = make_uint2(w0, w1);
+#endif
 }
 
 /* 4.5 Programmatic Dependent Launch (PDL: griddepcontrol) */

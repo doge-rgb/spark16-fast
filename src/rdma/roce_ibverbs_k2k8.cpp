@@ -677,7 +677,7 @@ bool transition_rc_qp_to_rts(
 {
     /* 1. RESET -> INIT */
     ibv_qp_attr init_attr{};
-    init_attr.qp_state        = IBV_QP_INIT;
+    init_attr.qp_state        = IBV_QPS_INIT;
     init_attr.pkey_index      = 0u;
     init_attr.port_num        = ib_port_num;
     init_attr.qp_access_flags =
@@ -692,7 +692,7 @@ bool transition_rc_qp_to_rts(
 
     /* 2. INIT -> RTR (RoCEv2 global GRH, GID index 3, hop_limit=1, traffic_class=0) */
     ibv_qp_attr rtr_attr{};
-    rtr_attr.qp_state              = IBV_QP_RTR;
+    rtr_attr.qp_state              = IBV_QPS_RTR;
     rtr_attr.path_mtu              = path_mtu;
     rtr_attr.dest_qp_num           = remote_ep.qpn;
     rtr_attr.rq_psn                = remote_ep.psn;
@@ -719,7 +719,7 @@ bool transition_rc_qp_to_rts(
 
     /* 3. RTR -> RTS (fast RoCE recovery timeout=10, retry_cnt=7, rnr_retry=7) */
     ibv_qp_attr rts_attr{};
-    rts_attr.qp_state      = IBV_QP_RTS;
+    rts_attr.qp_state      = IBV_QPS_RTS;
     rts_attr.timeout       = timeout;
     rts_attr.retry_cnt     = retry_cnt;
     rts_attr.rnr_retry     = rnr_retry;
@@ -743,6 +743,9 @@ public:
     IbverbsK2K8Fabric() {
         for (auto& row : peer_qp_slot_) {
             row.fill(kInvalidQpSlot);
+        }
+        for (auto& row : qp_post_cnt_) {
+            row.fill(0u);
         }
     }
 
@@ -936,6 +939,14 @@ public:
             return false;
         }
 
+        if (const char* caller_cpu = std::getenv("S16_RDMA_CALLER_CPU");
+            caller_cpu && caller_cpu[0] != '\0') {
+            const int32_t parsed_cpu = parse_proxy_cpu_spec(caller_cpu);
+            if (parsed_cpu >= 0) {
+                (void)pin_current_thread_to_cpu(parsed_cpu);
+            }
+        }
+
         start_proxy_thread();
         return true;
     }
@@ -953,6 +964,9 @@ public:
         }
         for (auto& row : peer_qp_slot_) {
             row.fill(kInvalidQpSlot);
+        }
+        for (auto& row : qp_post_cnt_) {
+            row.fill(0u);
         }
         base_ready_.store(false, std::memory_order_release);
     }
@@ -998,14 +1012,16 @@ protected:
         req.flag_seq_val     = flag_seq_val;
         req.remote_rkey      = remote_rkey;
         req.wr_id            = (static_cast<uint64_t>(dst_rank) << 56u) | flag_seq_val;
-        req.signal_flag      = true;
 
         uint32_t vendor_err = 0u;
         bool ok = false;
         {
             std::lock_guard<std::mutex> lk(rail_mu_[rl]);
-            if (hcas_[rl].pending_signaled_sends() >= 32u) {
-                if (hcas_[rl].poll_send_cq(32u, &vendor_err) < 0) {
+            /* Signal every 8th post per QP (<= 16 SQ WQEs per signal vs 128-entry SQ depth),
+             * cutting ConnectX-7 CQE PCIe DMA & CQ polling overhead by 8x. */
+            req.signal_flag = ((++qp_post_cnt_[dst_rank][rl] & 7u) == 0u);
+            if (hcas_[rl].pending_signaled_sends() >= 4u) {
+                if (hcas_[rl].poll_send_cq(16u, &vendor_err) < 0) {
                     latch_fault(RingFaultStatus::kIbvWcError, dst_rank, rail, flag_seq_val, vendor_err);
                     return false;
                 }
@@ -1051,6 +1067,10 @@ protected:
         return min_inline_bytes_;
     }
 
+    bool transport_is_hardware_rdma() const noexcept override {
+        return true;
+    }
+
 private:
     static constexpr uint32_t kInvalidQpSlot = 0xFFFFFFFFu;
 
@@ -1059,6 +1079,7 @@ private:
     std::array<ibv_gid, kMaxHcaRails>                               local_gids_{};
     std::array<uint16_t, kMaxHcaRails>                              local_lids_{};
     std::array<std::array<uint32_t, kMaxHcaRails>, kMaxFabricPeers> peer_qp_slot_{};
+    std::array<std::array<uint32_t, kMaxHcaRails>, kMaxFabricPeers> qp_post_cnt_{};
     std::array<std::array<uint32_t, kMaxHcaRails>, kMaxFabricPeers> local_psn_{};
     std::array<DirectSlabMrInfo, kMaxFabricPeers>                   peer_mrs_{};
     K2K8WiredBootstrapMesh                                          bootstrap_mesh_{};

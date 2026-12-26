@@ -41,9 +41,9 @@ __device__ __forceinline__ float eval_tree_conv4_silu(
                 x_win[3 - step_back] = x_raw[static_cast<size_t>(p) * proj_dim + ch].to_float();
                 cur = p;
             } else {
-                /* Reached tree root: read remaining history from base_hist[3 - rem] */
+                /* Reached tree root: read remaining history from base_hist[2 - (rem - step_back)] */
                 for (int rem = step_back; rem <= 3; ++rem) {
-                    const int hist_slot = 3 - rem; /* 2 = t-1, 1 = t-2, 0 = t-3 */
+                    const int hist_slot = 2 - (rem - step_back); /* 2 = t-1, 1 = t-2, 0 = t-3 */
                     if (base_hist != nullptr && hist_slot >= 0) {
                         x_win[3 - rem] =
                             base_hist[static_cast<size_t>(hist_slot) * proj_dim + ch].to_float();
@@ -284,15 +284,19 @@ __global__ void s16_kda_delta_log_tree_verify_kernel(
                 __syncthreads();
 
                 if (p >= 0) {
-                    uint16_t anc_path[S16_DSPARK_MAX_TREE_NODES];
-                    uint32_t anc_len = 0u;
-                    int16_t cur = p;
-                    while (cur >= 0 && anc_len < S16_DSPARK_MAX_TREE_NODES) {
-                        anc_path[anc_len++] = static_cast<uint16_t>(cur);
-                        cur = smem.sm_parent[cur];
+                    if (tid == 0u) {
+                        uint32_t alen = 0u;
+                        int16_t cur = p;
+                        while (cur >= 0 && alen < S16_DSPARK_MAX_TREE_NODES) {
+                            smem.sm_anc_path[alen++] = static_cast<uint16_t>(cur);
+                            cur = smem.sm_parent[cur];
+                        }
+                        smem.sm_anc_len = alen;
                     }
+                    __syncthreads();
+                    const uint32_t anc_len = smem.sm_anc_len;
                     for (uint32_t idx = anc_len; idx > 0u; --idx) {
-                        const uint32_t anc = anc_path[idx - 1u];
+                        const uint32_t anc = smem.sm_anc_path[idx - 1u];
                         const size_t anc_off =
                             ((static_cast<size_t>(slot) * num_tree_nodes + anc) * local_heads + h) * head_dim;
                         if (tid < head_dim) {
@@ -524,18 +528,20 @@ __global__ void s16_kda_chunk_wy_prefill_kernel(
 
         /* Step 3: Solve 4 x (B_C=16 x 16) unit-lower-triangular WY system T_wy = (I + A)^(-1) */
         /* 3a: Parallel diagonal 16x16 sub-block inversion across 4 sub-chunks b = 0..3 */
-        const uint32_t sub_b   = tid >> 5u; /* warp 0..3 owns diagonal block b = 0..3 */
-        const uint32_t lane    = tid & 31u;
-        if (sub_b < 4u && lane < S16_K31_KDA_SUBCHUNK_BC) {
+        const uint32_t sub_b = tid >> 5u; /* warp 0..3 owns diagonal block b = 0..3 */
+        const uint32_t lane  = tid & 31u;
+        if (sub_b < 4u) {
             const uint32_t base = sub_b * S16_K31_KDA_SUBCHUNK_BC;
             const uint32_t col  = base + lane;
-            for (uint32_t r = lane + 1u; r < S16_K31_KDA_SUBCHUNK_BC; ++r) {
-                const uint32_t row = base + r;
-                float acc = 0.0f;
-                for (uint32_t m = col; m < row; ++m) {
-                    acc += smem.sm_A[row][m] * smem.sm_Twy[m][col];
+            for (uint32_t r = 1u; r < S16_K31_KDA_SUBCHUNK_BC; ++r) {
+                if (lane < r) {
+                    const uint32_t row = base + r;
+                    float acc = 0.0f;
+                    for (uint32_t m = col; m < row; ++m) {
+                        acc += smem.sm_A[row][m] * smem.sm_Twy[m][col];
+                    }
+                    smem.sm_Twy[row][col] = -acc;
                 }
-                smem.sm_Twy[row][col] = -acc;
                 __syncwarp();
             }
         }
@@ -573,58 +579,60 @@ __global__ void s16_kda_chunk_wy_prefill_kernel(
             }
         }
 
-        /* Step 4: Compute exact per-row-v V_new, O^(c), and S^(c+1) for all v in 0..head_dim-1
-         * Each thread tid < head_dim owns output value channel v = tid (row tid of S [D, D])! */
-        if (tid < head_dim) {
-            float* s_row = s_state + static_cast<size_t>(tid) * head_dim;
-            float v_new[S16_K31_KDA_CHUNK_BT];
+        /* Step 4: Compute exact per-row-v V_new, O^(c), and S^(c+1) for all v in 0..head_dim-1.
+         * Reuses smem.sm_A[64][64] across 64-channel sub-passes so 0 bytes of local stack are used! */
+        for (uint32_t v_base = 0u; v_base < head_dim; v_base += S16_K31_KDA_CHUNK_BT) {
+            const uint32_t v_col = v_base + tid;
+            if (tid < S16_K31_KDA_CHUNK_BT && v_col < head_dim) {
+                float* s_row = s_state + static_cast<size_t>(v_col) * head_dim;
 
-            for (uint32_t i = 0u; i < chunk_len; ++i) {
-                /* u_iv = sum_{j<=i} T_wy[i, j] * beta[j] * V[j, v] */
-                float u_iv = 0.0f;
-                float ws_iv = 0.0f;
-                for (uint32_t j = 0u; j <= i; ++j) {
-                    const float tw = smem.sm_Twy[i][j];
-                    const float bj = beta[static_cast<size_t>(c_start + j) * local_heads + h];
-                    const size_t off_j = (static_cast<size_t>(c_start + j) * local_heads + h) * head_dim;
-                    u_iv += tw * bj * v_conv[off_j + tid];
+                for (uint32_t i = 0u; i < chunk_len; ++i) {
+                    /* u_iv = sum_{j<=i} T_wy[i, j] * beta[j] * V[j, v] */
+                    float u_iv  = 0.0f;
+                    float ws_iv = 0.0f;
+                    for (uint32_t j = 0u; j <= i; ++j) {
+                        const float tw = smem.sm_Twy[i][j];
+                        const float bj = beta[static_cast<size_t>(c_start + j) * local_heads + h];
+                        const size_t off_j = (static_cast<size_t>(c_start + j) * local_heads + h) * head_dim;
+                        u_iv += tw * bj * v_conv[off_j + v_col];
 
-                    float kj_s = 0.0f;
-                    for (uint32_t d = 0u; d < head_dim; ++d) {
-                        kj_s += (k_hat[off_j + d] * exp2f(smem.sm_gamma[j][d])) * s_row[d];
+                        float kj_s = 0.0f;
+                        for (uint32_t d = 0u; d < head_dim; ++d) {
+                            kj_s += (k_hat[off_j + d] * exp2f(smem.sm_gamma[j][d])) * s_row[d];
+                        }
+                        ws_iv += tw * bj * kj_s;
                     }
-                    ws_iv += tw * bj * kj_s;
+                    smem.sm_A[i][tid] = u_iv - ws_iv;
                 }
-                v_new[i] = u_iv - ws_iv;
-            }
 
-            /* Emit O^(c)[i, v] = s_kda * ((Q[i] * 2^Gamma[i]) . S[v, :]) + sum_{j<=i} A_qk[i, j] * v_new[j] */
-            for (uint32_t i = 0u; i < chunk_len; ++i) {
-                const size_t off_i = (static_cast<size_t>(c_start + i) * local_heads + h) * head_dim;
-                float inter_o = 0.0f;
-                for (uint32_t d = 0u; d < head_dim; ++d) {
-                    inter_o += (q_hat[off_i + d] * exp2f(smem.sm_gamma[i][d])) * s_row[d];
-                }
-                float intra_o = 0.0f;
-                for (uint32_t j = 0u; j <= i; ++j) {
-                    intra_o += smem.sm_Aqk[i][j] * v_new[j];
-                }
-                out_attn_f32[off_i + tid] = s_kda * inter_o + intra_o;
-            }
-
-            /* Propagate S^(c+1)[v, d] = S^(c)[v, d] * 2^(Gamma[L-1, d]) + sum_i v_new[i] * K[i, d] * 2^(Gamma[L-1, d] - Gamma[i, d]) */
-            const uint32_t last_i = chunk_len - 1u;
-            for (uint32_t d = 0u; d < head_dim; ++d) {
-                const float g_end = smem.sm_gamma[last_i][d];
-                float s_next = s_row[d] * exp2f(g_end);
+                /* Emit O^(c)[i, v] = s_kda * ((Q[i] * 2^Gamma[i]) . S[v, :]) + sum_{j<=i} A_qk[i, j] * v_new[j] */
                 for (uint32_t i = 0u; i < chunk_len; ++i) {
                     const size_t off_i = (static_cast<size_t>(c_start + i) * local_heads + h) * head_dim;
-                    s_next += v_new[i] * (k_hat[off_i + d] * exp2f(g_end - smem.sm_gamma[i][d]));
+                    float inter_o = 0.0f;
+                    for (uint32_t d = 0u; d < head_dim; ++d) {
+                        inter_o += (q_hat[off_i + d] * exp2f(smem.sm_gamma[i][d])) * s_row[d];
+                    }
+                    float intra_o = 0.0f;
+                    for (uint32_t j = 0u; j <= i; ++j) {
+                        intra_o += smem.sm_Aqk[i][j] * smem.sm_A[j][tid];
+                    }
+                    out_attn_f32[off_i + v_col] = s_kda * inter_o + intra_o;
                 }
-                s_row[d] = s_next;
+
+                /* Propagate S^(c+1)[v, d] = S^(c)[v, d] * 2^(Gamma[L-1, d]) + sum_i v_new[i] * K[i, d] * 2^(Gamma[L-1, d] - Gamma[i, d]) */
+                const uint32_t last_i = chunk_len - 1u;
+                for (uint32_t d = 0u; d < head_dim; ++d) {
+                    const float g_end = smem.sm_gamma[last_i][d];
+                    float s_next = s_row[d] * exp2f(g_end);
+                    for (uint32_t i = 0u; i < chunk_len; ++i) {
+                        const size_t off_i = (static_cast<size_t>(c_start + i) * local_heads + h) * head_dim;
+                        s_next += smem.sm_A[i][tid] * (k_hat[off_i + d] * exp2f(g_end - smem.sm_gamma[i][d]));
+                    }
+                    s_row[d] = s_next;
+                }
             }
+            __syncthreads();
         }
-        __syncthreads();
     }
 }
 

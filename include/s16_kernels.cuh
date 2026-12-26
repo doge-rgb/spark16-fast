@@ -56,7 +56,9 @@ struct alignas(128) KdaTreeVerifySmem {
     float   sm_v_cur[S16_K31_KDA_HEAD_DIM];                            /*    512 B */
     float   sm_expg_cur[S16_K31_KDA_HEAD_DIM];                         /*    512 B */
     float   sm_beta[S16_DSPARK_MAX_TREE_NODES];                        /*    128 B */
-    int16_t sm_parent[S16_DSPARK_MAX_TREE_NODES];                      /*     64 B */
+    int16_t  sm_parent[S16_DSPARK_MAX_TREE_NODES];                      /*     64 B */
+    uint16_t sm_anc_path[S16_DSPARK_MAX_TREE_NODES];                    /*     64 B */
+    uint32_t sm_anc_len;                                                /*      4 B */
 };
 static_assert(sizeof(KdaTreeVerifySmem) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
 
@@ -113,23 +115,69 @@ struct alignas(128) MoeRouterCsr1CtaSmem {
     uint32_t expert_cursors[S16_K31_NUM_EXPERTS]; /* 3,584 B */
     uint16_t bucket_lists[4][S16_K31_NUM_EXPERTS];/* 7,168 B */
     uint32_t bucket_counts[4];                    /*    16 B */
+    uint16_t chosen_ids[S16_K31_NUM_EXPERTS_PER_TOKEN]; /* 32 B */
     float    warp_partial[32];                    /*   128 B */
 };
 static_assert(sizeof(MoeRouterCsr1CtaSmem) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
 
-/* 144-CTA LPT Grouped MXFP8 x MXFP4 W13+SiTU+Quant & W2 SMEM (M_TILE = 32, K_STEP = 128) */
+/* Multi-CTA Per-Token Router Scorer SMEM (for M > 8 parallel expert scoring) */
+struct alignas(128) MoeRouterScoreMultiCtaSmem {
+    float    probs[S16_K31_NUM_EXPERTS];                  /* 3,584 B */
+    float    biased_scores[S16_K31_NUM_EXPERTS];          /* 3,584 B */
+    uint16_t chosen_ids[S16_K31_NUM_EXPERTS_PER_TOKEN];   /*    32 B */
+};
+static_assert(sizeof(MoeRouterScoreMultiCtaSmem) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
+
+/* 192-CTA LPT Grouped MXFP8 x MXFP4 W13+SiTU+Quant & W2 SMEM (M_TILE = 32, K_STEP = 256 = 128B MXFP4!) */
 struct alignas(128) MoeLptMxfp4TileSmem {
     static constexpr uint32_t kMTile = 32u;
-    static constexpr uint32_t kKStep = 128u;
-    uint8_t  sm_act_fp8[kMTile][kKStep]; /* 4,096 B */
-    uint8_t  sm_act_sfa[kMTile][4];      /*   128 B */
+    static constexpr uint32_t kKStep = 256u;
+    uint8_t  sm_act_fp8[kMTile][kKStep]; /* 8,192 B */
+    uint8_t  sm_act_sfa[kMTile][8];      /*   256 B */
     int32_t  sm_token_rows[kMTile];      /*   128 B */
     int32_t  sm_topk_slots[kMTile];      /*   128 B */
     float    sm_weights[kMTile];         /*   128 B */
-    float    sm_epi_situ[kMTile][32];    /* 4,096 B (for block-32 MXFP8 epilogue quant!) */
+    float    sm_epi_situ[kMTile][32];    /* 4,096 B (Intra-CTA K-split gate & block-32 MXFP8 quant) */
+    float    sm_epi_up[kMTile][32];      /* 4,096 B (Intra-CTA K-split up accumulator reduction) */
     uint32_t task_idx;
 };
 static_assert(sizeof(MoeLptMxfp4TileSmem) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
+
+/* Narrow-M & Wave-Balanced BF16 / MXFP4 Fast-Path GEMM SMEM Structs (all <= 25 KiB << 101,376 B) */
+template <uint32_t CTA_WARPS, uint32_t MAX_M>
+struct alignas(128) Bf16NarrowMSubtileSmem {
+    float sm_red[CTA_WARPS][MAX_M];
+};
+static_assert(sizeof(Bf16NarrowMSubtileSmem<8u, 8u>) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
+
+template <uint32_t N_WARPS, uint32_t SK_WARPS>
+struct alignas(128) Bf16TcRegBM32Smem {
+    static constexpr uint32_t kNTile = N_WARPS * 8u;
+    static constexpr uint32_t kKStep = SK_WARPS * 64u;
+    uint16_t sm_a[32][kKStep + 8u];
+    float    sm_red[(SK_WARPS > 1u) ? SK_WARPS : 1u][32][kNTile];
+};
+static_assert(sizeof(Bf16TcRegBM32Smem<1u, 4u>) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
+static_assert(sizeof(Bf16TcRegBM32Smem<2u, 2u>) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
+static_assert(sizeof(Bf16TcRegBM32Smem<4u, 1u>) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
+
+struct alignas(128) Bf16Tc64x64SwizzleSmem {
+    uint16_t sm_a[64][40]; /* 5,120 B */
+    uint16_t sm_b[64][40]; /* 5,120 B */
+};
+static_assert(sizeof(Bf16Tc64x64SwizzleSmem) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
+
+template <uint32_t MAX_M_ROWS, uint32_t N_WARPS, uint32_t SK_WARPS>
+struct alignas(128) Mxfp8Mxfp4WaveBalSmem {
+    static constexpr uint32_t kNTile  = N_WARPS * 8u;
+    static constexpr uint32_t kKbStep = SK_WARPS * 8u;
+    uint8_t sm_act_fp8[MAX_M_ROWS][kKbStep * 32u];
+    uint8_t sm_act_sfa[MAX_M_ROWS][kKbStep];
+    float   sm_red[(SK_WARPS > 1u) ? SK_WARPS : 1u][MAX_M_ROWS][kNTile];
+};
+static_assert(sizeof(Mxfp8Mxfp4WaveBalSmem<16u, 2u, 2u>) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
+static_assert(sizeof(Mxfp8Mxfp4WaveBalSmem<32u, 2u, 2u>) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
+static_assert(sizeof(Mxfp8Mxfp4WaveBalSmem<32u, 4u, 1u>) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
 
 /* BF16 / MXFP8 2D-TMA Double-Buffered Dense & shared_experts GEMM SMEM (64x64x64 x 2 stages) */
 struct alignas(128) DenseGemmTma2StageSmem {
@@ -220,6 +268,10 @@ struct alignas(128) ShardedNucleusVerifySmem {
     float    row_sum_exp;
     float    tau_threshold;
     int32_t  max_tie_global_v;
+    uint16_t p1_subtree_sz[32];    /*  64 B */
+    uint16_t p1_children[32];      /*  64 B */
+    int32_t  p1_tested_toks[32];   /* 128 B */
+    uint16_t p1_path[32];          /*  64 B */
 };
 static_assert(sizeof(ShardedNucleusVerifySmem) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
 
@@ -698,6 +750,29 @@ cudaError_t launch_dense_gemm_bf16_or_mxfp8_wormhole(
     GpuDirectRingControl* d_ring_ctrl,/* optional 2-wave Wormhole HOST_NUMA doorbell */
     uint32_t* d_wave_cta_counters,    /* [2] wave arrival counters */
     uint64_t wormhole_seq,
+    cudaStream_t stream);
+
+/* Exact FP32-output sm_121a Tensor-Core GEMM launchers (mxf8f6f4.m16n8k32 & m16n8k16.bf16) */
+cudaError_t launch_gemm_mxfp8_mxfp4_sm121_f32(
+    const bf16_t* d_act_bf16,                   /* [M, K], dynamically quantized per-32 to MXFP8 */
+    const mxfp4_e2m1x2_t* d_wt_packed,          /* [N, K / 2] */
+    const ue8m0_t* d_wt_sfatom,                 /* SfAtom32x4 swizzled scales (or nullptr if hybrid) */
+    const uint8_t* d_wt_hybrid_blob,            /* optional Hybrid 1b/2b/raw row stream */
+    const uint32_t* d_wt_hybrid_offs,           /* optional [N] byte offsets */
+    const InlineW2ScaleDesc* d_wt_inline_descs, /* optional [N] 32-bit inline descriptors */
+    float* d_out_f32,                           /* [M, N] exact FP32 Tensor-Core accumulator output */
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    cudaStream_t stream);
+
+cudaError_t launch_gemm_bf16_sm121_f32(
+    const bf16_t* d_a_bf16,                     /* [M, K] */
+    const bf16_t* d_w_bf16,                     /* [N, K] */
+    float* d_out_f32,                           /* [M, N] exact FP32 Tensor-Core accumulator output */
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
     cudaStream_t stream);
 
 /* 4.5 kernels/s16_dspark_lmhead_vision_sm121.cu */
