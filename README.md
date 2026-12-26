@@ -66,8 +66,8 @@ All `spark16-fast` live cluster rows are **`not measured (cluster powered off fo
 | Workload & Measurement Regime | Best Measured 16-Node SGLang (`R6v5`/`R6v4`/`R6v2`/`R3`) | `spark16-fast` **Default Lossless** (`BF16` Dense + `MXFP4` Routed) **[Target — `not measured`]** | Lossless Speedup vs. Best SGLang | Opt-In Lossy `--dense-mxfp8` *(Requires 4/4 Quality Gate)* **[Target — `not measured`]** |
 | :--- | :--- | :--- | :--- | :--- |
 | **`C=1` Non-Spec Decode (`M=1`)** | **`12.50 tok/s`** (`79.96 ms`, `R3`) | **`~25.5 – 27.0 tok/s`** (`~38.0 ms` DRAM floor) | **`~2.05× – 2.16×`** (LPDDR5x physics ceiling) | `~42 – 46 tok/s` (`~22–24 ms`) |
-| **`C=1` Speculative Decode (`Tree-DSpark`)** | **`28.15 tok/s`** (`126.33 ms`, `R6v4`; `33.0–37.6` code/math `R6v5`) | **`85 – 135 tok/s`** (`W=16..24`, `s16sim`: `115.7 tok/s`) | **`~3.0× – 4.8×`** vs `R6v4` | `125 – 175 tok/s` (`~4.4× – 6.2×`) |
-| **`C=8` Matched-Concurrency Decode** | **`49.89 tok/s`** (`C=8` measured peak, `R6v4`) | **`165 – 235 tok/s`** (`W=12`, `s16sim`: `220.1 tok/s`, `<=131K` tok/slot KV) | **`~3.3× – 4.7×`** (matched `C=8`) | `240 – 330 tok/s` (`~4.8× – 6.6×`) |
+| **`C=1` Speculative Decode (`Tree-DSpark`)** | **`28.15 tok/s`** (`126.33 ms`, `R6v4`; `33.0–37.6` code/math `R6v5`) | **`85 – 135 tok/s`** (`W=16..24`, `s16sim`: `114.9 tok/s`) | **`~3.0× – 4.8×`** vs `R6v4` | `125 – 175 tok/s` (`~4.4× – 6.2×`) |
+| **`C=8` Matched-Concurrency Decode** | **`49.89 tok/s`** (`C=8` measured peak, `R6v4`) | **`165 – 235 tok/s`** (`W=12`, `s16sim`: `219.6 tok/s`, `<=131K` tok/slot KV) | **`~3.3× – 4.7×`** (matched `C=8`) | `240 – 330 tok/s` (`~4.8× – 6.6×`) |
 | **`C=16..32` Medium-Batch Decode** | SGLang `C>=16` **`not measured`** (`49.89` @ `C=8`, `R6v4`) | **`250 – 520 tok/s`** (`M=128..256`, `<=32.8K` tok/slot @ `C=32`) | **`~5.0× – 10.4×`** vs `R6v4` peak | `380 – 720 tok/s` (`~7.6× – 14.4×`) |
 | **`C=64..256` High-Batch Ridge Decode** | SGLang `C>=16` **`not measured`** (`49.89` @ `C=8`; naive KDA branches OOM `C>=16..24`) | **`2,400 – 3,350+ tok/s`** (`M=1024..2048`, Delta-Log KDA; **`<=4,100` mean KV tok/slot @ `C=256`**) | **`~48× – 67×`** vs `R6v4` peak | **`3,500 – 5,200+ tok/s`** (**`~70× – 104×`** vs `R6v4` peak) |
 | **`65K` Cold `SP=16 + EP=16` Prefill** | **`660.87 tok/s`** (`99.164 s`, **`16.50 TB` RDMA**, `R6v2`) | **`6,000 – 6,800 tok/s`** (`~9.6–10.9 s`, **`61.5 GB` RDMA**) | **`~9.1× – 10.3×`** (**`268×` less RDMA**) | `8,500 – 10,000 tok/s` (`~12.9× – 15.1×`) |
@@ -84,9 +84,9 @@ Because speculative decode throughput scales linearly with expected accepted tok
 
 | Regime (Default Lossless BF16 Dense) | Step Time (`s16sim`) | `E[tau] = 3.514` *(Measured `R6v5` Linear)* | `E[tau] = 4.5` | `E[tau] = 5.5` | `E[tau] = 6.5` | `E[tau] = 8.0` | Anchor Baseline (`R6v4`) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| **`C=1` Single-Stream (`W=20`)** | `65.1 ms` | `54.0 tok/s` (`1.92×`) | `69.1 tok/s` (`2.45×`) | `84.5 tok/s` (`3.00×`) | `99.8 tok/s` (`3.55×`) | `122.9 tok/s` (`4.36×`) | `28.15 tok/s` (`C=1`) |
-| **`C=8` Matched-Concurrency (`W=12`)** | `203.5 ms` | `138.1 tok/s` (`2.77×`) | `176.9 tok/s` (`3.55×`) | `216.2 tok/s` (`4.33×`) | `255.5 tok/s` (`5.12×`) | `314.5 tok/s` (`6.30×`) | `49.89 tok/s` (`C=8`) |
-| **`C=256` Ridge-Batch (`W=8`, `<=4.1K` ctx/slot)** | `530.2 ms` | `1,696.7 tok/s` (`34.0×`) | `2,172.8 tok/s` (`43.6×`) | `2,655.6 tok/s` (`53.2×`) | `3,138.4 tok/s` (`62.9×`) | `3,862.7 tok/s` (`77.4×`) | `49.89 tok/s` (`C=8` peak; `C>=16` `not measured`) |
+| **`C=1` Single-Stream (`W=20`)** | `66.1 ms` | `53.1 tok/s` (`1.89×`) | `68.1 tok/s` (`2.42×`) | `83.2 tok/s` (`2.96×`) | `98.3 tok/s` (`3.49×`) | `121.0 tok/s` (`4.30×`) | `28.15 tok/s` (`C=1`) |
+| **`C=8` Matched-Concurrency (`W=12`)** | `204.0 ms` | `137.8 tok/s` (`2.76×`) | `176.5 tok/s` (`3.54×`) | `215.7 tok/s` (`4.32×`) | `254.9 tok/s` (`5.11×`) | `313.7 tok/s` (`6.29×`) | `49.89 tok/s` (`C=8`) |
+| **`C=256` Ridge-Batch (`W=8`, `<=4.1K` ctx/slot)** | `531.9 ms` | `1,691.4 tok/s` (`33.9×`) | `2,165.9 tok/s` (`43.4×`) | `2,647.3 tok/s` (`53.1×`) | `3,128.6 tok/s` (`62.7×`) | `3,850.6 tok/s` (`77.2×`) | `49.89 tok/s` (`C=8` peak; `C>=16` `not measured`) |
 
 ### 3. Measured SGLang Baselines on Spark16 (Ordered Newest-First)
 

@@ -9,6 +9,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -721,16 +722,372 @@ void test_end_to_end_cpu_ref_runner_dspark_and_vision() {
     }
 }
 
+/* ============================================================================
+ * 7. >= 1,000,000-Sample Monte Carlo Pearson Chi^2 Marginal & 2-Token Joint
+ *    Lossless Proof on Deterministic Multi-Branch Trees w/ Adversarial q_draft
+ * ============================================================================ */
+
+double chi2_survival_pvalue(double chi2, uint32_t df) noexcept {
+    if (chi2 <= 0.0 || df == 0u) return 1.0;
+    const double a = 0.5 * static_cast<double>(df);
+    const double x = 0.5 * chi2;
+    const double log_pref = -x + a * std::log(x) - std::lgamma(a);
+
+    if (x < a + 1.0) {
+        double ap   = a;
+        double term = 1.0 / a;
+        double sum  = term;
+        for (int n = 0; n < 256; ++n) {
+            ap   += 1.0;
+            term *= x / ap;
+            sum  += term;
+            if (std::fabs(term) <= std::fabs(sum) * 1e-15) break;
+        }
+        const double p_lower = std::exp(log_pref) * sum;
+        return std::clamp(1.0 - p_lower, 0.0, 1.0);
+    }
+
+    constexpr double kTiny = 1e-30;
+    double b = x + 1.0 - a;
+    double c = 1.0 / kTiny;
+    double d = 1.0 / ((std::fabs(b) < kTiny) ? kTiny : b);
+    double h = d;
+    for (int i = 1; i <= 256; ++i) {
+        const double an = -static_cast<double>(i) * (static_cast<double>(i) - a);
+        b += 2.0;
+        d = b + an * d;
+        if (std::fabs(d) < kTiny) d = kTiny;
+        c = b + an / c;
+        if (std::fabs(c) < kTiny) c = kTiny;
+        d = 1.0 / d;
+        const double del = d * c;
+        h *= del;
+        if (std::fabs(del - 1.0) <= 1e-15) break;
+    }
+    return std::clamp(std::exp(log_pref) * h, 0.0, 1.0);
+}
+
+void exact_softmax_with_temp_top_p(
+    const float* logits,
+    uint32_t V,
+    float temperature,
+    float top_p,
+    double* out_p)
+{
+    const double inv_t = 1.0 / static_cast<double>(temperature);
+    double mx = -std::numeric_limits<double>::infinity();
+    for (uint32_t v = 0u; v < V; ++v) {
+        mx = std::max(mx, static_cast<double>(logits[v]) * inv_t);
+    }
+    double s = 0.0;
+    for (uint32_t v = 0u; v < V; ++v) {
+        out_p[v] = std::exp(static_cast<double>(logits[v]) * inv_t - mx);
+        s += out_p[v];
+    }
+    for (uint32_t v = 0u; v < V; ++v) out_p[v] /= s;
+
+    if (top_p > 0.0f && top_p < 1.0f) {
+        std::vector<uint32_t> ord(V);
+        for (uint32_t v = 0u; v < V; ++v) ord[v] = v;
+        std::sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) {
+            if (out_p[a] != out_p[b]) return out_p[a] > out_p[b];
+            return a < b;
+        });
+        double cum = 0.0;
+        uint32_t keep = 0u;
+        for (; keep < V; ++keep) {
+            cum += out_p[ord[keep]];
+            if (cum >= static_cast<double>(top_p)) {
+                ++keep;
+                break;
+            }
+        }
+        if (keep == 0u) keep = 1u;
+        for (uint32_t i = keep; i < V; ++i) out_p[ord[i]] = 0.0;
+        double ks = 0.0;
+        for (uint32_t i = 0u; i < keep; ++i) ks += out_p[ord[i]];
+        for (uint32_t i = 0u; i < keep; ++i) out_p[ord[i]] /= ks;
+    }
+}
+
+void test_stochastic_tree_verify_1m_chi2_lossless() {
+    using namespace s16;
+    using namespace s16::cpu_ref;
+
+    /* Sanity-check exact regularized gamma chi^2 upper-tail p-values */
+    S16_TEST_ASSERT(std::fabs(chi2_survival_pvalue(21.665994, 9u) - 0.01) < 1e-4);
+    S16_TEST_ASSERT(std::fabs(chi2_survival_pvalue(134.64160, 99u) - 0.01) < 1e-4);
+
+    constexpr uint32_t V       = 10u;
+    constexpr uint32_t kTrials = 1000000u;
+    constexpr float    kTemp   = 0.85f;
+
+    /* Skewed root logits & distinct per-token conditional 2nd-token logits */
+    const float root_logits[V] = {
+        1.80f, 1.35f, 0.90f, 0.55f, 0.25f, 0.00f, -0.25f, -0.50f, -0.75f, -1.00f
+    };
+    float cond_logits[V][V]{};
+    uint32_t cond_argmax[V]{};
+    uint32_t cond_argmin[V]{};
+    for (uint32_t y1 = 0u; y1 < V; ++y1) {
+        uint32_t best = 0u, worst = 0u;
+        for (uint32_t y2 = 0u; y2 < V; ++y2) {
+            const float lv =
+                1.10f * std::cos(0.77f * static_cast<float>(y2) + 1.23f * static_cast<float>(y1)) +
+                0.35f * std::sin(1.71f * static_cast<float>(y2) - 0.53f * static_cast<float>(y1));
+            cond_logits[y1][y2] = lv;
+            if (lv > cond_logits[y1][best])  best  = y2;
+            if (lv < cond_logits[y1][worst]) worst = y2;
+        }
+        cond_argmax[y1] = best;
+        cond_argmin[y1] = worst;
+    }
+
+    double p1_exact[V]{};
+    double p2_cond_exact[V][V]{};
+    exact_softmax_with_temp_top_p(root_logits, V, kTemp, 1.0f, p1_exact);
+    for (uint32_t y1 = 0u; y1 < V; ++y1) {
+        exact_softmax_with_temp_top_p(cond_logits[y1], V, kTemp, 1.0f, p2_cond_exact[y1]);
+    }
+
+    /* 9-node deterministic multi-branch tree with DELIBERATELY ADVERSARIAL draft_prob:
+     *   0 (root=3)
+     *     ├── 1 (tok=8, low p~0.018,  adversarial draft_prob=0.95)
+     *     │     └── 8 (tok=argmax(cond[8]), adversarial draft_prob=0.95)
+     *     ├── 2 (tok=0, high p~0.371, adversarial draft_prob=0.05)
+     *     │     ├── 5 (tok=argmax(cond[0]), adversarial draft_prob=0.04)
+     *     │     └── 6 (tok=argmin(cond[0]), adversarial draft_prob=0.96)
+     *     ├── 3 (tok=6, low p~0.033,  adversarial draft_prob=0.97)
+     *     └── 4 (tok=1, high p~0.218, adversarial draft_prob=0.03)
+     *           └── 7 (tok=argmax(cond[1]), adversarial draft_prob=0.05) */
+    WireTreeCmd base_tree{};
+    base_tree.slot        = 0;
+    base_tree.base_pos    = 24;
+    base_tree.num_nodes   = 9u;
+    base_tree.temperature = kTemp;
+    base_tree.top_p       = 1.0f;
+    base_tree.philox_seed = 0x516FA57C0FFEEULL;
+
+    const int32_t  t_ids[9]  = {
+        3, 8, 0, 6, 1,
+        static_cast<int32_t>(cond_argmax[0]),
+        static_cast<int32_t>(cond_argmin[0]),
+        static_cast<int32_t>(cond_argmax[1]),
+        static_cast<int32_t>(cond_argmax[8])
+    };
+    const int16_t  t_par[9]  = {-1,  0,  0,  0,  0,  2,  2,  4,  1};
+    const uint16_t t_dep[9]  = { 0,  1,  1,  1,  1,  2,  2,  2,  2};
+    const float    t_qadv[9] = {1.0f, 0.95f, 0.05f, 0.97f, 0.03f, 0.04f, 0.96f, 0.05f, 0.95f};
+    for (uint16_t i = 0u; i < 9u; ++i) {
+        base_tree.nodes[i].token_id   = t_ids[i];
+        base_tree.nodes[i].parent_idx = t_par[i];
+        base_tree.nodes[i].depth      = t_dep[i];
+        base_tree.nodes[i].draft_prob = t_qadv[i];
+        base_tree.nodes[i].confidence = t_qadv[i];
+    }
+
+    float step1_logits[9u * V]{};
+    std::memcpy(step1_logits + 0u * V, root_logits, V * sizeof(float));
+    for (uint16_t c = 1u; c <= 4u; ++c) {
+        std::memcpy(step1_logits + c * V, cond_logits[t_ids[c]], V * sizeof(float));
+    }
+    for (uint16_t g = 5u; g < 9u; ++g) {
+        for (uint32_t v = 0u; v < V; ++v) {
+            step1_logits[g * V + v] = cond_logits[(t_ids[g] + g) % V][v];
+        }
+    }
+
+    /* Prebuild Step-2 deterministic 3-node trees (with adversarial draft_prob={0.95, 0.05})
+     * for each possible y1 when Step 1 rejects all depth-1 children (committed_count == 1) */
+    WireTreeCmd step2_trees[V]{};
+    float step2_logits[V][3u * V]{};
+    for (uint32_t y1 = 0u; y1 < V; ++y1) {
+        WireTreeCmd& t2 = step2_trees[y1];
+        t2.slot         = 0;
+        t2.base_pos     = base_tree.base_pos + 1;
+        t2.num_nodes    = 3u;
+        t2.temperature  = kTemp;
+        t2.top_p        = 1.0f;
+        t2.philox_seed  = base_tree.philox_seed;
+        t2.nodes[0]     = {static_cast<int32_t>(y1), -1, 0u, 1.0f, 1.0f};
+        t2.nodes[1]     = {static_cast<int32_t>(cond_argmin[y1]), 0, 1u, 0.95f, 0.95f};
+        t2.nodes[2]     = {static_cast<int32_t>(cond_argmax[y1]), 0, 1u, 0.05f, 0.05f};
+        std::memcpy(step2_logits[y1] + 0u * V, cond_logits[y1], V * sizeof(float));
+        std::memcpy(step2_logits[y1] + 1u * V, cond_logits[cond_argmin[y1]], V * sizeof(float));
+        std::memcpy(step2_logits[y1] + 2u * V, cond_logits[cond_argmax[y1]], V * sizeof(float));
+    }
+
+    const SpecVerifyMode modes[3] = {
+        SpecVerifyMode::kSharedGumbel,
+        SpecVerifyMode::kBlockVerify,
+        SpecVerifyMode::kOtFork
+    };
+    const char* mode_names[3] = {"kSharedGumbel", "kBlockVerify", "kOtFork"};
+
+    constexpr uint32_t kNumThreads = 8u;
+    for (int mi = 0; mi < 3; ++mi) {
+        const SpecVerifyMode mode = modes[mi];
+        std::array<std::array<uint64_t, V>, kNumThreads>     thr_c1{};
+        std::array<std::array<uint64_t, V * V>, kNumThreads> thr_c2{};
+        std::array<uint64_t, kNumThreads>                    thr_tau_sum{};
+
+        std::vector<std::thread> pool;
+        pool.reserve(kNumThreads);
+        for (uint32_t tid = 0u; tid < kNumThreads; ++tid) {
+            const uint32_t t_begin = (kTrials * tid) / kNumThreads;
+            const uint32_t t_end   = (kTrials * (tid + 1u)) / kNumThreads;
+            pool.emplace_back([&, tid, t_begin, t_end, mode]() {
+                WireTreeCmd cmd1 = base_tree;
+                cmd1.verify_mode = static_cast<uint8_t>(mode);
+                auto& c1  = thr_c1[tid];
+                auto& c2  = thr_c2[tid];
+                uint64_t tau_acc = 0ULL;
+
+                for (uint32_t tr = t_begin; tr < t_end; ++tr) {
+                    cmd1.philox_step = static_cast<uint64_t>(tr) * 2ULL + 1ULL;
+                    const TreeVerifyOutcome out1 =
+                        verify_speculative_tree_ref(cmd1, step1_logits, V);
+                    tau_acc += out1.committed_count;
+
+                    int32_t y1 = 0;
+                    int32_t y2 = 0;
+                    if (out1.committed_count == 1u) {
+                        y1 = out1.bonus_token_id;
+                        WireTreeCmd cmd2 = step2_trees[static_cast<uint32_t>(y1)];
+                        cmd2.verify_mode = static_cast<uint8_t>(mode);
+                        cmd2.philox_step = static_cast<uint64_t>(tr) * 2ULL + 2ULL;
+                        const TreeVerifyOutcome out2 =
+                            verify_speculative_tree_ref(cmd2, step2_logits[y1], V);
+                        y2 = (out2.committed_count >= 2u)
+                                 ? out2.committed_tokens[1]
+                                 : out2.bonus_token_id;
+                    } else if (out1.committed_count == 2u) {
+                        y1 = out1.committed_tokens[1];
+                        y2 = out1.bonus_token_id;
+                    } else {
+                        y1 = out1.committed_tokens[1];
+                        y2 = out1.committed_tokens[2];
+                    }
+
+                    ++c1[static_cast<size_t>(y1)];
+                    ++c2[static_cast<size_t>(y1) * V + static_cast<size_t>(y2)];
+                }
+                thr_tau_sum[tid] = tau_acc;
+            });
+        }
+        for (auto& th : pool) th.join();
+
+        std::array<uint64_t, V>     counts1{};
+        std::array<uint64_t, V * V> counts2{};
+        uint64_t total_tau = 0ULL;
+        for (uint32_t tid = 0u; tid < kNumThreads; ++tid) {
+            total_tau += thr_tau_sum[tid];
+            for (uint32_t v = 0u; v < V; ++v) counts1[v] += thr_c1[tid][v];
+            for (uint32_t ij = 0u; ij < V * V; ++ij) counts2[ij] += thr_c2[tid][ij];
+        }
+
+        const double inv_n    = 1.0 / static_cast<double>(kTrials);
+        const double mean_tau = static_cast<double>(total_tau) * inv_n;
+
+        double chi2_1     = 0.0;
+        double max_err_1  = 0.0;
+        for (uint32_t v = 0u; v < V; ++v) {
+            const double emp = static_cast<double>(counts1[v]) * inv_n;
+            const double exp_c = static_cast<double>(kTrials) * p1_exact[v];
+            const double diff  = static_cast<double>(counts1[v]) - exp_c;
+            chi2_1   += (diff * diff) / exp_c;
+            max_err_1 = std::max(max_err_1, std::fabs(emp - p1_exact[v]));
+        }
+
+        double chi2_2     = 0.0;
+        double max_err_2  = 0.0;
+        for (uint32_t y1 = 0u; y1 < V; ++y1) {
+            for (uint32_t y2 = 0u; y2 < V; ++y2) {
+                const double p_joint = p1_exact[y1] * p2_cond_exact[y1][y2];
+                const uint64_t obs   = counts2[y1 * V + y2];
+                const double emp     = static_cast<double>(obs) * inv_n;
+                const double exp_c   = static_cast<double>(kTrials) * p_joint;
+                const double diff    = static_cast<double>(obs) - exp_c;
+                chi2_2   += (diff * diff) / exp_c;
+                max_err_2 = std::max(max_err_2, std::fabs(emp - p_joint));
+            }
+        }
+
+        constexpr uint32_t df1 = V - 1u;
+        constexpr uint32_t df2 = V * V - 1u;
+        const double pval_1 = chi2_survival_pvalue(chi2_1, df1);
+        const double pval_2 = chi2_survival_pvalue(chi2_2, df2);
+        const double max_err = std::max(max_err_1, max_err_2);
+
+        std::printf(
+            "    [1M-chi2] %-13s E[tau]=%.4f chi2_1/df=%.3f (p=%.4f) "
+            "chi2_2/df=%.3f (p=%.4f) max_err=%.6f\n",
+            mode_names[mi], mean_tau,
+            chi2_1 / static_cast<double>(df1), pval_1,
+            chi2_2 / static_cast<double>(df2), pval_2,
+            max_err);
+
+        S16_TEST_ASSERT(mean_tau > 1.35);
+        S16_TEST_ASSERT(chi2_1 / static_cast<double>(df1) < 1.5);
+        S16_TEST_ASSERT(chi2_2 / static_cast<double>(df2) < 1.5);
+        S16_TEST_ASSERT(pval_1 > 0.01);
+        S16_TEST_ASSERT(pval_2 > 0.01);
+        S16_TEST_ASSERT(max_err < 0.003);
+    }
+
+    /* Edge case: rem_B == 0 (candidate children cover 100% of nucleus top_p support!) */
+    double p_nuc[V]{};
+    exact_softmax_with_temp_top_p(root_logits, V, kTemp, 0.50f, p_nuc);
+    /* Under root_logits at T=0.85, p(0)~0.371 + p(1)~0.218 >= 0.50 -> only {0, 1} have >0 mass! */
+    S16_TEST_ASSERT(p_nuc[0] > 0.0 && p_nuc[1] > 0.0 && p_nuc[2] == 0.0);
+
+    WireTreeCmd full_cov_tree{};
+    full_cov_tree.slot        = 0;
+    full_cov_tree.base_pos    = 8;
+    full_cov_tree.num_nodes   = 3u;
+    full_cov_tree.temperature = kTemp;
+    full_cov_tree.top_p       = 0.50f;
+    full_cov_tree.philox_seed = 0xABCDEF1234567890ULL;
+    full_cov_tree.nodes[0]    = {0, -1, 0u, 1.0f,  1.0f};
+    full_cov_tree.nodes[1]    = {1,  0, 1u, 0.99f, 0.99f}; /* adversarial q_draft! */
+    full_cov_tree.nodes[2]    = {0,  0, 1u, 0.01f, 0.01f}; /* adversarial q_draft! */
+
+    float full_cov_logits[3u * V]{};
+    std::memcpy(full_cov_logits + 0u * V, root_logits, V * sizeof(float));
+    std::memcpy(full_cov_logits + 1u * V, cond_logits[1], V * sizeof(float));
+    std::memcpy(full_cov_logits + 2u * V, cond_logits[0], V * sizeof(float));
+
+    constexpr uint32_t kEdgeTrials = 200000u;
+    for (SpecVerifyMode mode : modes) {
+        uint64_t c0 = 0ULL, c1 = 0ULL;
+        full_cov_tree.verify_mode = static_cast<uint8_t>(mode);
+        for (uint32_t tr = 0u; tr < kEdgeTrials; ++tr) {
+            full_cov_tree.philox_step = static_cast<uint64_t>(tr) + 1ULL;
+            const TreeVerifyOutcome out =
+                verify_speculative_tree_ref(full_cov_tree, full_cov_logits, V);
+            S16_TEST_ASSERT(out.committed_count == 2u);
+            const int32_t tok1 = out.committed_tokens[1];
+            S16_TEST_ASSERT(tok1 == 0 || tok1 == 1);
+            if (tok1 == 0) ++c0;
+            else ++c1;
+        }
+        const double emp0 = static_cast<double>(c0) / static_cast<double>(kEdgeTrials);
+        S16_TEST_ASSERT(std::fabs(emp0 - p_nuc[0]) < 0.003);
+        (void)c1;
+    }
+}
+
 } // namespace
 
 int main() {
-    std::printf("=== spark16-fast Phase 2B Track 1: CPU Reference Oracle Test Suite ===\n");
+    std::printf("=== spark16-fast Phase 2B/3 Track 1: CPU Reference Oracle Test Suite ===\n");
     S16_RUN_SUITE(test_norms_situ_and_attn_residual);
     S16_RUN_SUITE(test_gemms_and_certified_4bit_lm_head);
     S16_RUN_SUITE(test_kda_tree_and_chunkwise_wy_parity);
     S16_RUN_SUITE(test_strict_nope_dsa_mla_and_moe_router);
     S16_RUN_SUITE(test_speculative_tree_verifiers);
     S16_RUN_SUITE(test_end_to_end_cpu_ref_runner_dspark_and_vision);
+    S16_RUN_SUITE(test_stochastic_tree_verify_1m_chi2_lossless);
     std::printf("=== ALL %d CPU_REF TEST SUITES PASSED 100%% ===\n", g_suites_passed);
     return 0;
 }

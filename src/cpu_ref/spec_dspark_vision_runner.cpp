@@ -21,6 +21,7 @@ namespace {
 
 constexpr uint32_t kPhiloxDomainGumbel   = 0x53313647u; /* "S16G" */
 constexpr uint32_t kPhiloxDomainUniform  = 0x42565531u; /* "BVU1" */
+constexpr uint32_t kPhiloxDomainBlockU   = 0x424C4B55u; /* "BLKU" */
 constexpr uint32_t kPhiloxDomainResidual = 0x42565231u; /* "BVR1" */
 
 inline uint64_t splitmix64_mix(uint64_t x) noexcept {
@@ -28,6 +29,11 @@ inline uint64_t splitmix64_mix(uint64_t x) noexcept {
     x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ULL;
     x = (x ^ (x >> 27u)) * 0x94D049BB133111EBULL;
     return x ^ (x >> 31u);
+}
+
+inline uint64_t derive_philox_step_seed(uint64_t philox_seed, uint64_t philox_step) noexcept {
+    return splitmix64_mix(philox_seed) ^
+           splitmix64_mix(philox_step ^ 0xD1B54A32D192ED03ULL);
 }
 
 /* Exact 10-round Philox4x32-10 returning strictly open (0, 1) FP64 uniform */
@@ -63,20 +69,10 @@ inline double philox4x32_uniform_f64(
     return (static_cast<double>(bits52) + 0.5) * (1.0 / 4503599627370496.0);
 }
 
-inline double philox4x32_gumbel_f64(
-    uint64_t seed,
-    uint64_t pos,
-    uint32_t token_id,
-    uint32_t domain) noexcept
-{
-    const double u = philox4x32_uniform_f64(seed, pos, token_id, domain);
-    return -std::log(-std::log(u));
-}
-
 inline int32_t argmax_f32_row(const float* logits, uint32_t V) noexcept {
     int32_t best_id = 0;
-    float best_v    = logits[0];
-    for (uint32_t v = 1u; v < V; ++v) {
+    float best_v    = -std::numeric_limits<float>::infinity();
+    for (uint32_t v = 0u; v < V; ++v) {
         if (logits[v] > best_v) {
             best_v  = logits[v];
             best_id = static_cast<int32_t>(v);
@@ -85,70 +81,103 @@ inline int32_t argmax_f32_row(const float* logits, uint32_t V) noexcept {
     return best_id;
 }
 
-inline void build_target_prob_dist(
+inline double build_target_prob_dist(
     const float* logits,
     uint32_t V,
     float temperature,
     float top_p,
-    std::vector<double>& out_probs)
+    double* out_probs,
+    uint32_t* order_scratch) noexcept
 {
-    out_probs.assign(V, 0.0);
     const double inv_t = 1.0 / static_cast<double>(temperature);
     double max_l = -std::numeric_limits<double>::infinity();
     for (uint32_t v = 0u; v < V; ++v) {
-        const double sv = static_cast<double>(logits[v]) * inv_t;
-        if (sv > max_l) max_l = sv;
+        if (std::isfinite(logits[v])) {
+            const double sv = static_cast<double>(logits[v]) * inv_t;
+            if (sv > max_l) max_l = sv;
+        }
     }
+    if (!std::isfinite(max_l)) {
+        std::fill(out_probs, out_probs + V, 0.0);
+        out_probs[0] = 1.0;
+        return 1.0;
+    }
+
     double sum_e = 0.0;
     for (uint32_t v = 0u; v < V; ++v) {
-        const double ev = std::exp(static_cast<double>(logits[v]) * inv_t - max_l);
-        out_probs[v] = ev;
-        sum_e += ev;
+        if (std::isfinite(logits[v])) {
+            const double ev = std::exp(static_cast<double>(logits[v]) * inv_t - max_l);
+            out_probs[v] = ev;
+            sum_e += ev;
+        } else {
+            out_probs[v] = 0.0;
+        }
     }
-    const double inv_s = (sum_e > 0.0) ? (1.0 / sum_e) : 0.0;
+    if (!(sum_e > 0.0)) {
+        std::fill(out_probs, out_probs + V, 0.0);
+        out_probs[0] = 1.0;
+        return 1.0;
+    }
+
+    const double inv_s = 1.0 / sum_e;
+    double norm_sum = 0.0;
     for (uint32_t v = 0u; v < V; ++v) {
         out_probs[v] *= inv_s;
+        norm_sum += out_probs[v];
     }
 
     if (top_p > 0.0f && top_p < 1.0f) {
-        std::vector<uint32_t> order(V);
-        for (uint32_t v = 0u; v < V; ++v) order[v] = v;
-        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+        for (uint32_t v = 0u; v < V; ++v) order_scratch[v] = v;
+        std::sort(order_scratch, order_scratch + V, [&](uint32_t a, uint32_t b) {
             if (out_probs[a] != out_probs[b]) return out_probs[a] > out_probs[b];
             return a < b;
         });
         double cum = 0.0;
-        size_t keep = 0u;
+        uint32_t keep = 0u;
         for (; keep < V; ++keep) {
-            cum += out_probs[order[keep]];
+            cum += out_probs[order_scratch[keep]];
             if (cum >= static_cast<double>(top_p)) {
                 ++keep;
                 break;
             }
         }
         if (keep == 0u) keep = 1u;
-        for (size_t i = keep; i < V; ++i) {
-            out_probs[order[i]] = 0.0;
+        for (uint32_t i = keep; i < V; ++i) {
+            out_probs[order_scratch[i]] = 0.0;
         }
         double kept_sum = 0.0;
-        for (size_t i = 0u; i < keep; ++i) kept_sum += out_probs[order[i]];
+        for (uint32_t i = 0u; i < keep; ++i) kept_sum += out_probs[order_scratch[i]];
+        norm_sum = 0.0;
         if (kept_sum > 0.0) {
-            for (size_t i = 0u; i < keep; ++i) out_probs[order[i]] /= kept_sum;
+            const double inv_kept = 1.0 / kept_sum;
+            for (uint32_t i = 0u; i < keep; ++i) {
+                out_probs[order_scratch[i]] *= inv_kept;
+                norm_sum += out_probs[order_scratch[i]];
+            }
+        } else {
+            out_probs[order_scratch[0]] = 1.0;
+            norm_sum = 1.0;
         }
     }
+    return norm_sum;
 }
 
+/* Exact Gumbel-Max / Exponential-Race categorical sampler:
+ * argmax_{v: p_v > 0} [ln(p_v) - ln(-ln(U_v))] == argmax_{v: p_v > 0} [p_v / (-ln(U_v))] */
 inline int32_t sample_gumbel_max_dist(
-    const std::vector<double>& probs,
+    const double* probs,
+    uint32_t V,
     uint64_t seed,
     uint64_t pos,
     uint32_t domain) noexcept
 {
     int32_t best_v = 0;
-    double best_sc = -std::numeric_limits<double>::infinity();
-    for (uint32_t v = 0u; v < probs.size(); ++v) {
-        if (probs[v] <= 0.0) continue;
-        const double sc = std::log(probs[v]) + philox4x32_gumbel_f64(seed, pos, v, domain);
+    double best_sc = -1.0;
+    for (uint32_t v = 0u; v < V; ++v) {
+        const double pv = probs[v];
+        if (pv <= 0.0) continue;
+        const double u  = philox4x32_uniform_f64(seed, pos, v, domain);
+        const double sc = pv / (-std::log(u));
         if (sc > best_sc) {
             best_sc = sc;
             best_v  = static_cast<int32_t>(v);
@@ -179,6 +208,25 @@ TreeVerifyOutcome verify_speculative_tree_ref(
     uint16_t cur_node  = 0u;
     int32_t  bonus_tok = 0;
 
+    /* Fast zero-malloc stack scratch for V <= 64, single allocation fallback for V > 64 */
+    constexpr uint32_t kStackVocab = 64u;
+    double   probs_stk[kStackVocab]{};
+    double   resid_stk[kStackVocab]{};
+    uint32_t order_stk[kStackVocab]{};
+    std::vector<double>   probs_heap;
+    std::vector<double>   resid_heap;
+    std::vector<uint32_t> order_heap;
+    if (!is_greedy && vocab_size > kStackVocab) {
+        probs_heap.resize(vocab_size);
+        order_heap.resize(vocab_size);
+        if (mode != SpecVerifyMode::kSharedGumbel) {
+            resid_heap.resize(vocab_size);
+        }
+    }
+    double*   probs    = (vocab_size <= kStackVocab) ? probs_stk : probs_heap.data();
+    double*   residual = (vocab_size <= kStackVocab) ? resid_stk : resid_heap.data();
+    uint32_t* order    = (vocab_size <= kStackVocab) ? order_stk : order_heap.data();
+
     if (is_greedy) {
         while (true) {
             const float* row   = target_logits_f32 + static_cast<size_t>(cur_node) * vocab_size;
@@ -199,15 +247,20 @@ TreeVerifyOutcome verify_speculative_tree_ref(
             }
         }
     } else if (mode == SpecVerifyMode::kSharedGumbel) {
-        const uint64_t step_seed = splitmix64_mix(tree_cmd.philox_seed ^ tree_cmd.philox_step);
-        std::vector<double> probs;
+        /* Lossless Target Gumbel-Max Coupling on Deterministic Candidate Trees:
+         * Draw y* ~ p_target(. | prefix) independently at each depth d via Philox4x32-10;
+         * advance to matching child c_j if token_id == y*, else stop with bonus_token_id = y*.
+         * Zero dependence on heuristic draft_prob -> 0-bias exact marginal & joint distribution! */
+        const uint64_t step_seed =
+            derive_philox_step_seed(tree_cmd.philox_seed, tree_cmd.philox_step);
         while (true) {
             const float* row = target_logits_f32 + static_cast<size_t>(cur_node) * vocab_size;
-            build_target_prob_dist(row, vocab_size, tree_cmd.temperature, tree_cmd.top_p, probs);
+            (void)build_target_prob_dist(
+                row, vocab_size, tree_cmd.temperature, tree_cmd.top_p, probs, order);
             const uint64_t seq_pos =
                 static_cast<uint64_t>(tree_cmd.base_pos) + tree_cmd.nodes[cur_node].depth;
             const int32_t win =
-                sample_gumbel_max_dist(probs, step_seed, seq_pos, kPhiloxDomainGumbel);
+                sample_gumbel_max_dist(probs, vocab_size, step_seed, seq_pos, kPhiloxDomainGumbel);
 
             int32_t matched_ch = -1;
             for (uint16_t c = static_cast<uint16_t>(cur_node + 1u); c < W; ++c) {
@@ -225,100 +278,142 @@ TreeVerifyOutcome verify_speculative_tree_ref(
             }
         }
     } else {
-        /* Sun et al. Optimal BlockVerify (kBlockVerify) & Multi-Branch OT Residual Coupling (kOtFork) */
-        const uint64_t step_seed = splitmix64_mix(tree_cmd.philox_seed ^ (tree_cmd.philox_step * 0x9E3779B97F4A7C15ULL));
-        std::vector<std::vector<double>> all_probs(W);
-        for (uint16_t i = 0u; i < W; ++i) {
-            build_target_prob_dist(
-                target_logits_f32 + static_cast<size_t>(i) * vocab_size,
-                vocab_size,
-                tree_cmd.temperature,
-                tree_cmd.top_p,
-                all_probs[i]);
-        }
+        /* Exact Deterministic Point-Mass Sequential Residual Telescoping (kBlockVerify & kOtFork):
+         * For distinct candidate children (c_1, ..., c_B) at cur_node:
+         *   rem_0 = 1, alpha_k = min(1, p(c_k) / rem_{k-1});
+         *   on rejection: rem_k = rem_{k-1} - p(c_k) and c_k is zeroed out of residual.
+         * Telescopes identically to P(Y = c_k) = rem_{k-1} * (p(c_k) / rem_{k-1}) = p(c_k)
+         * and P(Y = x) = rem_B * (p(x) / rem_B) = p(x) for x not in {c_1, ..., c_B},
+         * achieving 0-bias lossless output and maximal acceptance sum_{k=1}^B p(c_k)! */
+        const uint64_t step_seed =
+            derive_philox_step_seed(tree_cmd.philox_seed, tree_cmd.philox_step);
+        const uint32_t child_domain =
+            (mode == SpecVerifyMode::kBlockVerify) ? kPhiloxDomainBlockU : kPhiloxDomainUniform;
 
-        /* Sun BlockVerify backward block-continuation weight w[0..W-1] (1.0 for kOtFork) */
-        std::vector<double> bw_weight(W, 1.0);
+        /* For kBlockVerify, prioritize deeper speculative subtrees first (permutation-invariant!) */
+        uint16_t subtree_sz[kMaxWireTreeNodes]{};
         if (mode == SpecVerifyMode::kBlockVerify) {
             for (int i = static_cast<int>(W) - 1; i >= 0; --i) {
-                uint32_t n_ch = 0u;
-                double sum_ratio = 0.0;
-                for (uint16_t c = static_cast<uint16_t>(i + 1); c < W; ++c) {
-                    if (tree_cmd.nodes[c].parent_idx == i) {
-                        ++n_ch;
-                        const int32_t tok = tree_cmd.nodes[c].token_id;
-                        const double p_c =
-                            (tok >= 0 && static_cast<uint32_t>(tok) < vocab_size)
-                                ? all_probs[i][static_cast<size_t>(tok)]
-                                : 0.0;
-                        const double q_c = std::max(1e-9, static_cast<double>(tree_cmd.nodes[c].draft_prob));
-                        sum_ratio += bw_weight[c] * (p_c / q_c);
-                    }
-                }
-                if (n_ch > 0u) {
-                    bw_weight[i] = std::clamp(sum_ratio, 0.0, 1.0);
+                subtree_sz[i] = static_cast<uint16_t>(subtree_sz[i] + 1u);
+                const int16_t p = tree_cmd.nodes[i].parent_idx;
+                if (p >= 0 && static_cast<uint16_t>(p) < W) {
+                    subtree_sz[p] = static_cast<uint16_t>(subtree_sz[p] + subtree_sz[i]);
                 }
             }
         }
 
-        std::vector<double> residual;
         while (true) {
-            std::vector<uint16_t> children;
-            for (uint16_t c = static_cast<uint16_t>(cur_node + 1u); c < W; ++c) {
-                if (tree_cmd.nodes[c].parent_idx == static_cast<int16_t>(cur_node)) {
-                    children.push_back(c);
-                }
-            }
+            const float* row = target_logits_f32 + static_cast<size_t>(cur_node) * vocab_size;
+            const double total_mass = build_target_prob_dist(
+                row, vocab_size, tree_cmd.temperature, tree_cmd.top_p, probs, order);
             const uint64_t seq_pos =
                 static_cast<uint64_t>(tree_cmd.base_pos) + tree_cmd.nodes[cur_node].depth;
 
-            if (children.empty()) {
+            uint16_t children[kMaxWireTreeNodes]{};
+            uint32_t num_children = 0u;
+            for (uint16_t c = static_cast<uint16_t>(cur_node + 1u); c < W; ++c) {
+                if (tree_cmd.nodes[c].parent_idx == static_cast<int16_t>(cur_node)) {
+                    children[num_children++] = c;
+                }
+            }
+
+            if (num_children == 0u) {
                 bonus_tok = sample_gumbel_max_dist(
-                    all_probs[cur_node], step_seed, seq_pos, kPhiloxDomainResidual);
+                    probs, vocab_size, step_seed, seq_pos, kPhiloxDomainResidual);
                 break;
             }
 
-            /* Sequential OT / BlockVerify residual mass coupling across sibling branches */
-            residual = all_probs[cur_node];
-            double rem_mass = 1.0;
-            int32_t accepted_child = -1;
+            if (mode == SpecVerifyMode::kBlockVerify && num_children > 1u) {
+                std::sort(children, children + num_children, [&](uint16_t a, uint16_t b) {
+                    if (subtree_sz[a] != subtree_sz[b]) return subtree_sz[a] > subtree_sz[b];
+                    return a < b;
+                });
+            }
 
-            for (size_t j = 0u; j < children.size(); ++j) {
+            double   rem            = total_mass;
+            int32_t  accepted_child = -1;
+            int32_t  last_pos_child = -1;
+            int32_t  tested_toks[kMaxWireTreeNodes]{};
+            uint32_t n_tested       = 0u;
+
+            for (uint32_t j = 0u; j < num_children; ++j) {
                 const uint16_t c  = children[j];
                 const int32_t tok = tree_cmd.nodes[c].token_id;
-                if (tok < 0 || static_cast<uint32_t>(tok) >= vocab_size || rem_mass <= 1e-15) {
+                if (tok < 0 || static_cast<uint32_t>(tok) >= vocab_size) {
                     continue;
                 }
-                const double q_c = std::clamp(static_cast<double>(tree_cmd.nodes[c].draft_prob), 1e-9, 1.0);
-                const double eff_target = residual[static_cast<size_t>(tok)] * bw_weight[c];
-                const double alpha = std::clamp(eff_target / (q_c * rem_mass), 0.0, 1.0);
+
+                /* Deduplicate any repeated sibling token_id so mass is never tested twice */
+                bool already_tested = false;
+                for (uint32_t k = 0u; k < n_tested; ++k) {
+                    if (tested_toks[k] == tok) {
+                        already_tested = true;
+                        break;
+                    }
+                }
+                if (already_tested) continue;
+
+                const double p_c = probs[static_cast<size_t>(tok)];
+                tested_toks[n_tested++] = tok;
+                if (p_c <= 0.0) {
+                    continue;
+                }
+                last_pos_child = static_cast<int32_t>(c);
+                if (rem <= 0.0) {
+                    accepted_child = static_cast<int32_t>(c);
+                    break;
+                }
+
+                const double alpha  = std::clamp(p_c / rem, 0.0, 1.0);
                 const double u_draw = philox4x32_uniform_f64(
-                    step_seed, seq_pos, static_cast<uint32_t>(c), kPhiloxDomainUniform);
+                    step_seed, seq_pos, static_cast<uint32_t>(c), child_domain);
 
                 if (u_draw < alpha) {
                     accepted_child = static_cast<int32_t>(c);
                     break;
                 }
 
-                /* Subtract coupled mass min(residual[tok], q_c * rem_mass) with strict >= 0 clamp */
-                const double coupled = std::min(residual[static_cast<size_t>(tok)], q_c * rem_mass);
-                residual[static_cast<size_t>(tok)] =
-                    std::max(0.0, residual[static_cast<size_t>(tok)] - coupled);
-                double new_sum = 0.0;
-                for (double rv : residual) new_sum += rv;
-                rem_mass = new_sum;
+                rem = std::max(0.0, rem - p_c);
             }
 
             if (accepted_child >= 0) {
                 cur_node = static_cast<uint16_t>(accepted_child);
-            } else {
-                if (rem_mass <= 1e-15) {
-                    residual = all_probs[cur_node];
-                }
-                bonus_tok = sample_gumbel_max_dist(
-                    residual, step_seed, seq_pos, kPhiloxDomainResidual);
-                break;
+                continue;
             }
+
+            /* All distinct candidate children rejected: sample bonus_token_id from remaining
+             * non-child distribution p(x) / rem_B for x not in {c_1, ..., c_B} */
+            std::memcpy(residual, probs, vocab_size * sizeof(double));
+            for (uint32_t k = 0u; k < n_tested; ++k) {
+                residual[static_cast<size_t>(tested_toks[k])] = 0.0;
+            }
+            double rem_exact = 0.0;
+            for (uint32_t v = 0u; v < vocab_size; ++v) {
+                rem_exact += residual[v];
+            }
+
+            if (rem_exact <= 1e-7) {
+                /* Handle rem_B <= 1e-7: if non-child tokens truly have 0 mass (children covered
+                 * 100% of support up to FP64 rounding), absorb rounding tail into last_pos_child;
+                 * otherwise renormalize the small remaining non-child mass cleanly. */
+                if (rem_exact <= 1e-300) {
+                    if (last_pos_child >= 0) {
+                        cur_node = static_cast<uint16_t>(last_pos_child);
+                        continue;
+                    }
+                    bonus_tok = sample_gumbel_max_dist(
+                        probs, vocab_size, step_seed, seq_pos, kPhiloxDomainResidual);
+                    break;
+                }
+            }
+
+            const double inv_rem = 1.0 / rem_exact;
+            for (uint32_t v = 0u; v < vocab_size; ++v) {
+                residual[v] *= inv_rem;
+            }
+            bonus_tok = sample_gumbel_max_dist(
+                residual, vocab_size, step_seed, seq_pos, kPhiloxDomainResidual);
+            break;
         }
     }
 

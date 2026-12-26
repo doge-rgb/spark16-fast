@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <limits>
 #include <numeric>
 #include <vector>
@@ -581,7 +582,394 @@ void test_moe_lpt_4bucket_scheduler() {
     }
 }
 
-/* 7. Run Static sm_121a SASS/PTX & Kernel Hygiene Auditor (+ Negative Selftests) */
+/* 7. Test 16-Way Vocab-Sharded sm_121a GPU Fused Sampling & Distributed Nucleus Tree Verify
+ *    Against Single-Rank s16::cpu_ref::verify_speculative_tree_ref Oracle! */
+s16::cpu_ref::TreeVerifyOutcome local_oracle_verify_speculative_tree_ref(
+    const s16::WireTreeCmd& tree_cmd,
+    const float* target_logits_f32,
+    uint32_t vocab_size) noexcept
+{
+    s16::cpu_ref::TreeVerifyOutcome out{};
+    if (!target_logits_f32 || vocab_size == 0u || !tree_cmd.validate_topology()) return out;
+
+    auto mix64 = [](uint64_t x) noexcept -> uint64_t {
+        x += 0x9E3779B97F4A7C15ULL;
+        x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+        x = (x ^ (x >> 27u)) * 0x94D049BB133111EBULL;
+        return x ^ (x >> 31u);
+    };
+    auto philox_u64 = [](uint64_t seed, uint64_t pos, uint32_t id, uint32_t dom) noexcept -> double {
+        uint32_t k0 = static_cast<uint32_t>(seed), k1 = static_cast<uint32_t>(seed >> 32u);
+        uint32_t c0 = id, c1 = static_cast<uint32_t>(pos), c2 = static_cast<uint32_t>(pos >> 32u), c3 = dom;
+        for (int r = 0; r < 10; ++r) {
+            const uint64_t p0 = static_cast<uint64_t>(0xD2511F53u) * c0;
+            const uint64_t p1 = static_cast<uint64_t>(0xCD9E8D57u) * c2;
+            c0 = static_cast<uint32_t>(p1 >> 32u) ^ c1 ^ k0;
+            c1 = static_cast<uint32_t>(p1);
+            c2 = static_cast<uint32_t>(p0 >> 32u) ^ c3 ^ k1;
+            c3 = static_cast<uint32_t>(p0);
+            k0 += 0x9E3779B9u;
+            k1 += 0xBB67AE85u;
+        }
+        const uint64_t b52 = ((static_cast<uint64_t>(c0) << 20u) ^ (c1 & 0xFFFFFu)) & ((1ULL << 52u) - 1ULL);
+        return (static_cast<double>(b52) + 0.5) * (1.0 / 4503599627370496.0);
+    };
+    auto build_probs = [&](const float* row, std::vector<double>& probs) -> double {
+        probs.assign(vocab_size, 0.0);
+        const double inv_t = 1.0 / static_cast<double>(tree_cmd.temperature);
+        double mx = -std::numeric_limits<double>::infinity();
+        for (uint32_t v = 0u; v < vocab_size; ++v) {
+            if (std::isfinite(row[v])) mx = std::max(mx, static_cast<double>(row[v]) * inv_t);
+        }
+        if (!std::isfinite(mx)) {
+            probs[0] = 1.0;
+            return 1.0;
+        }
+        double se = 0.0;
+        for (uint32_t v = 0u; v < vocab_size; ++v) {
+            if (std::isfinite(row[v])) {
+                probs[v] = std::exp(static_cast<double>(row[v]) * inv_t - mx);
+                se += probs[v];
+            }
+        }
+        double ns = 0.0;
+        for (uint32_t v = 0u; v < vocab_size; ++v) {
+            probs[v] /= se;
+            ns += probs[v];
+        }
+        if (tree_cmd.top_p > 0.0f && tree_cmd.top_p < 1.0f) {
+            std::vector<uint32_t> ord(vocab_size);
+            std::iota(ord.begin(), ord.end(), 0u);
+            std::sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) {
+                return (probs[a] != probs[b]) ? (probs[a] > probs[b]) : (a < b);
+            });
+            double cum = 0.0;
+            uint32_t keep = 0u;
+            for (; keep < vocab_size; ++keep) {
+                cum += probs[ord[keep]];
+                if (cum >= static_cast<double>(tree_cmd.top_p)) { ++keep; break; }
+            }
+            if (keep == 0u) keep = 1u;
+            for (uint32_t i = keep; i < vocab_size; ++i) probs[ord[i]] = 0.0;
+            double ks = 0.0;
+            for (uint32_t i = 0u; i < keep; ++i) ks += probs[ord[i]];
+            ns = 0.0;
+            for (uint32_t i = 0u; i < keep; ++i) {
+                probs[ord[i]] /= ks;
+                ns += probs[ord[i]];
+            }
+        }
+        return ns;
+    };
+    auto gumbel_pick = [&](const std::vector<double>& p, uint64_t s_seed, uint64_t pos, uint32_t dom) -> int32_t {
+        int32_t bv = 0;
+        double bs = -1.0;
+        for (uint32_t v = 0u; v < vocab_size; ++v) {
+            if (p[v] <= 0.0) continue;
+            const double sc = p[v] / (-std::log(philox_u64(s_seed, pos, v, dom)));
+            if (sc > bs) { bs = sc; bv = static_cast<int32_t>(v); }
+        }
+        return bv;
+    };
+
+    const uint16_t W = tree_cmd.num_nodes;
+    const auto mode = static_cast<s16::SpecVerifyMode>(tree_cmd.verify_mode);
+    const uint64_t s_seed = mix64(tree_cmd.philox_seed) ^ mix64(tree_cmd.philox_step ^ 0xD1B54A32D192ED03ULL);
+    uint16_t cur = 0u;
+    int32_t bonus = 0;
+    std::vector<double> probs, resid;
+
+    uint16_t sub_sz[s16::kMaxWireTreeNodes]{};
+    if (mode == s16::SpecVerifyMode::kBlockVerify) {
+        for (int i = static_cast<int>(W) - 1; i >= 0; --i) {
+            sub_sz[i] = static_cast<uint16_t>(sub_sz[i] + 1u);
+            const int16_t p = tree_cmd.nodes[i].parent_idx;
+            if (p >= 0 && static_cast<uint16_t>(p) < W) sub_sz[p] = static_cast<uint16_t>(sub_sz[p] + sub_sz[i]);
+        }
+    }
+
+    while (true) {
+        const double tot = build_probs(target_logits_f32 + static_cast<size_t>(cur) * vocab_size, probs);
+        const uint64_t pos = static_cast<uint64_t>(tree_cmd.base_pos) + tree_cmd.nodes[cur].depth;
+        if (mode == s16::SpecVerifyMode::kSharedGumbel) {
+            const int32_t win = gumbel_pick(probs, s_seed, pos, 0x53313647u);
+            int32_t m = -1;
+            for (uint16_t c = static_cast<uint16_t>(cur + 1u); c < W; ++c) {
+                if (tree_cmd.nodes[c].parent_idx == static_cast<int16_t>(cur) &&
+                    tree_cmd.nodes[c].token_id == win) { m = c; break; }
+            }
+            if (m >= 0) { cur = static_cast<uint16_t>(m); continue; }
+            bonus = win;
+            break;
+        }
+        std::vector<uint16_t> ch;
+        for (uint16_t c = static_cast<uint16_t>(cur + 1u); c < W; ++c) {
+            if (tree_cmd.nodes[c].parent_idx == static_cast<int16_t>(cur)) ch.push_back(c);
+        }
+        if (ch.empty()) {
+            bonus = gumbel_pick(probs, s_seed, pos, 0x42565231u);
+            break;
+        }
+        if (mode == s16::SpecVerifyMode::kBlockVerify && ch.size() > 1u) {
+            std::sort(ch.begin(), ch.end(), [&](uint16_t a, uint16_t b) {
+                return (sub_sz[a] != sub_sz[b]) ? (sub_sz[a] > sub_sz[b]) : (a < b);
+            });
+        }
+        const uint32_t c_dom = (mode == s16::SpecVerifyMode::kBlockVerify) ? 0x424C4B55u : 0x42565531u;
+        double rem = tot;
+        int32_t acc = -1, last_pos = -1;
+        std::vector<int32_t> tested;
+        for (uint16_t c : ch) {
+            const int32_t tok = tree_cmd.nodes[c].token_id;
+            if (std::find(tested.begin(), tested.end(), tok) != tested.end()) continue;
+            tested.push_back(tok);
+            const double pc = probs[static_cast<size_t>(tok)];
+            if (pc <= 0.0) continue;
+            last_pos = c;
+            const double alpha = std::clamp(pc / rem, 0.0, 1.0);
+            if (philox_u64(s_seed, pos, c, c_dom) < alpha) { acc = c; break; }
+            rem = std::max(0.0, rem - pc);
+        }
+        if (acc >= 0) { cur = static_cast<uint16_t>(acc); continue; }
+        resid = probs;
+        for (int32_t t : tested) resid[static_cast<size_t>(t)] = 0.0;
+        double rem_ex = 0.0;
+        for (double rv : resid) rem_ex += rv;
+        if (rem_ex <= 1e-300) {
+            if (last_pos >= 0) { cur = static_cast<uint16_t>(last_pos); continue; }
+            bonus = gumbel_pick(probs, s_seed, pos, 0x42565231u);
+            break;
+        }
+        for (double& rv : resid) rv /= rem_ex;
+        bonus = gumbel_pick(resid, s_seed, pos, 0x42565231u);
+        break;
+    }
+
+    uint16_t path[s16::kMaxWireTreeNodes]{};
+    const uint32_t tau = tree_cmd.extract_root_to_leaf_path(cur, path);
+    out.accepted_leaf_idx  = cur;
+    out.committed_count    = tau;
+    out.accepted_path_mask = 0u;
+    for (uint32_t s = 0u; s < tau; ++s) {
+        out.accepted_path_mask |= (1u << path[s]);
+        out.committed_tokens[s] = tree_cmd.nodes[path[s]].token_id;
+    }
+    out.bonus_token_id = bonus;
+    return out;
+}
+
+void test_16way_sharded_gpu_sampling_and_tree_verify_parity() {
+    auto eval_cpu_oracle = [&](const s16::WireTreeCmd& cmd, const float* logits, uint32_t V) {
+        return local_oracle_verify_speculative_tree_ref(cmd, logits, V);
+    };
+    uint64_t rng = 0x516FA57121AULL;
+    constexpr uint32_t V      = 512u; /* 16 shards x 32 local columns/rank */
+    constexpr uint32_t W      = 9u;   /* Multi-branch tree depth 0..2 */
+    constexpr uint32_t GWords = (V + 31u) / 32u;
+
+    s16::WireTreeCmd tree{};
+    tree.slot        = 3;
+    tree.base_pos    = 40;
+    tree.num_nodes   = W;
+    tree.verify_mode = static_cast<uint8_t>(s16::SpecVerifyMode::kSharedGumbel);
+    tree.temperature = 0.90f;
+    tree.top_p       = 1.0f;
+    tree.philox_seed = 0x123456789ABCDEF0ULL;
+
+    /* Spanning multi-shard token IDs (across shards 0..15) + adversarial draft_prob */
+    const int32_t  t_ids[W] = { 17,  5, 131, 277, 490,  64, 319, 412,  98};
+    const int16_t  t_par[W] = { -1,  0,   0,   0,   0,   2,   2,   4,   1};
+    const uint16_t t_dep[W] = {  0,  1,   1,   1,   1,   2,   2,   2,   2};
+    const float    t_qad[W] = {1.0f, 0.96f, 0.04f, 0.95f, 0.05f, 0.03f, 0.97f, 0.05f, 0.95f};
+    for (uint16_t i = 0u; i < W; ++i) {
+        tree.nodes[i] = {t_ids[i], t_par[i], t_dep[i], t_qad[i], t_qad[i]};
+    }
+
+    std::vector<float> raw_logits(W * V);
+    for (auto& lv : raw_logits) lv = rand_uniform(rng, -2.2f, 2.4f);
+    /* Boost candidate branch tokens & ensure grammar allows them so multi-depth acceptances fire */
+    for (uint16_t c = 1u; c < W; ++c) {
+        const uint16_t p = static_cast<uint16_t>(tree.nodes[c].parent_idx);
+        raw_logits[static_cast<size_t>(p) * V + static_cast<size_t>(tree.nodes[c].token_id)] += 5.2f;
+    }
+
+    std::vector<uint32_t> base_counts(V, 0u);
+    for (uint32_t v = 0u; v < V; v += 7u) base_counts[v] = (v % 3u) + 1u;
+
+    /* Distinct per-node grammar bitmasks across W=9 tree nodes */
+    std::vector<uint32_t> grammar_bits(W * GWords, 0xFFFFFFFFu);
+    std::vector<uint8_t>  grammar_armed(W, 1u);
+    for (uint16_t u = 0u; u < W; ++u) {
+        for (uint32_t w = 0u; w < GWords; ++w) {
+            /* Deterministically mask ~35% of tokens differently at each tree node u */
+            grammar_bits[static_cast<size_t>(u) * GWords + w] =
+                0xDB6DB6DBu ^ (static_cast<uint32_t>(u * 0x11111111u) + w);
+        }
+    }
+    for (uint16_t c = 1u; c < W; ++c) {
+        const uint16_t p   = static_cast<uint16_t>(tree.nodes[c].parent_idx);
+        const uint32_t tok = static_cast<uint32_t>(tree.nodes[c].token_id);
+        grammar_bits[static_cast<size_t>(p) * GWords + (tok >> 5u)] |= (1u << (tok & 31u));
+    }
+
+    s16::kernels::ShardedGpuSamplingParams sparams{};
+    sparams.frequency_penalty = 0.75f;
+    sparams.presence_penalty  = 0.45f;
+    sparams.top_k             = -1;
+    sparams.eos_token_id      = 333; /* lives on shard 333 / 32 = 10! */
+    sparams.world_size        = 16u;
+
+    /* Helper building full-vocab oracle pre-transformed logits (ancestor penalty + grammar + top_k + /T) */
+    auto build_oracle_logits = [&](const s16::WireTreeCmd& cmd_in,
+                                   const uint32_t* g_bits,
+                                   int32_t top_k_val,
+                                   std::vector<float>& out_oracle) {
+        out_oracle.assign(W * V, -std::numeric_limits<float>::infinity());
+        const float inv_t = 1.0f / cmd_in.temperature;
+
+        for (uint16_t u = 0u; u < W; ++u) {
+            uint16_t path[s16::kMaxWireTreeNodes]{};
+            const uint32_t plen = cmd_in.extract_root_to_leaf_path(u, path);
+
+            uint32_t any_g = 0u;
+            for (uint32_t w = 0u; w < GWords; ++w) any_g |= g_bits[static_cast<size_t>(u) * GWords + w];
+            const bool dead_g = (any_g == 0u);
+
+            float* dst = out_oracle.data() + static_cast<size_t>(u) * V;
+            for (uint32_t v = 0u; v < V; ++v) {
+                if (dead_g) {
+                    if (static_cast<int32_t>(v) == sparams.eos_token_id) dst[v] = 0.0f;
+                    continue;
+                }
+                if ((g_bits[static_cast<size_t>(u) * GWords + (v >> 5u)] & (1u << (v & 31u))) == 0u) {
+                    continue;
+                }
+                float lv = raw_logits[static_cast<size_t>(u) * V + v];
+                uint32_t cnt = base_counts[v];
+                for (uint32_t a = 1u; a < plen; ++a) {
+                    if (cmd_in.nodes[path[a]].token_id == static_cast<int32_t>(v)) ++cnt;
+                }
+                if (cnt > 0u) {
+                    lv -= (sparams.frequency_penalty * static_cast<float>(cnt) + sparams.presence_penalty);
+                }
+                dst[v] = lv * inv_t;
+            }
+
+            if (top_k_val > 0 && static_cast<uint32_t>(top_k_val) < V) {
+                std::vector<uint32_t> ord(V);
+                std::iota(ord.begin(), ord.end(), 0u);
+                std::sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) {
+                    if (dst[a] != dst[b]) return dst[a] > dst[b];
+                    return a < b;
+                });
+                for (uint32_t i = static_cast<uint32_t>(top_k_val); i < V; ++i) {
+                    dst[ord[i]] = -std::numeric_limits<float>::infinity();
+                }
+            }
+        }
+    };
+
+    /* 7A. Fast Path (top_p = 1.0, top_k = -1): Unnormalized 16-shard Philox Gumbel-Max (8 B/row PAIR_AG16!) */
+    std::vector<float> oracle_logits_fast;
+    build_oracle_logits(tree, grammar_bits.data(), -1, oracle_logits_fast);
+
+    uint32_t multi_tok_accepts = 0u;
+    for (uint32_t step = 1u; step <= 200u; ++step) {
+        s16::WireTreeCmd t_sharded = tree;
+        t_sharded.philox_step      = step;
+
+        s16::WireTreeCmd t_oracle  = t_sharded;
+        t_oracle.temperature       = 1.0f; /* already scaled by 1/T in oracle_logits_fast */
+        t_oracle.top_p             = 1.0f;
+
+        s16::kernels::GpuTreeVerifyOutcome gpu_out{};
+        size_t ag16_bytes = 0u;
+        s16::kernels::emulate_16way_sharded_gpu_gumbel_max(
+            t_sharded, raw_logits.data(), V,
+            base_counts.data(), grammar_bits.data(), grammar_armed.data(),
+            sparams, gpu_out, &ag16_bytes);
+
+        const auto cpu_out =
+            eval_cpu_oracle(t_oracle, oracle_logits_fast.data(), V);
+
+        S16_CHECK(ag16_bytes == W * 16u * sizeof(s16::kernels::ShardedGumbelWinner),
+                  "Fast-path PAIR_AG16 payload must be strictly 16 x 8 B/row");
+        S16_CHECK(gpu_out.accepted_leaf_idx == cpu_out.accepted_leaf_idx,
+                  "16-way sharded unnormalized Gumbel-Max leaf matches s16::cpu_ref");
+        S16_CHECK(gpu_out.committed_count == cpu_out.committed_count,
+                  "16-way sharded unnormalized Gumbel-Max tau matches s16::cpu_ref");
+        S16_CHECK(gpu_out.accepted_path_mask == cpu_out.accepted_path_mask,
+                  "16-way sharded unnormalized Gumbel-Max path_mask matches s16::cpu_ref");
+        S16_CHECK(gpu_out.bonus_token_id == cpu_out.bonus_token_id,
+                  "16-way sharded unnormalized Gumbel-Max bonus_token_id matches s16::cpu_ref");
+        if (gpu_out.committed_count >= 2u) ++multi_tok_accepts;
+    }
+    S16_CHECK(multi_tok_accepts > 50u, "multi-token tree acceptances exercised on 16-shard Gumbel-Max");
+
+    /* 7B. Dead-Grammar Fail-Closed Check (0 allowed bits across all 16 shards -> EOS on shard 10!) */
+    {
+        std::vector<uint32_t> zero_grammar(W * GWords, 0u);
+        s16::WireTreeCmd t_dead = tree;
+        t_dead.philox_step      = 777ULL;
+        s16::kernels::GpuTreeVerifyOutcome dead_out{};
+        s16::kernels::emulate_16way_sharded_gpu_gumbel_max(
+            t_dead, raw_logits.data(), V,
+            base_counts.data(), zero_grammar.data(), grammar_armed.data(),
+            sparams, dead_out);
+        S16_CHECK(dead_out.committed_count == 1u && dead_out.bonus_token_id == 333,
+                  "0 allowed grammar bits must fail closed to eos_token_id (333 on shard 10)");
+    }
+
+    /* 7C. Distributed Nucleus (top_p = 0.78) + Top-K (top_k = 19) 64 B/row AR16 Dual-Pivot Path
+     *     Across ALL 3 Stochastic Modes (kSharedGumbel, kBlockVerify, kOtFork)! */
+    sparams.top_k = 19;
+    s16::WireTreeCmd nuc_tree = tree;
+    nuc_tree.top_p = 0.78f;
+
+    std::vector<float> oracle_logits_nuc;
+    build_oracle_logits(nuc_tree, grammar_bits.data(), sparams.top_k, oracle_logits_nuc);
+
+    for (s16::SpecVerifyMode mode : {s16::SpecVerifyMode::kSharedGumbel,
+                                     s16::SpecVerifyMode::kBlockVerify,
+                                     s16::SpecVerifyMode::kOtFork}) {
+        uint32_t mode_multi_accepts = 0u;
+        for (uint32_t step = 1u; step <= 150u; ++step) {
+            s16::WireTreeCmd t_sharded = nuc_tree;
+            t_sharded.verify_mode      = static_cast<uint8_t>(mode);
+            t_sharded.philox_step      = 5000ULL + step;
+
+            s16::WireTreeCmd t_oracle  = t_sharded;
+            t_oracle.temperature       = 1.0f; /* pre-scaled in oracle_logits_nuc */
+            t_oracle.top_p             = 0.78f;
+
+            s16::kernels::GpuTreeVerifyOutcome gpu_out{};
+            size_t ar16_bytes = 0u;
+            s16::kernels::emulate_16way_sharded_gpu_nucleus_tree_verify(
+                t_sharded, raw_logits.data(), V,
+                base_counts.data(), grammar_bits.data(), grammar_armed.data(),
+                sparams, gpu_out, &ar16_bytes);
+
+            const auto cpu_out =
+                eval_cpu_oracle(t_oracle, oracle_logits_nuc.data(), V);
+
+            S16_CHECK(sizeof(gpu_out) == 32u, "GpuTreeVerifyOutcome must be 32 B/slot");
+            S16_CHECK(ar16_bytes > 0u && ar16_bytes < (W * V * sizeof(float)),
+                      "Distributed 64 B/row AR16 summary avoids full-vocab AllGather");
+            S16_CHECK(gpu_out.accepted_leaf_idx == cpu_out.accepted_leaf_idx,
+                      "16-way distributed top_p/top_k tree leaf matches s16::cpu_ref");
+            S16_CHECK(gpu_out.committed_count == cpu_out.committed_count,
+                      "16-way distributed top_p/top_k tau matches s16::cpu_ref");
+            S16_CHECK(gpu_out.accepted_path_mask == cpu_out.accepted_path_mask,
+                      "16-way distributed top_p/top_k path_mask matches s16::cpu_ref");
+            S16_CHECK(gpu_out.bonus_token_id == cpu_out.bonus_token_id,
+                      "16-way distributed top_p/top_k bonus_token_id matches s16::cpu_ref");
+            if (gpu_out.committed_count >= 2u) ++mode_multi_accepts;
+        }
+        S16_CHECK(mode_multi_accepts > 30u, "multi-token acceptances exercised on distributed nucleus path");
+    }
+}
+
+/* 8. Run Static sm_121a SASS/PTX & Kernel Hygiene Auditor (+ Negative Selftests) */
 void test_static_sm121_kernel_auditor() {
     const int rc = std::system("python3 tools/audit_sm121_kernels.py --selftest");
     S16_CHECK(rc == 0, "tools/audit_sm121_kernels.py --selftest must pass 100%");
@@ -596,12 +984,13 @@ int main() {
     test_kda_delta_log_tree_and_chunk_wy();
     test_certified_lmhead_4bit_exactness();
     test_moe_lpt_4bucket_scheduler();
+    test_16way_sharded_gpu_sampling_and_tree_verify_parity();
     test_static_sm121_kernel_auditor();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_cuda_host_launchers FAILED with %d failure(s)\n", g_failures);
         return 1;
     }
-    std::printf("[PASS] test_cuda_host_launchers: all 7 sm_121a tile/swizzle/KDA/LM-head/auditor suites green!\n");
+    std::printf("[PASS] test_cuda_host_launchers: all 8 sm_121a tile/swizzle/KDA/LM-head/sharded-sampling/auditor suites green!\n");
     return 0;
 }

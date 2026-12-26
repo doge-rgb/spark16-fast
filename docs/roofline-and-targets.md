@@ -81,12 +81,17 @@ Clean boot on `7.0.0-1027-nvidia` provides **`117.89 – 118.62 GiB` `MemAvailab
 
 | Tensor / State Component Read per Node | `M = 1` (`C=1` No-Spec) | `W = 24` (`C=1` Tree-DSpark) | `M = 1,024..2,048` (`C = 128..256` High-Batch) | DRAM Time Floor `@ 245 GB/s` |
 | :--- | ---: | ---: | ---: | :--- |
-| **BF16 Dense / Shared / Attn / Router / LM Head** *(default lossless)* | **`6.967 GB`** | **`6.967 GB`** | **`6.967 GB`** *(read once!)* | **`28.44 ms`** *(opt-in `--dense-mxfp8`: `3.592 GB` -> `14.66 ms`)* |
+| **BF16 Dense / Shared / Attn / Router / LM Head** *(default lossless)* | **`6.967 GB`** *(unpruned `T>0`)* / `6.858 GB` *(`T=0` pruned)* | **`6.967 GB`** | **`6.967 GB`** *(read once!)* | **`28.44 ms`** *(opt-in `--dense-mxfp8`: `3.592 GB` -> `14.66 ms`)* |
 | **MXFP4 Routed Experts (`56` local/layer @ `EP=16`, `17.547 MB` each)** | `1.614 GB × η_imb` (`~1.94 GB` @ `η_imb=1.2`) | `~8.88 GB × η_imb` (`~10.2 GB`, `~5.5` uniq/GPU) | **`90.35 GB`** *(saturates all `56 × 92` local experts!)* | `7.9 ms` (`M=1`) / `41.6 ms` (`W=24`) / **`368.8 ms`** (`M>=1024`) |
 | **16-Way Sharded `DSpark` 5-Layer Drafter** | `0 GB` | **`0.294 GB`** | **`0.294 GB`** | `1.20 ms` |
 | **`OwnerCache` Sparse-MLA (`TopK <= 2,048` × `3` layers × `656 B`)** | `<= 4.03 MB` | `<= 4.03 MB` (shared prefix) | `C × 4.03 MB` (`0.52–1.03 GB`) | `0.02 ms` (`C=1`) / `2.1–4.2 ms` (`C=128..256`) |
 | **DSA Replicated `index_k` (`24 × 132 B × L_ctx`)** | `25.9 MB` (`8K`) / `207.6 MB` (`65K`) | `25.9 MB` (`8K`) / `207.6 MB` (`65K`) | `2.0–6.6 GB` (across `C` slots) | `0.11 ms` (`8K`) / `0.85 ms` (`65K`) |
 | **69-Layer KDA State Read+Write + Rank-1 Delta Log** | `56.2 MB` | `~60.0 MB` (delta-log replay) | `C × 60.0 MB` (`7.7–15.4 GB`) | `0.23 ms` (`C=1`) / `31–63 ms` (`C=128..256`) |
+
+#### `T = 0` Cauchy-Schwarz `lm_head` Pruning Scope vs. Default `T = 1.0, top_p = 0.95` 16-Way Sharded `sm_121a` GPU Verification
+- **Scope of 2-Stage 4-Bit Cauchy-Schwarz `> 99%` Vocab Pruning:** Certified Q4 upper-bound pruning (`36.7 MB` Q4 + `< 1%` BF16 refinement, saving `109 MB/GPU` = `0.44 ms/step`) applies **strictly to `T == 0` (`kGreedy`) and narrow `top_k <= 64`**.
+- **Unpruned `lm_head` & Why Full-Vocab `PAIR_AG16` to Host CPU Is Forbidden at `T > 0`:** Under Kimi K3.1 Pro's default **`T = 1.0, top_p = 0.95`**, `lm_head` streams all **`10,240` local vocab rows** (`146.8 MB/GPU` BF16 $\to$ **`+0.60 ms/step`** @ `245 GB/s`, already included in `6.967 GB`). Naively AllGathering full-vocab logits to host CPU for verification (`256 × 16 × 163,840 = 6.71 × 10^8` FP32 logits = **`2.68 GB`** at `M = 4,096`, or `1.34 GB` at `M = 2,048`) plus host CPU softmax/`top_p` sorting would add **`> 300 ms/step`**.
+- **16-Way Vocab-Sharded `sm_121a` GPU Fused Verification (`+0.4 .. 1.8 ms/step` at `M <= 2,048`):** `spark16-fast` executes fused `root -> node` ancestor `presence_penalty`/`frequency_penalty` + per-node `</think>`-deferred grammar mask + `/T` + distributed `top_p` dual-pivot/histogram threshold (`64 B/row` `AR16` summary, or `8 B/row` `PAIR_AG16` unnormalized Gumbel-Max when `top_p = 1.0`) + Philox `kSharedGumbel`/Point-Mass Tree Verification **directly on `sm_121a`**, returning only **`32 B/slot` `TreeVerifyOutcome`** to host (`s16::cpu_ref::verify_speculative_tree_ref` is retained as the bit-accurate host CPU oracle).
 
 ---
 

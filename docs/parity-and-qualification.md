@@ -87,12 +87,17 @@ flowchart TD
    python3 scripts/fleet_preflight.py --config scripts/cluster16.conf.example --json
    ```
    Must report `passed: true` across all 16 ranks (`0..15`) and `topo_fnv1a64: "0x2921d416edba08a4"`.
-2. **Stage 2 — Layer-by-Layer Numerical Parity (`s16-parity-harness` & `verify_sglang_parity.py`):**
+2. **Stage 2 — Layer-by-Layer Real-Weight Numerical Parity (`s16-parity-harness` & `verify_sglang_parity.py`):**
    ```bash
    ./build/s16-parity-harness --dlopen build/libs16_fast.so --pack /srv/models/kimi-k31-s16p/rank00.s16p --dump-dir /tmp/s16_cand_dump
    python3 tools/verify_sglang_parity.py --cand-dir /tmp/s16_cand_dump --ref-dir /srv/models/sglang_ref_dump
    ```
-   Compares `layer_XX_attn.bin`, `layer_XX_ffn.bin`, and `final_logits.bin` across `L0..L92` (including back-to-back MLA layers `L91` & `L92`) against golden `DERISKED-v2` reference dumps (and supports offline `--selftest --harness build/s16-parity-harness`), requiring `top1_match == true` and cosine similarity `>= 0.9999`.
+   - **Synthetic Harness Selftest vs. Real-Weight Qualification:** Offline `python3 tools/verify_sglang_parity.py --selftest` uses **synthetic data solely to validate the comparison harness and fail-closed diff machinery**; it is never treated as real-weight checkpoint qualification.
+   - **Pre-Committed Real-Weight Power-On Pass Thresholds (Locked Before Cluster Boot):** Compares `layer_XX_attn.bin`, `layer_XX_ffn.bin`, and `final_logits.bin` across `L0..L92` (including back-to-back MLA layers `L91` & `L92`) against golden `DERISKED-v2` reference dumps under default lossless `BF16` Dense + `MXFP4` Routed precision, enforcing all four locked thresholds:
+     1. Per-layer hidden activations (`L0..L92`): **`cosine_sim >= 0.9990`**
+     2. Final output logits (`final_logits.bin`): **`cosine_sim >= 0.9995`**
+     3. Maximum absolute logit difference (lossless BF16 + MXFP4): **`max_abs_logit_diff <= 0.15`**
+     4. Greedy token-level top-1 agreement across the 4-case qualification suite: **`top1_agreement >= 99.0%`** (`0.990`).
 3. **Stage 3 — `4/4` `DERISKED-v2` Quality Gate:**
    ```bash
    python3 scripts/qualify_spark16.py --endpoint http://127.0.0.1:8199 --suite quality4

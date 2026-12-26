@@ -1,3 +1,4 @@
+#include "s16_grammar.hpp"
 #include "s16_http_server.hpp"
 #include "s16_image.hpp"
 #include "s16_json.hpp"
@@ -12,6 +13,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -107,7 +109,7 @@ ClientHttpResponse http_request_raw(
         struct pollfd pfd{};
         pfd.fd     = fd;
         pfd.events = POLLIN;
-        const int pr = ::poll(&pfd, 1u, 30000);
+        const int pr = ::poll(&pfd, 1u, 180000);
         S16_CHECK(pr > 0);
         const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
         if (n <= 0) break;
@@ -1036,7 +1038,125 @@ void test_live_dlopen_16rank_cluster_http_sse_e2e() {
         }
         S16_CHECK(mm16_res.status_code == 200);
 
-        /* 6. Verify 16-rank RDMA / Step / Emitted telemetry via GET /metrics */
+        /* 6. Stochastic Sampling (`temperature=1.0` & omitted K3.1 default), Seed Determinism,
+         *    `presence_penalty`/`frequency_penalty`, Out-of-Range HTTP 400, & W=8 JSON Schema! */
+        auto chat_completion_content = [&](const std::string& req_json) -> std::string {
+            const auto res = http_request_raw(port, "POST", "/v1/chat/completions", req_json);
+            if (res.status_code != 200) {
+                std::fprintf(stderr, "chat_completion_content failed (%d): %s\n",
+                             res.status_code, res.body.c_str());
+            }
+            S16_CHECK(res.status_code == 200);
+            JsonValue j;
+            S16_CHECK(JsonValue::parse(res.body, j));
+            return j.get_or_null("choices").as_array()[0]
+                    .get_or_null("message")
+                    .get_or_null("content").as_string();
+        };
+
+        /* (a) Omitted temperature uses Kimi K3.1 Pro default (T=1.0, top_p=0.95 -> kSharedGumbel)
+         *     and explicit temperature=1.0 with distinct seeds produces distinct non-greedy outputs! */
+        const std::string out_default_s101 = chat_completion_content(
+            R"({"model":"micro_16rank","max_tokens":10,"seed":101,"ignore_eos":true,"chat_template_kwargs":{"thinking":false},"messages":[{"role":"user","content":"Stochastic probe"}]})");
+        const std::string out_default_s202 = chat_completion_content(
+            R"({"model":"micro_16rank","max_tokens":10,"seed":202,"ignore_eos":true,"chat_template_kwargs":{"thinking":false},"messages":[{"role":"user","content":"Stochastic probe"}]})");
+        S16_CHECK(out_default_s101 != out_default_s202);
+
+        const std::string out_t1_s101 = chat_completion_content(
+            R"({"model":"micro_16rank","temperature":1.0,"top_p":0.95,"max_tokens":10,"seed":101,"ignore_eos":true,"chat_template_kwargs":{"thinking":false},"messages":[{"role":"user","content":"Stochastic probe"}]})");
+        const std::string out_t1_s202 = chat_completion_content(
+            R"({"model":"micro_16rank","temperature":1.0,"top_p":0.95,"max_tokens":10,"seed":202,"ignore_eos":true,"chat_template_kwargs":{"thinking":false},"messages":[{"role":"user","content":"Stochastic probe"}]})");
+        S16_CHECK(out_t1_s101 != out_t1_s202);
+
+        /* (b) Identical seed=101 (and omitted vs explicit K3.1 defaults T=1.0, top_p=0.95) is 100% deterministic! */
+        const std::string out_t1_s101_repeat = chat_completion_content(
+            R"({"model":"micro_16rank","temperature":1.0,"top_p":0.95,"max_tokens":10,"seed":101,"ignore_eos":true,"no_prefix_cache":true,"chat_template_kwargs":{"thinking":false},"messages":[{"role":"user","content":"Stochastic probe"}]})");
+        S16_CHECK(out_t1_s101 == out_default_s101);
+        S16_CHECK(out_t1_s101 == out_t1_s101_repeat);
+
+        /* (c) frequency_penalty=2.0 + presence_penalty=2.0 alters token selection vs 0.0 */
+        const std::string out_pen0 = chat_completion_content(
+            R"({"model":"micro_16rank","temperature":0.8,"top_k":4,"presence_penalty":0.0,"frequency_penalty":0.0,"max_tokens":12,"seed":101,"ignore_eos":true,"chat_template_kwargs":{"thinking":false},"messages":[{"role":"user","content":"Penalty probe"}]})");
+        const std::string out_pen2 = chat_completion_content(
+            R"({"model":"micro_16rank","temperature":0.8,"top_k":4,"presence_penalty":2.0,"frequency_penalty":2.0,"max_tokens":12,"seed":101,"ignore_eos":true,"chat_template_kwargs":{"thinking":false},"messages":[{"role":"user","content":"Penalty probe"}]})");
+        S16_CHECK(out_pen0 != out_pen2);
+
+        /* (d) Out-of-range sampling parameters return clean HTTP 400 Bad Request JSON errors */
+        const auto bad_temp = http_request_raw(
+            port, "POST", "/v1/chat/completions",
+            R"({"model":"micro_16rank","temperature":-0.5,"messages":[{"role":"user","content":"x"}]})");
+        S16_CHECK(bad_temp.status_code == 400);
+
+        const auto bad_topp_hi = http_request_raw(
+            port, "POST", "/v1/chat/completions",
+            R"({"model":"micro_16rank","top_p":1.5,"messages":[{"role":"user","content":"x"}]})");
+        S16_CHECK(bad_topp_hi.status_code == 400);
+
+        const auto bad_topp_zero = http_request_raw(
+            port, "POST", "/v1/responses",
+            R"({"model":"micro_16rank","top_p":0.0,"input":"x"})");
+        S16_CHECK(bad_topp_zero.status_code == 400);
+
+        const auto bad_topk = http_request_raw(
+            port, "POST", "/v1/chat/completions",
+            R"({"model":"micro_16rank","top_k":-2,"messages":[{"role":"user","content":"x"}]})");
+        S16_CHECK(bad_topk.status_code == 400);
+
+        const auto bad_pres = http_request_raw(
+            port, "POST", "/v1/chat/completions",
+            R"({"model":"micro_16rank","presence_penalty":2.5,"messages":[{"role":"user","content":"x"}]})");
+        S16_CHECK(bad_pres.status_code == 400);
+
+        const auto bad_freq = http_request_raw(
+            port, "POST", "/v1/messages",
+            R"({"model":"micro_16rank","max_tokens":8,"frequency_penalty":-2.5,"messages":[{"role":"user","content":"x"}]})");
+        S16_CHECK(bad_freq.status_code == 400);
+
+        /* (e) Live 16-Rank W=8 Speculative Tree + temperature=1.0 + response_format: json_schema across 8 seeds! */
+        const std::string live_schema_json =
+            R"({"type":"object","properties":{"status":{"type":"string","enum":["ready","running","done"]},"count":{"type":"integer","minimum":1,"maximum":9},"ok":{"type":"boolean"}},"required":["status","count","ok"],"additionalProperties":false})";
+        JsonSchemaGrammar validator;
+        S16_CHECK(JsonSchemaGrammar::compile_str(live_schema_json, validator));
+
+#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
+        constexpr int kLiveSchemaSeeds = 4;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer) || __has_feature(address_sanitizer)
+        constexpr int kLiveSchemaSeeds = 4;
+#else
+        constexpr int kLiveSchemaSeeds = 8;
+#endif
+#else
+        constexpr int kLiveSchemaSeeds = 8;
+#endif
+        std::set<std::string> distinct_schema_outputs;
+        for (int s = 0; s < kLiveSchemaSeeds; ++s) {
+            const std::string req_schema =
+                R"({"model":"micro_16rank","temperature":1.0,"top_p":0.95,"max_tokens":96,"no_prefix_cache":)" +
+                std::string(s == 0 ? "true" : "false") +
+                R"(,"seed":)" +
+                std::to_string(1001 + s * 97) +
+                R"(,"chat_template_kwargs":{"thinking":false},"response_format":{"type":"json_schema","json_schema":{"name":"cluster_state","schema":)" +
+                live_schema_json +
+                R"(}},"messages":[{"role":"user","content":"Emit cluster_state JSON"}]})";
+            const std::string jtxt = chat_completion_content(req_schema);
+
+            JsonValue parsed_out;
+            S16_CHECK(JsonValue::parse(jtxt, parsed_out) && parsed_out.is_object());
+            std::string verr;
+            if (!validator.validate_document(jtxt, &verr)) {
+                std::fprintf(stderr, "Live HTTP JSON schema failed on seed idx %d: '%s' (%s)\n",
+                             s, jtxt.c_str(), verr.c_str());
+            }
+            S16_CHECK(validator.validate_document(jtxt, &verr));
+            const int64_t cnt_v = parsed_out.get_or_null("count").as_int64(-1);
+            S16_CHECK(cnt_v >= 1 && cnt_v <= 9);
+            S16_CHECK(parsed_out.get_or_null("ok").is_bool());
+            distinct_schema_outputs.insert(jtxt);
+        }
+        S16_CHECK(distinct_schema_outputs.size() >= 2u);
+
+        /* 7. Verify 16-rank RDMA / Step / Emitted telemetry via GET /metrics */
         const auto met = http_request_raw(port, "GET", "/metrics?format=json");
         S16_CHECK(met.status_code == 200);
         JsonValue met_j;

@@ -88,6 +88,9 @@ s16_status_t init_single_rank_instance(
 
     eng->is_worker = ((eng->init_cfg.init_flags & S16_INIT_FLAG_WORKER) != 0u) || (eng->init_cfg.rank > 0u);
     eng->record_probes = true;
+    if (!eng->is_worker) {
+        eng->vocab_table.init_for_model(eng->model_cfg, cfg->pack_path);
+    }
 
     if (cfg->pack_path && cfg->pack_path[0] != '\0') {
         if (!eng->weights.load_from_s16p_file(

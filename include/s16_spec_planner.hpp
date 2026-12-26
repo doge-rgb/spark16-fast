@@ -5,6 +5,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -619,38 +622,140 @@ enum class SlotLifecycle : uint8_t {
     kDecoding   = 2u
 };
 
+/* Deterministic token-ID <-> byte piece lookup table for engine-side JSON Schema & XTML tracking
+ * (matches `s16::front::TiktokenTokenizer::build_synthetic` 1:1 and supports `<pack_dir>/tiktoken.model`). */
+class EngineVocabTable {
+public:
+    void init_synthetic_for_model(const S16ModelConfig& cfg, uint32_t active_merges = 2048u);
+    void init_for_model(const S16ModelConfig& cfg, const char* optional_pack_path = nullptr);
+
+    uint32_t vocab_size() const noexcept { return vocab_size_; }
+    uint32_t base_bpe_vocab() const noexcept { return base_bpe_vocab_; }
+
+    bool is_valid_ordinary_token(int32_t token_id) const noexcept {
+        return token_id >= 0 &&
+               static_cast<uint32_t>(token_id) < base_bpe_vocab_ &&
+               static_cast<uint32_t>(token_id) < token_defined_.size() &&
+               token_defined_[static_cast<size_t>(token_id)] != 0u;
+    }
+
+    std::string_view token_bytes(int32_t token_id) const noexcept {
+        if (token_id < 0 || static_cast<uint32_t>(token_id) >= id_to_bytes_.size()) {
+            return {};
+        }
+        return id_to_bytes_[static_cast<size_t>(token_id)];
+    }
+
+private:
+    void register_specials(const S16ModelConfig& cfg);
+
+    uint32_t                 vocab_size_     = 0u;
+    uint32_t                 base_bpe_vocab_ = 0u;
+    std::vector<std::string> id_to_bytes_{};
+    std::vector<uint8_t>     token_defined_{};
+};
+
+/* Compiled RFC-8259 JSON Schema pushdown automaton for per-tree-node constrained verification */
+class EngineJsonSchemaGrammar {
+public:
+    struct PdaState;
+    struct Impl;
+
+    explicit EngineJsonSchemaGrammar(std::shared_ptr<Impl> impl) noexcept;
+
+    static std::shared_ptr<const EngineJsonSchemaGrammar> compile_utf8(
+        std::string_view schema_utf8,
+        std::string* out_err = nullptr);
+
+    bool valid() const noexcept;
+    std::shared_ptr<PdaState> initial_state() const;
+    std::shared_ptr<PdaState> clone_state(const PdaState& s) const;
+
+    bool can_accept_byte(const PdaState& s, uint8_t b, bool cap_gen_ws = false) const;
+    bool can_accept_bytes(const PdaState& s, std::string_view bytes, bool cap_gen_ws = false) const;
+    bool advance_bytes(PdaState& inout_state, std::string_view bytes, bool cap_gen_ws = false) const;
+    bool is_complete(const PdaState& s) const;
+    bool validate_document(std::string_view json_doc, std::string* out_err = nullptr) const;
+
+private:
+    std::shared_ptr<Impl> impl_;
+};
+
+/* `</think>`-Deferred XTML + JSON Schema grammar state propagated along `root -> node` paths! */
+struct EngineDeferredGrammarState {
+    enum class Phase : uint8_t {
+        kDormantInThink       = 0u, /* Inside <|open|>think ... <|close|>think<|sep|> */
+        kAwaitingResponseOpen = 1u, /* Between <|close|>think<|sep|> and <|open|>response<|sep|> */
+        kActiveInResponse     = 2u, /* Strictly inside <|open|>response<|sep|> ... */
+        kCompletedResponse    = 3u, /* JSON Schema complete & <|close|>response<|sep|> seen */
+        kDead                 = 4u  /* Unreachable / violated branch -> fails closed to EOS */
+    };
+    enum class TagHdrState : uint8_t {
+        kNone    = 0u,
+        kInOpen  = 1u,
+        kInClose = 2u
+    };
+
+    Phase                                              phase     = Phase::kActiveInResponse;
+    TagHdrState                                        hdr_state = TagHdrState::kNone;
+    std::string                                        hdr_buf{};
+    std::shared_ptr<const EngineJsonSchemaGrammar>     grammar{};
+    std::shared_ptr<EngineJsonSchemaGrammar::PdaState> pda_state{};
+
+    static EngineDeferredGrammarState make(
+        std::shared_ptr<const EngineJsonSchemaGrammar> compiled,
+        bool thinking_enabled);
+
+    EngineDeferredGrammarState clone() const;
+
+    bool advance_token(
+        const S16ModelConfig& cfg,
+        const EngineVocabTable& vocab,
+        int32_t token_id);
+
+    uint32_t compute_allowed_mask(
+        const S16ModelConfig& cfg,
+        const EngineVocabTable& vocab,
+        std::vector<uint8_t>& out_allowed) const;
+};
+
 struct RequestSlotState {
-    SlotLifecycle        lifecycle            = SlotLifecycle::kFree;
-    uint64_t             request_id           = 0ULL;
-    uint32_t             slot_idx             = 0u;
-    uint32_t             prompt_len           = 0u;
-    uint32_t             cached_prefix_tokens = 0u;
-    uint32_t             prefill_cursor       = 0u;
-    uint32_t             generated_tokens     = 0u;
-    uint64_t             step_counter         = 0ULL;
-    bool                 in_think_channel     = false;
-    bool                 saw_xtml_open        = false;
-    bool                 saw_xtml_close       = false;
-    bool                 has_grammar          = false;
-    bool                 grammar_armed        = false;
-    std::string          grammar_schema;
-    std::vector<uint8_t> grammar_allowed_vocab; /* 1 = allowed when grammar_armed */
-    std::vector<int32_t> tokens;                /* prompt + committed generated tokens */
-    std::vector<bf16_t>  last_dspark_taps;      /* [5 * H] */
-    SkeletonSamIndex     sam_index;
-    PromptLookup4Gram    prompt_lookup;
-    uint64_t             submit_opts_req_id   = 0ULL;
-    uint64_t             cache_salt_hash      = 0ULL;
-    uint64_t             rng_seed             = 1ULL;
-    uint32_t             max_new_tokens       = 64u;
-    float                temperature          = 0.0f;
-    float                top_p                = 1.0f;
-    int32_t              top_k                = -1;
-    uint32_t             req_flags            = 0u;
-    uint8_t              verify_mode          = 0u;
-    uint32_t             max_spec_tree_nodes  = 0u;
-    uint8_t              num_stop_tokens      = 0u;
-    int32_t              stop_token_ids[4]{};
+    SlotLifecycle              lifecycle            = SlotLifecycle::kFree;
+    uint64_t                   request_id           = 0ULL;
+    uint32_t                   slot_idx             = 0u;
+    uint32_t                   prompt_len           = 0u;
+    uint32_t                   cached_prefix_tokens = 0u;
+    uint32_t                   prefill_cursor       = 0u;
+    uint32_t                   generated_tokens     = 0u;
+    uint64_t                   step_counter         = 0ULL;
+    bool                       in_think_channel     = false;
+    bool                       saw_xtml_open        = false;
+    bool                       saw_xtml_close       = false;
+    std::string                xtml_close_hdr_buf{};
+    bool                       has_grammar          = false;
+    bool                       grammar_armed        = false;
+    std::string                grammar_schema;
+    std::vector<uint8_t>       grammar_allowed_vocab; /* Optional static mask fallback */
+    EngineDeferredGrammarState grammar_state{};       /* Exact per-node JSON Schema + XTML state */
+    std::vector<int32_t>       tokens;                /* prompt + committed generated tokens */
+    std::vector<uint32_t>      generated_tok_counts;  /* [vocab_size] committed output histogram */
+    std::vector<bf16_t>        last_dspark_taps;      /* [5 * H] */
+    SkeletonSamIndex           sam_index;
+    PromptLookup4Gram          prompt_lookup;
+    uint64_t                   submit_opts_req_id   = 0ULL;
+    uint64_t                   cache_salt_hash      = 0ULL;
+    uint64_t                   rng_seed             = 1ULL;
+    uint32_t                   max_new_tokens       = 64u;
+    float                      temperature          = 0.0f;
+    float                      top_p                = 1.0f;
+    int32_t                    top_k                = -1;
+    float                      presence_penalty     = 0.0f;
+    float                      frequency_penalty    = 0.0f;
+    uint32_t                   req_flags            = 0u;
+    uint8_t                    verify_mode          = 0u;
+    uint32_t                   max_spec_tree_nodes  = 0u;
+    uint8_t                    num_stop_tokens      = 0u;
+    int32_t                    stop_token_ids[4]{};
 };
 
 struct PendingTruncateBundle {
@@ -688,6 +793,7 @@ struct s16_engine_s {
 
     s16::engine::ShardedModelWeights       weights;
     s16::engine::DistributedKvKdaStore     kv_kda;
+    s16::engine::EngineVocabTable          vocab_table;
     s16::TreeCostV2                        tree_cost;
     s16::ThermalPaceState                  thermal_state{};
     uint64_t                               pace_deadline_us = 0ULL;
@@ -730,6 +836,35 @@ s16_status_t scheduler_set_grammar(s16_engine_s* eng, uint64_t request_id, const
 s16_status_t scheduler_driver_step(s16_engine_s* eng, s16_step_token_t* out_tokens, uint32_t max_out, uint32_t* out_count);
 s16_status_t scheduler_idle_tick(s16_engine_s* eng, uint32_t budget_us);
 void         scheduler_refresh_metrics(s16_engine_s* eng) noexcept;
+
+/* Losslessly transforms target verify logits `[tree_cmd.num_nodes, vocab_size]` in-place
+ * across all speculative tree nodes `u = 0 .. W-1` (and identically for `W = 1`):
+ *   1. Propagates `EngineDeferredGrammarState` along `root -> u` ancestor edges (including
+ *      mid-tree `</think> -> <|open|>response<|sep|>` arming & dead-state fail-closed EOS),
+ *      or applies optional `static_grammar_allowed_mask` (failing closed to EOS if all zero);
+ *   2. Forms node `u`'s exact causal generated-token counts `count_u[v]` (`base_generated_counts`
+ *      plus deduplicated in-flight draft tokens along `anc[1 .. path_len - 1]`) and subtracts
+ *      `frequency_penalty * count_u[v] + (count_u[v] > 0 ? presence_penalty : 0.0f)`;
+ *   3. Upgrades `verify_mode == kGreedy` -> `SpecVerifyMode::kSharedGumbel` when `temperature > 0`
+ *      and `top_k != 1` (while `temperature <= 0` or `top_k == 1` uses `kGreedy`);
+ *   4. Divides shifted logits by `temperature`, applies exact `top_k` (`k > 0`) and `top_p`
+ *      (`0 < top_p < 1`) nucleus masking to `-inf` (preserving `>= 1` finite token), and emits
+ *      `out_verify_cmd` with `temperature = 1.0f, top_p = 1.0f` for `verify_speculative_tree_ref`. */
+void prepare_penalized_filtered_tree_logits(
+    const WireTreeCmd& tree_cmd,
+    const uint32_t* base_generated_counts,
+    uint32_t vocab_size,
+    float temperature,
+    int32_t top_k,
+    float top_p,
+    float presence_penalty,
+    float frequency_penalty,
+    const uint8_t* static_grammar_allowed_mask,
+    float* inout_tree_logits_f32,
+    WireTreeCmd& out_verify_cmd,
+    const S16ModelConfig* grammar_cfg = nullptr,
+    const EngineVocabTable* grammar_vocab = nullptr,
+    const EngineDeferredGrammarState* base_grammar_state = nullptr);
 
 } // namespace s16::engine
 

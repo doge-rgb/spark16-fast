@@ -1,9 +1,14 @@
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
+#include <set>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -238,13 +243,554 @@ void test_dspark_1rank_vs_16rank_rollout_and_tree_verify() {
     S16_CHECK(out_bv.bonus_token_id >= 0 && static_cast<uint32_t>(out_bv.bonus_token_id) < V);
 }
 
+/* ============================================================================
+ * Phase 3 Suite 4: Monte Carlo Pearson Chi^2 Equivalence Proof
+ *   W = 8 Multi-Branch Speculative Tree vs W = 1 Sequential Non-Speculative
+ *   WITH temperature > 0, top_k, top_p, presence_penalty & frequency_penalty!
+ * ============================================================================ */
+
+void compute_exact_penalized_filtered_probs(
+    const float* raw_logits,
+    const uint32_t* counts,
+    uint32_t V,
+    float temperature,
+    int32_t top_k,
+    float top_p,
+    float presence_penalty,
+    float frequency_penalty,
+    std::vector<double>& out_probs)
+{
+    using namespace s16;
+    WireTreeCmd single{};
+    single.slot        = 0;
+    single.base_pos    = 10;
+    single.num_nodes   = 1u;
+    single.verify_mode = static_cast<uint8_t>(SpecVerifyMode::kSharedGumbel);
+    single.nodes[0]    = {0, -1, 0u, 1.0f, 1.0f};
+
+    std::vector<float> transformed(raw_logits, raw_logits + V);
+    WireTreeCmd verify_cmd{};
+    engine::prepare_penalized_filtered_tree_logits(
+        single, counts, V, temperature, top_k, top_p,
+        presence_penalty, frequency_penalty, nullptr,
+        transformed.data(), verify_cmd);
+
+    out_probs.assign(V, 0.0);
+    double max_l = -std::numeric_limits<double>::infinity();
+    for (uint32_t v = 0u; v < V; ++v) {
+        if (std::isfinite(transformed[v]) && static_cast<double>(transformed[v]) > max_l) {
+            max_l = static_cast<double>(transformed[v]);
+        }
+    }
+    double sum_e = 0.0;
+    for (uint32_t v = 0u; v < V; ++v) {
+        if (std::isfinite(transformed[v])) {
+            out_probs[v] = std::exp(static_cast<double>(transformed[v]) - max_l);
+            sum_e += out_probs[v];
+        }
+    }
+    for (uint32_t v = 0u; v < V; ++v) {
+        out_probs[v] = (sum_e > 0.0) ? (out_probs[v] / sum_e) : 0.0;
+    }
+}
+
+/* Wilson-Hilferty upper-tail p-value approximation for Pearson Chi^2(df) */
+inline double chi2_wilson_hilferty_pvalue(double chi2, double df) noexcept {
+    if (df <= 0.0 || chi2 <= 0.0) return 1.0;
+    const double h = 2.0 / (9.0 * df);
+    const double z = (std::cbrt(chi2 / df) - (1.0 - h)) / std::sqrt(h);
+    return 0.5 * std::erfc(z / std::sqrt(2.0));
+}
+
+void test_stochastic_penalties_topk_topp_tree_vs_w1_chi2() {
+    using namespace s16;
+
+    constexpr uint32_t V = 10u;
+    constexpr float    kTemp  = 0.85f;
+    constexpr int32_t  kTopK  = 6;
+    constexpr float    kTopP  = 0.90f;
+    constexpr float    kPres  = 0.95f;
+    constexpr float    kFreq  = 1.15f;
+
+#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
+#define S16_IS_SANITIZED 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer) || __has_feature(address_sanitizer)
+#define S16_IS_SANITIZED 1
+#endif
+#endif
+
+    uint32_t num_trials = 250000u;
+    if (const char* env_n = std::getenv("S16_CHI2_TRIALS"); env_n && env_n[0] != '\0') {
+        const unsigned long parsed = std::strtoul(env_n, nullptr, 10);
+        if (parsed >= 10000ul) num_trials = static_cast<uint32_t>(parsed);
+    }
+
+    /* Prior committed generated counts: token 1 seen twice, token 4 seen once */
+    const std::array<uint32_t, V> base_counts = {0u, 2u, 0u, 0u, 1u, 0u, 0u, 0u, 0u, 0u};
+
+    /* Skewed raw step-1 logits & distinct conditional step-2 logits L2(v | y1) */
+    const std::array<float, V> raw_step1 = {
+        2.10f, 3.60f, 1.75f, 1.40f, 2.55f, 0.90f, 0.30f, -0.25f, 1.15f, -0.80f
+    };
+    std::array<std::array<float, V>, V> raw_step2{};
+    for (uint32_t y1 = 0u; y1 < V; ++y1) {
+        for (uint32_t v = 0u; v < V; ++v) {
+            raw_step2[y1][v] =
+                1.6f * std::cos(0.73f * static_cast<float>(v) + 0.51f * static_cast<float>(y1)) +
+                ((v == y1) ? 1.85f : 0.0f) + /* High self-repeat logit tests ancestor penalty! */
+                0.25f * static_cast<float>((v * 3u + y1) % 5u);
+        }
+    }
+    const std::array<float, V> raw_step3 = {
+        1.5f, 1.1f, 2.0f, 0.8f, 1.4f, 0.5f, -0.3f, 0.9f, 0.2f, -0.6f
+    };
+
+    /* 1. Verify automatic verify_mode promotion (kGreedy -> kSharedGumbel when T > 0 && top_k != 1)
+     *    and greedy demotion when T == 0 or top_k == 1! */
+    {
+        WireTreeCmd t0{};
+        t0.num_nodes   = 1u;
+        t0.verify_mode = static_cast<uint8_t>(SpecVerifyMode::kGreedy);
+        t0.nodes[0]    = {0, -1, 0u, 1.0f, 1.0f};
+        std::array<float, V> tmp = raw_step1;
+        WireTreeCmd out_v{};
+        engine::prepare_penalized_filtered_tree_logits(
+            t0, base_counts.data(), V, kTemp, kTopK, kTopP, kPres, kFreq, nullptr, tmp.data(), out_v);
+        S16_CHECK(out_v.verify_mode == static_cast<uint8_t>(SpecVerifyMode::kSharedGumbel));
+        S16_CHECK(out_v.temperature == 1.0f && out_v.top_p == 1.0f);
+
+        tmp = raw_step1;
+        engine::prepare_penalized_filtered_tree_logits(
+            t0, base_counts.data(), V, kTemp, /*top_k=*/1, kTopP, kPres, kFreq, nullptr, tmp.data(), out_v);
+        S16_CHECK(out_v.verify_mode == static_cast<uint8_t>(SpecVerifyMode::kGreedy));
+    }
+
+    /* 2. Exact analytical 2-token joint distribution P_exact(y1, y2) = p1(y1) * p2(y2 | y1) */
+    std::vector<double> p1;
+    compute_exact_penalized_filtered_probs(
+        raw_step1.data(), base_counts.data(), V, kTemp, kTopK, kTopP, kPres, kFreq, p1);
+
+    std::array<std::vector<double>, V> p2_cond{};
+    std::array<double, V * V> p_joint{};
+    for (uint32_t y1 = 0u; y1 < V; ++y1) {
+        std::array<uint32_t, V> c_after_y1 = base_counts;
+        ++c_after_y1[y1];
+        compute_exact_penalized_filtered_probs(
+            raw_step2[y1].data(), c_after_y1.data(), V, kTemp, kTopK, kTopP, kPres, kFreq, p2_cond[y1]);
+        for (uint32_t y2 = 0u; y2 < V; ++y2) {
+            p_joint[y1 * V + y2] = p1[y1] * p2_cond[y1][y2];
+        }
+    }
+
+    /* 3. Roll out W = 1 Sequential Non-Speculative baseline (num_trials 2-token sequences) */
+    std::array<uint64_t, V * V> w1_joint_counts{};
+    for (uint32_t trial = 0u; trial < num_trials; ++trial) {
+        const uint64_t seed = 0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(trial) * 0xBF58476D1CE4E5B9ULL);
+
+        /* Step 1 (W = 1) */
+        WireTreeCmd s1{};
+        s1.slot        = 0;
+        s1.base_pos    = 16;
+        s1.num_nodes   = 1u;
+        s1.verify_mode = 0u; /* Exercises automatic kGreedy -> kSharedGumbel upgrade! */
+        s1.philox_seed = seed;
+        s1.philox_step = 1ULL;
+        s1.nodes[0]    = {7, -1, 0u, 1.0f, 1.0f};
+
+        std::array<float, V> l1 = raw_step1;
+        WireTreeCmd v1{};
+        engine::prepare_penalized_filtered_tree_logits(
+            s1, base_counts.data(), V, kTemp, kTopK, kTopP, kPres, kFreq, nullptr, l1.data(), v1);
+        const int32_t y1 = cpu_ref::verify_speculative_tree_ref(v1, l1.data(), V).bonus_token_id;
+        S16_CHECK(y1 >= 0 && static_cast<uint32_t>(y1) < V);
+
+        /* Step 2 (W = 1) with updated committed counts */
+        std::array<uint32_t, V> counts1 = base_counts;
+        ++counts1[static_cast<size_t>(y1)];
+
+        WireTreeCmd s2 = s1;
+        s2.base_pos    = 17;
+        s2.philox_step = 2ULL;
+        s2.nodes[0]    = {y1, -1, 0u, 1.0f, 1.0f};
+
+        std::array<float, V> l2 = raw_step2[static_cast<size_t>(y1)];
+        WireTreeCmd v2{};
+        engine::prepare_penalized_filtered_tree_logits(
+            s2, counts1.data(), V, kTemp, kTopK, kTopP, kPres, kFreq, nullptr, l2.data(), v2);
+        const int32_t y2 = cpu_ref::verify_speculative_tree_ref(v2, l2.data(), V).bonus_token_id;
+        S16_CHECK(y2 >= 0 && static_cast<uint32_t>(y2) < V);
+
+        ++w1_joint_counts[static_cast<size_t>(y1) * V + static_cast<size_t>(y2)];
+    }
+
+    /* 4. Roll out W = 8 Multi-Branch Deterministic Tree with Adversarial draft_prob
+     *    for kSharedGumbel, kBlockVerify, and kOtFork! */
+    auto build_w8_tree = [](int32_t anchor_tok, int32_t base_pos, SpecVerifyMode mode,
+                            uint64_t seed, uint64_t step) -> WireTreeCmd {
+        WireTreeCmd tr{};
+        tr.slot        = 0;
+        tr.base_pos    = base_pos;
+        tr.num_nodes   = 8u;
+        tr.verify_mode = static_cast<uint8_t>(mode);
+        tr.philox_seed = seed;
+        tr.philox_step = step;
+        /* Node 0: root anchor
+         * Nodes 1..4: depth-1 children (0, 2, 4, 8) with deliberately adversarial draft_prob!
+         * Nodes 5..7: depth-2 grandchildren including repeated self-transition (0->0, 2->2, 4->0) */
+        tr.nodes[0] = {anchor_tok, -1, 0u, 1.00f, 1.00f};
+        tr.nodes[1] = {0,           0, 1u, 0.04f, 0.04f}; /* high-p token given tiny draft_prob */
+        tr.nodes[2] = {2,           0, 1u, 0.96f, 0.96f}; /* medium-p token given huge draft_prob */
+        tr.nodes[3] = {4,           0, 1u, 0.05f, 0.05f};
+        tr.nodes[4] = {6,           0, 1u, 0.97f, 0.97f}; /* masked-out token given 0.97 draft_prob! */
+        tr.nodes[5] = {0,           1, 2u, 0.95f, 0.91f}; /* self-repeat 0 -> 0 */
+        tr.nodes[6] = {2,           2, 2u, 0.06f, 0.05f}; /* self-repeat 2 -> 2 */
+        tr.nodes[7] = {0,           3, 2u, 0.90f, 0.04f}; /* 4 -> 0 */
+        return tr;
+    };
+
+    const SpecVerifyMode modes[3] = {
+        SpecVerifyMode::kSharedGumbel,
+        SpecVerifyMode::kBlockVerify,
+        SpecVerifyMode::kOtFork
+    };
+    const char* mode_names[3] = {"kSharedGumbel", "kBlockVerify", "kOtFork"};
+    /* Completely disjoint 64-bit base seeds & Weyl strides per mode so RNG streams never overlap! */
+    static constexpr uint64_t kModeBaseSeeds[3] = {
+        0xD1B54A32D192ED03ULL,
+        0x8CB92BA72F3D8DD7ULL,
+        0x4F1BBCDCABF53E61ULL
+    };
+    static constexpr uint64_t kModeStrides[3] = {
+        0x94D049BB133111EBULL,
+        0xBF58476D1CE4E5B9ULL,
+        0x9E3779B97F4A7C15ULL
+    };
+
+    for (int mi = 0; mi < 3; ++mi) {
+        std::array<uint64_t, V * V> tree_joint_counts{};
+        uint64_t total_step1_emitted = 0ULL;
+
+        for (uint32_t trial = 0u; trial < num_trials; ++trial) {
+            const uint64_t seed =
+                kModeBaseSeeds[mi] ^ (static_cast<uint64_t>(trial + 1u) * kModeStrides[mi]);
+
+            const WireTreeCmd tr1 = build_w8_tree(7, 16, modes[mi], seed, 1ULL);
+            S16_CHECK(tr1.validate_topology());
+
+            std::array<float, 8u * V> logits1{};
+            std::memcpy(logits1.data() + 0u * V, raw_step1.data(), V * sizeof(float));
+            for (uint16_t u = 1u; u <= 4u; ++u) {
+                const uint32_t c_tok = static_cast<uint32_t>(tr1.nodes[u].token_id);
+                std::memcpy(logits1.data() + u * V, raw_step2[c_tok].data(), V * sizeof(float));
+            }
+            for (uint16_t u = 5u; u < 8u; ++u) {
+                std::memcpy(logits1.data() + u * V, raw_step3.data(), V * sizeof(float));
+            }
+
+            WireTreeCmd vcmd1{};
+            engine::prepare_penalized_filtered_tree_logits(
+                tr1, base_counts.data(), V, kTemp, kTopK, kTopP, kPres, kFreq,
+                nullptr, logits1.data(), vcmd1);
+            const auto out1 = cpu_ref::verify_speculative_tree_ref(vcmd1, logits1.data(), V);
+
+            uint16_t path1[kMaxWireTreeNodes]{};
+            const uint32_t tau1 = tr1.extract_root_to_leaf_path(out1.accepted_leaf_idx, path1);
+            total_step1_emitted += tau1;
+
+            int32_t y1 = -1;
+            int32_t y2 = -1;
+            if (tau1 >= 3u) {
+                /* Both depth-1 and depth-2 accepted in single pass! */
+                y1 = tr1.nodes[path1[1]].token_id;
+                y2 = tr1.nodes[path1[2]].token_id;
+            } else if (tau1 == 2u) {
+                /* Depth-1 accepted + bonus token is y2! */
+                y1 = tr1.nodes[path1[1]].token_id;
+                y2 = out1.bonus_token_id;
+            } else {
+                /* All depth-1 children rejected: y1 = bonus_token_id, run step 2 for y2 */
+                y1 = out1.bonus_token_id;
+                std::array<uint32_t, V> counts1 = base_counts;
+                ++counts1[static_cast<size_t>(y1)];
+
+                const WireTreeCmd tr2 = build_w8_tree(y1, 17, modes[mi], seed, 2ULL);
+                std::array<float, 8u * V> logits2{};
+                std::memcpy(logits2.data() + 0u * V,
+                            raw_step2[static_cast<size_t>(y1)].data(), V * sizeof(float));
+                for (uint16_t u = 1u; u < 8u; ++u) {
+                    std::memcpy(logits2.data() + u * V, raw_step3.data(), V * sizeof(float));
+                }
+                WireTreeCmd vcmd2{};
+                engine::prepare_penalized_filtered_tree_logits(
+                    tr2, counts1.data(), V, kTemp, kTopK, kTopP, kPres, kFreq,
+                    nullptr, logits2.data(), vcmd2);
+                const auto out2 = cpu_ref::verify_speculative_tree_ref(vcmd2, logits2.data(), V);
+                uint16_t path2[kMaxWireTreeNodes]{};
+                const uint32_t tau2 = tr2.extract_root_to_leaf_path(out2.accepted_leaf_idx, path2);
+                y2 = (tau2 >= 2u) ? tr2.nodes[path2[1]].token_id : out2.bonus_token_id;
+            }
+
+            S16_CHECK(y1 >= 0 && static_cast<uint32_t>(y1) < V);
+            S16_CHECK(y2 >= 0 && static_cast<uint32_t>(y2) < V);
+            ++tree_joint_counts[static_cast<size_t>(y1) * V + static_cast<size_t>(y2)];
+        }
+
+        double chi2_vs_exact = 0.0;
+        double chi2_vs_w1    = 0.0;
+        uint32_t active_cells = 0u;
+        double max_prob_err  = 0.0;
+
+        for (size_t cell = 0u; cell < V * V; ++cell) {
+            const double p_ex = p_joint[cell];
+            if (p_ex <= 0.0) {
+                /* Strict top_k + top_p support check: zero masked-out tokens may EVER be sampled! */
+                S16_CHECK(tree_joint_counts[cell] == 0ULL);
+                S16_CHECK(w1_joint_counts[cell] == 0ULL);
+                continue;
+            }
+            const double exp_cnt = static_cast<double>(num_trials) * p_ex;
+            const double emp_p   = static_cast<double>(tree_joint_counts[cell]) / static_cast<double>(num_trials);
+            max_prob_err = std::max(max_prob_err, std::fabs(emp_p - p_ex));
+
+            if (exp_cnt >= 5.0) {
+                const double diff = static_cast<double>(tree_joint_counts[cell]) - exp_cnt;
+                chi2_vs_exact += (diff * diff) / exp_cnt;
+
+                const double sum_obs =
+                    static_cast<double>(tree_joint_counts[cell] + w1_joint_counts[cell]);
+                if (sum_obs > 0.0) {
+                    const double d12 =
+                        static_cast<double>(tree_joint_counts[cell]) -
+                        static_cast<double>(w1_joint_counts[cell]);
+                    chi2_vs_w1 += (d12 * d12) / sum_obs;
+                }
+                ++active_cells;
+            }
+        }
+
+        S16_CHECK(active_cells >= 12u);
+        const double df        = static_cast<double>(active_cells - 1u);
+        const double red_exact = chi2_vs_exact / df;
+        const double red_w1    = chi2_vs_w1 / df;
+        const double p_exact   = chi2_wilson_hilferty_pvalue(chi2_vs_exact, df);
+        const double p_w1      = chi2_wilson_hilferty_pvalue(chi2_vs_w1, df);
+        const double mean_tau1 =
+            static_cast<double>(total_step1_emitted) / static_cast<double>(num_trials);
+
+        std::printf(
+            "    [CHI2 W=8 vs W=1] %-13s trials=%u df=%.0f E[tau1]=%.4f "
+            "chi2_ex/df=%.3f(p=%.4f) chi2_w1/df=%.3f(p=%.4f) max_err=%.5f\n",
+            mode_names[mi], num_trials, df, mean_tau1,
+            red_exact, p_exact, red_w1, p_w1, max_prob_err);
+
+        S16_CHECK(mean_tau1 > 1.45);
+        S16_CHECK(p_exact > 0.001);
+        S16_CHECK(p_w1 > 0.001);
+        S16_CHECK(max_prob_err < 0.0045);
+    }
+}
+
+/* ============================================================================
+ * Phase 3 Suite 5: Per-Tree-Node `</think>`-Deferred JSON Schema Progression,
+ *   Dead-State Fail-Closed Guard, & Multi-Seed Live 16-Rank W=8 Speculative JSON!
+ * ============================================================================ */
+
+void test_per_node_deferred_json_schema_spec_tree_and_fail_closed() {
+    using namespace s16;
+
+    const S16ModelConfig cfg = S16ModelConfig::micro_16rank();
+    const uint32_t V = cfg.vocab_size;
+    engine::EngineVocabTable vocab;
+    vocab.init_synthetic_for_model(cfg);
+
+    auto find_tok = [&](std::string_view piece) -> int32_t {
+        for (uint32_t t = 0u; t < vocab.base_bpe_vocab(); ++t) {
+            if (vocab.is_valid_ordinary_token(static_cast<int32_t>(t)) &&
+                vocab.token_bytes(static_cast<int32_t>(t)) == piece) {
+                return static_cast<int32_t>(t);
+            }
+        }
+        return -1;
+    };
+
+    /* 1. Dead-State Fail-Closed Guard (#52-2): empty allowed mask MUST mask all tokens except EOS! */
+    {
+        WireTreeCmd single{};
+        single.num_nodes   = 1u;
+        single.verify_mode = static_cast<uint8_t>(SpecVerifyMode::kSharedGumbel);
+        single.nodes[0]    = {10, -1, 0u, 1.0f, 1.0f};
+
+        std::vector<uint8_t> dead_mask(V, 0u);
+        std::vector<float> logits(V, 3.0f);
+        WireTreeCmd vcmd{};
+        engine::prepare_penalized_filtered_tree_logits(
+            single, nullptr, V, 1.0f, -1, 1.0f, 0.0f, 0.0f,
+            dead_mask.data(), logits.data(), vcmd, &cfg, &vocab, nullptr);
+
+        for (uint32_t v = 0u; v < V; ++v) {
+            if (static_cast<int32_t>(v) == cfg.eos_token_id) {
+                S16_CHECK(std::isfinite(logits[v]));
+            } else {
+                S16_CHECK(!std::isfinite(logits[v]) && logits[v] < 0.0f);
+            }
+        }
+        const auto out = cpu_ref::verify_speculative_tree_ref(vcmd, logits.data(), V);
+        S16_CHECK(out.bonus_token_id == cfg.eos_token_id);
+    }
+
+    /* 2. Mid-Tree `</think> -> <|open|>response<|sep|>` Transition & Depth >= 1 Schema Progression (#52-1) */
+    const std::string schema_str = R"({
+        "type": "object",
+        "properties": {
+            "mode": {"type": "string", "enum": ["fast", "safe"]},
+            "n": {"type": "integer", "minimum": 2, "maximum": 7}
+        },
+        "required": ["mode", "n"],
+        "additionalProperties": false
+    })";
+    std::string err;
+    auto compiled = engine::EngineJsonSchemaGrammar::compile_utf8(schema_str, &err);
+    S16_CHECK(compiled != nullptr && compiled->valid());
+
+    {
+        const int32_t tok_think    = find_tok("think");
+        const int32_t tok_response = find_tok("response");
+        const int32_t tok_lbrace   = find_tok("{");
+        const int32_t tok_quote    = find_tok("\"");
+        const int32_t tok_bad_x    = find_tok("x");
+        S16_CHECK(tok_think >= 0 && tok_response >= 0 && tok_lbrace >= 0 &&
+                  tok_quote >= 0 && tok_bad_x >= 0);
+
+        /* Root starts dormant inside <think>; path 0->1->2->3->4->5 exits </think> and opens response! */
+        auto root_gstate = engine::EngineDeferredGrammarState::make(compiled, /*thinking_enabled=*/true);
+        S16_CHECK(root_gstate.phase == engine::EngineDeferredGrammarState::Phase::kDormantInThink);
+
+        WireTreeCmd tr{};
+        tr.slot        = 0;
+        tr.base_pos    = 20;
+        tr.num_nodes   = 9u;
+        tr.verify_mode = static_cast<uint8_t>(SpecVerifyMode::kSharedGumbel);
+        tr.philox_seed = 42ULL;
+        tr.philox_step = 1ULL;
+        tr.nodes[0] = {65,                       -1, 0u, 1.0f, 1.0f};
+        tr.nodes[1] = {cfg.xtml_close_token_id,   0, 1u, 0.9f, 0.9f};
+        tr.nodes[2] = {tok_think,                 1, 2u, 0.9f, 0.8f};
+        tr.nodes[3] = {cfg.xtml_sep_token_id,     2, 3u, 0.9f, 0.7f};
+        tr.nodes[4] = {cfg.xtml_open_token_id,    3, 4u, 0.9f, 0.6f};
+        tr.nodes[5] = {tok_response,              4, 5u, 0.9f, 0.5f};
+        tr.nodes[6] = {cfg.xtml_sep_token_id,     5, 6u, 0.9f, 0.4f}; /* ARMS JSON Schema at depth 6! */
+        tr.nodes[7] = {tok_lbrace,                6, 7u, 0.9f, 0.3f}; /* Valid '{' at depth 7 */
+        tr.nodes[8] = {tok_bad_x,                 6, 7u, 0.9f, 0.3f}; /* Invalid 'x' sibling -> DEAD! */
+        S16_CHECK(tr.validate_topology());
+
+        std::vector<float> logits(9u * V, 1.0f);
+        /* Give high raw logits to invalid 'x' at node 6 and unquoted 'x' at node 7 to prove masking blocks them! */
+        logits[6u * V + static_cast<size_t>(tok_bad_x)] = 50.0f;
+        logits[7u * V + static_cast<size_t>(tok_bad_x)] = 50.0f;
+
+        WireTreeCmd vcmd{};
+        engine::prepare_penalized_filtered_tree_logits(
+            tr, nullptr, V, 1.0f, -1, 1.0f, 0.0f, 0.0f,
+            nullptr, logits.data(), vcmd, &cfg, &vocab, &root_gstate);
+
+        /* At node 6 (armed after <|open|>response<|sep|>): '{' is finite, 'x' is -inf! */
+        S16_CHECK(std::isfinite(logits[6u * V + static_cast<size_t>(tok_lbrace)]));
+        S16_CHECK(!std::isfinite(logits[6u * V + static_cast<size_t>(tok_bad_x)]));
+        /* At node 7 (after '{'): '"' is finite (key start), unquoted 'x' and '}' (missing required) are -inf! */
+        S16_CHECK(std::isfinite(logits[7u * V + static_cast<size_t>(tok_quote)]));
+        S16_CHECK(!std::isfinite(logits[7u * V + static_cast<size_t>(tok_bad_x)]));
+        S16_CHECK(!std::isfinite(logits[7u * V + static_cast<size_t>(find_tok("}"))]));
+        /* At node 8 (unreachable dead branch after 'x'): failed closed strictly to EOS! */
+        S16_CHECK(std::isfinite(logits[8u * V + static_cast<size_t>(cfg.eos_token_id)]));
+        S16_CHECK(!std::isfinite(logits[8u * V + static_cast<size_t>(tok_quote)]));
+    }
+
+    /* 3. Live 16-Rank Engine (`W = 8` Tree-DSpark + SAM + PLD, `temperature = 1.0`) Across 12 Seeds (#52-3) */
+    s16_init_cfg_t ic{};
+    ic.abi_version    = S16_ABI_VERSION;
+    ic.struct_size    = sizeof(ic);
+    ic.rank           = 0u;
+    ic.world_size     = 16u;
+    ic.ep_size        = 16u;
+    ic.moe_tp_size    = 1u;
+    ic.max_slots      = 8u;
+    ic.kv_pool_tokens = 1024u;
+    ic.max_tree_nodes = 8u;
+    ic.init_flags     = S16_INIT_FLAG_SIM_FABRIC | S16_INIT_FLAG_CPU_BACKEND |
+                        S16_INIT_FLAG_MICRO_16RANK | S16_INIT_FLAG_DSPARK;
+
+    s16_engine_t* eng = nullptr;
+    S16_CHECK(s16_engine_create(&ic, &eng) == S16_OK && eng != nullptr);
+
+    const int32_t prompt[6] = {
+        cfg.bos_token_id, 20, 35,
+        cfg.xtml_open_token_id, find_tok("response"), cfg.xtml_sep_token_id
+    };
+
+#if defined(S16_IS_SANITIZED)
+    constexpr uint32_t kNumSchemaSeeds = 4u;
+#else
+    constexpr uint32_t kNumSchemaSeeds = 12u;
+#endif
+    std::set<std::string> distinct_jsons;
+    for (uint32_t s = 0u; s < kNumSchemaSeeds; ++s) {
+        s16_submit_opts_t opts{};
+        opts.request_id     = 9100ULL + s;
+        opts.seed           = 7001ULL + s * 137ULL;
+        opts.max_new_tokens = 64u;
+        opts.temperature    = 1.0f;
+        opts.top_p          = 0.95f;
+        opts.req_flags      = S16_REQ_FLAG_SPEC_TREE | S16_REQ_FLAG_GRAMMAR_ACTIVE |
+                              ((s == 0u) ? S16_REQ_FLAG_NO_PREFIX_CACHE : 0u);
+        S16_CHECK(s16_engine_submit(eng, prompt, 6u, &opts) == S16_OK);
+        S16_CHECK(s16_engine_set_request_grammar(
+                      eng, opts.request_id, schema_str.data(),
+                      static_cast<uint32_t>(schema_str.size())) == S16_OK);
+
+        std::string json_out;
+        bool in_close_tag = false;
+        bool finished     = false;
+        while (!finished) {
+            s16_step_token_t out[16]{};
+            uint32_t n = 0u;
+            S16_CHECK(s16_engine_step(eng, out, 16u, &n) == S16_OK);
+            for (uint32_t i = 0u; i < n; ++i) {
+                if (out[i].token_id == cfg.xtml_close_token_id) {
+                    in_close_tag = true;
+                } else if (!in_close_tag &&
+                           vocab.is_valid_ordinary_token(out[i].token_id)) {
+                    json_out.append(vocab.token_bytes(out[i].token_id));
+                }
+                if ((out[i].token_flags &
+                     (S16_TOK_FLAG_FINISHED_EOS | S16_TOK_FLAG_FINISHED_LENGTH |
+                      S16_TOK_FLAG_FINISHED_STOP)) != 0u) {
+                    finished = true;
+                }
+            }
+        }
+
+        std::string val_err;
+        if (!compiled->validate_document(json_out, &val_err)) {
+            std::fprintf(stderr, "Schema validation failed on seed %u: '%s' (%s)\n",
+                         s, json_out.c_str(), val_err.c_str());
+        }
+        S16_CHECK(compiled->validate_document(json_out, &val_err));
+        distinct_jsons.insert(json_out);
+    }
+    S16_CHECK(distinct_jsons.size() >= 2u);
+    s16_engine_destroy(eng);
+}
+
 } // namespace
 
 int main() {
-    std::printf("=== spark16-fast Phase 2B Speculative Tree & DSpark Suite ===\n");
+    std::printf("=== spark16-fast Phase 3 Speculative Tree, Chi^2 & JSON Grammar Suite ===\n");
     S16_RUN_TEST(test_canonical_buckets_and_tree_cost_v2);
     S16_RUN_TEST(test_baker_skeleton_sam_and_4gram_pld);
     S16_RUN_TEST(test_dspark_1rank_vs_16rank_rollout_and_tree_verify);
+    S16_RUN_TEST(test_stochastic_penalties_topk_topp_tree_vs_w1_chi2);
+    S16_RUN_TEST(test_per_node_deferred_json_schema_spec_tree_and_fail_closed);
     std::printf("=== ALL %d SPECULATIVE TREE SUITES PASSED 100%% ===\n", g_tests_run);
     return 0;
 }

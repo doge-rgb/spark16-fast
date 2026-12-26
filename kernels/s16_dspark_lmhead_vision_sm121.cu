@@ -4,9 +4,11 @@
 
 namespace s16::kernels {
 
-static_assert(sizeof(CertifiedLmHeadSmem)  <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
-static_assert(sizeof(DsparkSwaGqaSmem)     <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
-static_assert(sizeof(MoonVit2dRopeAttnSmem)<= 101376, "GB10 sm_121a 99 KiB SMEM limit");
+static_assert(sizeof(CertifiedLmHeadSmem)      <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
+static_assert(sizeof(DsparkSwaGqaSmem)         <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
+static_assert(sizeof(MoonVit2dRopeAttnSmem)    <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
+static_assert(sizeof(ShardedGumbelMaxSmem)     <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
+static_assert(sizeof(ShardedNucleusVerifySmem) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
 
 /* ============================================================================
  * 1. 2-Stage 4-Bit Cauchy-Schwarz Certified LM Head (163,840 Vocab, 0-ULP Exact!)
@@ -865,6 +867,713 @@ __global__ void s16_patch_merger_2x2_tpool_kernel(
 }
 
 /* ============================================================================
+ * 3B. 16-Way Vocab-Sharded sm_121a Fused Stochastic Sampling & Tree Verification
+ *
+ *   Eliminates the 2.68 GB/step full-vocab PAIR_AG16 host bottleneck at T > 0:
+ *     1. Fast Path (`top_p >= 1.0 && top_k <= 0`):
+ *        `s16_gpu_sharded_penalty_grammar_gumbel_max_kernel` transforms each rank's
+ *        local `[M, V_local=10240]` logits with root->node ancestor frequency &
+ *        presence penalties + per-node grammar bitmask (fail-closed to EOS if 0
+ *        bits allowed) + `logit / T - ln(-ln(U_philox(step_seed, pos+depth, global_v)))`
+ *        with ZERO `exp()` / softmax, outputting `8 B/row` `ShardedGumbelWinner`
+ *        for `16 x 8 B` `PAIR_AG16` reduction!
+ *     2. Nucleus / Top-K Path (`0 < top_p < 1 || top_k > 0`):
+ *        `s16_gpu_sharded_nucleus_tree_verify_kernel` builds `64 B/row` 16-bin
+ *        `AR16` dual-pivot threshold summaries across the 16 vocab shards (zero
+ *        full-vocab AllGather) and runs `kSharedGumbel` or Point-Mass Sequential
+ *        Residual Telescoping (`kBlockVerify` / `kOtFork`) on GPU, emitting only
+ *        `32 B/slot` `GpuTreeVerifyOutcome`!
+ * ============================================================================ */
+
+__device__ __forceinline__ uint64_t dev_splitmix64_mix(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27u)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31u);
+}
+
+__device__ __forceinline__ uint64_t dev_derive_philox_step_seed(
+    uint64_t philox_seed,
+    uint64_t philox_step)
+{
+    return dev_splitmix64_mix(philox_seed) ^
+           dev_splitmix64_mix(philox_step ^ 0xD1B54A32D192ED03ULL);
+}
+
+__device__ __forceinline__ double dev_philox4x32_uniform_f64(
+    uint64_t seed,
+    uint64_t pos,
+    uint32_t id,
+    uint32_t domain)
+{
+    uint32_t k0 = static_cast<uint32_t>(seed);
+    uint32_t k1 = static_cast<uint32_t>(seed >> 32u);
+    uint32_t c0 = id;
+    uint32_t c1 = static_cast<uint32_t>(pos);
+    uint32_t c2 = static_cast<uint32_t>(pos >> 32u);
+    uint32_t c3 = domain;
+
+    #pragma unroll
+    for (int r = 0; r < 10; ++r) {
+        const uint64_t p0  = static_cast<uint64_t>(0xD2511F53u) * c0;
+        const uint64_t p1  = static_cast<uint64_t>(0xCD9E8D57u) * c2;
+        const uint32_t hi0 = static_cast<uint32_t>(p0 >> 32u);
+        const uint32_t lo0 = static_cast<uint32_t>(p0);
+        const uint32_t hi1 = static_cast<uint32_t>(p1 >> 32u);
+        const uint32_t lo1 = static_cast<uint32_t>(p1);
+        c0 = hi1 ^ c1 ^ k0;
+        c1 = lo1;
+        c2 = hi0 ^ c3 ^ k1;
+        c3 = lo0;
+        k0 += 0x9E3779B9u;
+        k1 += 0xBB67AE85u;
+    }
+    const uint64_t bits52 =
+        ((static_cast<uint64_t>(c0) << 20u) ^ (c1 & 0xFFFFFu)) & ((1ULL << 52u) - 1ULL);
+    return (static_cast<double>(bits52) + 0.5) * (1.0 / 4503599627370496.0);
+}
+
+__global__ void s16_gpu_sharded_penalty_grammar_gumbel_max_kernel(
+    const float* __restrict__ local_logits,
+    const uint32_t* __restrict__ slot_gen_counts_loc,
+    const int32_t* __restrict__ row_slot_ids,
+    const int32_t* __restrict__ row_ancestor_tokens,
+    const uint32_t* __restrict__ row_ancestor_lens,
+    const uint32_t* __restrict__ grammar_allowed_bits,
+    const uint8_t* __restrict__ row_grammar_armed,
+    const uint8_t* __restrict__ row_grammar_any_glob,
+    const uint64_t* __restrict__ row_philox_seeds,
+    const uint64_t* __restrict__ row_philox_steps,
+    const uint64_t* __restrict__ row_seq_positions,
+    const float* __restrict__ row_temperatures,
+    const float* __restrict__ row_freq_penalties,
+    const float* __restrict__ row_pres_penalties,
+    ShardedGumbelWinner* __restrict__ out_winners,
+    uint32_t M,
+    uint32_t V_local,
+    uint32_t vocab_offset,
+    uint32_t grammar_words_per_row,
+    int32_t eos_token_id)
+{
+    __shared__ ShardedGumbelMaxSmem smem;
+    static_assert(sizeof(ShardedGumbelMaxSmem) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
+
+    const uint32_t m = blockIdx.x;
+    if (m >= M || V_local == 0u) return;
+
+    const uint32_t tid     = threadIdx.x; /* 256 threads = 8 warps */
+    const uint32_t warp_id = tid >> 5u;
+    const uint32_t lane    = tid & 31u;
+
+    const uint32_t anc_len = (row_ancestor_lens != nullptr)
+                                 ? min(row_ancestor_lens[m], 32u)
+                                 : 0u;
+    if (tid < 32u) {
+        smem.anc_toks[tid] = (tid < anc_len && row_ancestor_tokens != nullptr)
+                                 ? row_ancestor_tokens[static_cast<size_t>(m) * 32u + tid]
+                                 : -1;
+    }
+
+    const bool g_armed = (grammar_allowed_bits != nullptr) &&
+                         ((row_grammar_armed == nullptr) || (row_grammar_armed[m] != 0u));
+    const uint32_t* g_row = g_armed
+        ? (grammar_allowed_bits + static_cast<size_t>(m) * grammar_words_per_row)
+        : nullptr;
+
+    /* Detect dead grammar state (0 allowed bits -> fail closed strictly to eos_token_id!) */
+    uint32_t loc_any = 0u;
+    if (g_armed && row_grammar_any_glob == nullptr) {
+        for (uint32_t w = tid; w < grammar_words_per_row; w += blockDim.x) {
+            loc_any |= g_row[w];
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            loc_any |= __shfl_xor_sync(0xFFFFFFFFu, loc_any, off);
+        }
+        if (lane == 0u) smem.warp_any_allowed[warp_id] = loc_any;
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        if (!g_armed) {
+            smem.any_allowed = 1u;
+        } else if (row_grammar_any_glob != nullptr) {
+            smem.any_allowed = (row_grammar_any_glob[m] != 0u) ? 1u : 0u;
+        } else {
+            uint32_t acc = 0u;
+            for (uint32_t w = 0u; w < 8u; ++w) acc |= smem.warp_any_allowed[w];
+            smem.any_allowed = (acc != 0u) ? 1u : 0u;
+        }
+    }
+    __syncthreads();
+
+    const bool dead_grammar = g_armed && (smem.any_allowed == 0u);
+    const int32_t slot_id   = (row_slot_ids != nullptr) ? row_slot_ids[m] : 0;
+    const uint32_t* base_counts =
+        (slot_gen_counts_loc != nullptr && slot_id >= 0)
+            ? (slot_gen_counts_loc + static_cast<size_t>(slot_id) * V_local)
+            : nullptr;
+
+    const float temp     = (row_temperatures != nullptr && row_temperatures[m] > 1e-7f)
+                               ? row_temperatures[m]
+                               : 1.0f;
+    const double inv_t   = 1.0 / static_cast<double>(temp);
+    const float freq_pen = (row_freq_penalties != nullptr) ? row_freq_penalties[m] : 0.0f;
+    const float pres_pen = (row_pres_penalties != nullptr) ? row_pres_penalties[m] : 0.0f;
+    const uint64_t step_seed =
+        dev_derive_philox_step_seed(row_philox_seeds[m], row_philox_steps[m]);
+    const uint64_t seq_pos = row_seq_positions[m];
+    const float* logits_m  = local_logits + static_cast<size_t>(m) * V_local;
+
+    constexpr uint32_t kDomainGumbel = 0x53313647u; /* "S16G" */
+    float   best_val = -INFINITY;
+    int32_t best_tok = -1;
+
+    for (uint32_t v_loc = tid; v_loc < V_local; v_loc += blockDim.x) {
+        const uint32_t global_v = vocab_offset + v_loc;
+        const int32_t  gid_i32  = static_cast<int32_t>(global_v);
+
+        if (g_armed) {
+            if (dead_grammar) {
+                if (gid_i32 != eos_token_id) continue;
+            } else {
+                const uint32_t w_idx = v_loc >> 5u;
+                const uint32_t b_msk = 1u << (v_loc & 31u);
+                if (w_idx >= grammar_words_per_row || (g_row[w_idx] & b_msk) == 0u) {
+                    continue;
+                }
+            }
+        }
+
+        float lv = logits_m[v_loc];
+        if (!(lv > -INFINITY && lv < INFINITY)) {
+            if (dead_grammar && gid_i32 == eos_token_id) {
+                lv = 0.0f;
+            } else {
+                continue;
+            }
+        }
+
+        uint32_t cnt = (base_counts != nullptr) ? base_counts[v_loc] : 0u;
+        for (uint32_t a = 0u; a < anc_len; ++a) {
+            if (smem.anc_toks[a] == gid_i32) ++cnt;
+        }
+        if (cnt > 0u) {
+            lv -= (freq_pen * static_cast<float>(cnt) + pres_pen);
+        }
+
+        /* Unnormalized Philox4x32-10 Gumbel-Max: ZERO exp() / softmax! */
+        const double u = dev_philox4x32_uniform_f64(step_seed, seq_pos, global_v, kDomainGumbel);
+        const float g_score = static_cast<float>(static_cast<double>(lv) * inv_t - log(-log(u)));
+
+        if (g_score > best_val ||
+            (g_score == best_val && (best_tok < 0 || gid_i32 < best_tok))) {
+            best_val = g_score;
+            best_tok = gid_i32;
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float   o_val = __shfl_xor_sync(0xFFFFFFFFu, best_val, off);
+        const int32_t o_tok = __shfl_xor_sync(0xFFFFFFFFu, best_tok, off);
+        if (o_val > best_val ||
+            (o_val == best_val && o_tok >= 0 && (best_tok < 0 || o_tok < best_tok))) {
+            best_val = o_val;
+            best_tok = o_tok;
+        }
+    }
+    if (lane == 0u) {
+        smem.warp_best_val[warp_id] = best_val;
+        smem.warp_best_tok[warp_id] = best_tok;
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        float   cta_val = -INFINITY;
+        int32_t cta_tok = -1;
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            const float   wv = smem.warp_best_val[w];
+            const int32_t wt = smem.warp_best_tok[w];
+            if (wv > cta_val ||
+                (wv == cta_val && wt >= 0 && (cta_tok < 0 || wt < cta_tok))) {
+                cta_val = wv;
+                cta_tok = wt;
+            }
+        }
+        out_winners[m].best_gumbel = cta_val;
+        out_winners[m].best_tok    = cta_tok;
+    }
+}
+
+__global__ void s16_gpu_sharded_nucleus_tree_verify_kernel(
+    const WireTreeCmd* __restrict__ d_tree_cmd,
+    const float* __restrict__ local_logits,
+    const uint32_t* __restrict__ base_gen_counts_loc,
+    const uint32_t* __restrict__ grammar_allowed_bits,
+    const uint8_t* __restrict__ node_grammar_armed,
+    const uint8_t* __restrict__ node_grammar_any_glob,
+    const float* __restrict__ pivot_lo,
+    const float* __restrict__ pivot_hi,
+    const float* __restrict__ global_tau_thresholds,
+    const int32_t* __restrict__ global_max_tie_ids,
+    const float* __restrict__ global_kept_sum_exp,
+    const float* __restrict__ global_child_probs,
+    const ShardedGumbelWinner* __restrict__ ag16_kept_winners,
+    const ShardedGumbelWinner* __restrict__ ag16_resid_winners,
+    ShardedNucleusAr16Summary* __restrict__ out_ar16_summaries,
+    ShardedGumbelWinner* __restrict__ out_local_kept_winners,
+    ShardedGumbelWinner* __restrict__ out_local_resid_winners,
+    GpuTreeVerifyOutcome* __restrict__ out_outcome_32b,
+    uint32_t num_nodes,
+    uint32_t V_local,
+    uint32_t vocab_offset,
+    uint32_t grammar_words_per_row,
+    int32_t top_k,
+    int32_t eos_token_id,
+    float frequency_penalty,
+    float presence_penalty,
+    uint32_t phase)
+{
+    __shared__ ShardedNucleusVerifySmem smem;
+    static_assert(sizeof(ShardedNucleusVerifySmem) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
+
+    if (d_tree_cmd == nullptr || num_nodes == 0u) return;
+    const WireTreeCmd& tree = *d_tree_cmd;
+    const uint32_t W        = min(static_cast<uint32_t>(tree.num_nodes), min(num_nodes, 32u));
+    const uint32_t tid      = threadIdx.x; /* 256 threads = 8 warps */
+    const uint32_t warp_id  = tid >> 5u;
+    const uint32_t lane     = tid & 31u;
+
+    constexpr uint32_t kDomainGumbel   = 0x53313647u; /* "S16G" */
+    constexpr uint32_t kDomainUniform  = 0x42565531u; /* "BVU1" */
+    constexpr uint32_t kDomainBlockU   = 0x424C4B55u; /* "BLKU" */
+    constexpr uint32_t kDomainResidual = 0x42565231u; /* "BVR1" */
+
+    /* Phase 1: Single-CTA GPU Speculative Tree Walk emitting 32 B/slot GpuTreeVerifyOutcome! */
+    if (phase == 1u) {
+        if (blockIdx.x != 0u || tid != 0u || out_outcome_32b == nullptr) return;
+
+        const auto mode       = static_cast<SpecVerifyMode>(tree.verify_mode);
+        const uint64_t s_seed = dev_derive_philox_step_seed(tree.philox_seed, tree.philox_step);
+        const uint32_t c_dom  = (mode == SpecVerifyMode::kBlockVerify) ? kDomainBlockU : kDomainUniform;
+
+        uint16_t subtree_sz[32]{};
+        if (mode == SpecVerifyMode::kBlockVerify) {
+            for (int i = static_cast<int>(W) - 1; i >= 0; --i) {
+                subtree_sz[i] = static_cast<uint16_t>(subtree_sz[i] + 1u);
+                const int16_t p = tree.nodes[i].parent_idx;
+                if (p >= 0 && static_cast<uint32_t>(p) < W) {
+                    subtree_sz[p] = static_cast<uint16_t>(subtree_sz[p] + subtree_sz[i]);
+                }
+            }
+        }
+
+        auto reduce_ag16 = [](const ShardedGumbelWinner* arr16) -> ShardedGumbelWinner {
+            ShardedGumbelWinner best{-INFINITY, 0};
+            if (arr16 == nullptr) return best;
+            bool has_any = false;
+            for (uint32_t r = 0u; r < 16u; ++r) {
+                const ShardedGumbelWinner w = arr16[r];
+                if (w.best_tok < 0) continue;
+                if (!has_any || w.best_gumbel > best.best_gumbel ||
+                    (w.best_gumbel == best.best_gumbel && w.best_tok < best.best_tok)) {
+                    best    = w;
+                    has_any = true;
+                }
+            }
+            return best;
+        };
+
+        uint16_t cur_node  = 0u;
+        int32_t  bonus_tok = 0;
+        float    bonus_lp  = 0.0f;
+
+        while (true) {
+            uint16_t children[32]{};
+            uint32_t n_ch = 0u;
+            for (uint16_t c = static_cast<uint16_t>(cur_node + 1u); c < W; ++c) {
+                if (tree.nodes[c].parent_idx == static_cast<int16_t>(cur_node)) {
+                    children[n_ch++] = c;
+                }
+            }
+
+            if (mode == SpecVerifyMode::kSharedGumbel) {
+                const ShardedGumbelWinner win =
+                    reduce_ag16(ag16_kept_winners != nullptr ? (ag16_kept_winners + cur_node * 16u) : nullptr);
+                int32_t matched = -1;
+                for (uint32_t j = 0u; j < n_ch; ++j) {
+                    if (tree.nodes[children[j]].token_id == win.best_tok) {
+                        matched = static_cast<int32_t>(children[j]);
+                        break;
+                    }
+                }
+                if (matched >= 0) {
+                    cur_node = static_cast<uint16_t>(matched);
+                    continue;
+                }
+                bonus_tok = win.best_tok;
+                bonus_lp  = win.best_gumbel;
+                break;
+            }
+
+            /* kBlockVerify / kOtFork: Point-Mass Sequential Residual Telescoping on GPU */
+            if (n_ch == 0u) {
+                ShardedGumbelWinner win =
+                    reduce_ag16(ag16_resid_winners != nullptr ? (ag16_resid_winners + cur_node * 16u) : nullptr);
+                if (win.best_tok < 0) {
+                    win = reduce_ag16(ag16_kept_winners != nullptr ? (ag16_kept_winners + cur_node * 16u) : nullptr);
+                }
+                bonus_tok = win.best_tok;
+                bonus_lp  = win.best_gumbel;
+                break;
+            }
+
+            if (mode == SpecVerifyMode::kBlockVerify && n_ch > 1u) {
+                for (uint32_t a = 0u; a < n_ch; ++a) {
+                    for (uint32_t b = a + 1u; b < n_ch; ++b) {
+                        const uint16_t ca = children[a];
+                        const uint16_t cb = children[b];
+                        if (subtree_sz[cb] > subtree_sz[ca] ||
+                            (subtree_sz[cb] == subtree_sz[ca] && cb < ca)) {
+                            children[a] = cb;
+                            children[b] = ca;
+                        }
+                    }
+                }
+            }
+
+            const uint64_t seq_pos =
+                static_cast<uint64_t>(tree.base_pos) + tree.nodes[cur_node].depth;
+            const float* c_probs =
+                (global_child_probs != nullptr) ? (global_child_probs + cur_node * 32u) : nullptr;
+
+            double   rem            = 1.0;
+            int32_t  accepted_child = -1;
+            int32_t  last_pos_child = -1;
+            int32_t  tested_toks[32]{};
+            uint32_t n_tested       = 0u;
+
+            for (uint32_t j = 0u; j < n_ch; ++j) {
+                const uint16_t c   = children[j];
+                const int32_t  tok = tree.nodes[c].token_id;
+                bool dup = false;
+                for (uint32_t k = 0u; k < n_tested; ++k) {
+                    if (tested_toks[k] == tok) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) continue;
+                tested_toks[n_tested++] = tok;
+
+                const double pc = (c_probs != nullptr) ? static_cast<double>(c_probs[c]) : 0.0;
+                if (pc <= 0.0) continue;
+                last_pos_child = static_cast<int32_t>(c);
+                if (rem <= 1e-12) {
+                    accepted_child = static_cast<int32_t>(c);
+                    break;
+                }
+                const double raw_a = pc / rem;
+                const double alpha = (raw_a > 1.0) ? 1.0 : ((raw_a < 0.0) ? 0.0 : raw_a);
+                const double u_d   = dev_philox4x32_uniform_f64(
+                    s_seed, seq_pos, static_cast<uint32_t>(c), c_dom);
+                if (u_d < alpha) {
+                    accepted_child = static_cast<int32_t>(c);
+                    break;
+                }
+                rem = (rem > pc) ? (rem - pc) : 0.0;
+            }
+
+            if (accepted_child >= 0) {
+                cur_node = static_cast<uint16_t>(accepted_child);
+                continue;
+            }
+
+            const ShardedGumbelWinner r_win =
+                reduce_ag16(ag16_resid_winners != nullptr ? (ag16_resid_winners + cur_node * 16u) : nullptr);
+            if (rem <= 1e-7 && r_win.best_tok < 0 && last_pos_child >= 0) {
+                cur_node = static_cast<uint16_t>(last_pos_child);
+                continue;
+            }
+            if (r_win.best_tok >= 0) {
+                bonus_tok = r_win.best_tok;
+                bonus_lp  = r_win.best_gumbel;
+            } else {
+                const ShardedGumbelWinner k_win =
+                    reduce_ag16(ag16_kept_winners != nullptr ? (ag16_kept_winners + cur_node * 16u) : nullptr);
+                bonus_tok = k_win.best_tok;
+                bonus_lp  = k_win.best_gumbel;
+            }
+            break;
+        }
+
+        uint16_t path[32]{};
+        const uint32_t tau = tree.extract_root_to_leaf_path(cur_node, path);
+        uint32_t pmask = 0u;
+        for (uint32_t s = 0u; s < tau; ++s) {
+            pmask |= (1u << path[s]);
+        }
+
+        GpuTreeVerifyOutcome res{};
+        res.accepted_leaf_idx  = cur_node;
+        res.committed_count    = static_cast<uint16_t>(tau);
+        res.accepted_path_mask = pmask;
+        res.bonus_token_id     = bonus_tok;
+        res.accepted_logprob   = bonus_lp;
+        res.philox_step_used   = tree.philox_step;
+        res.slot               = tree.slot;
+        res.flags              = static_cast<uint32_t>(tree.verify_mode);
+        *out_outcome_32b       = res;
+        return;
+    }
+
+    /* Phase 0: Per-Node Local Transform + 64 B/row 16-Bin AR16 Summary & Local Kept/Resid Winners */
+    const uint32_t u = blockIdx.x;
+    if (u >= W || V_local == 0u || local_logits == nullptr) return;
+    (void)top_k;
+
+    /* Reconstruct root -> u draft ancestor tokens (excluding root node 0 anchor) */
+    if (tid == 0u) {
+        uint16_t path[32]{};
+        const uint32_t plen = tree.extract_root_to_leaf_path(static_cast<uint16_t>(u), path);
+        const uint32_t alen = (plen > 1u) ? (plen - 1u) : 0u;
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            smem.anc_toks[i] = (i < alen) ? tree.nodes[path[i + 1u]].token_id : -1;
+        }
+        smem.tau_threshold    = (global_tau_thresholds != nullptr) ? global_tau_thresholds[u] : -INFINITY;
+        smem.max_tie_global_v = (global_max_tie_ids != nullptr)    ? global_max_tie_ids[u]    : 0x7FFFFFFF;
+    }
+    if (tid < 16u) smem.bin_acc[tid] = 0.0f;
+    if (tid < 32u) smem.child_probs[tid] = 0.0f;
+
+    const bool g_armed = (grammar_allowed_bits != nullptr) &&
+                         ((node_grammar_armed == nullptr) || (node_grammar_armed[u] != 0u));
+    const uint32_t* g_row = g_armed
+        ? (grammar_allowed_bits + static_cast<size_t>(u) * grammar_words_per_row)
+        : nullptr;
+
+    uint32_t loc_any = 0u;
+    if (g_armed && node_grammar_any_glob == nullptr) {
+        for (uint32_t w = tid; w < grammar_words_per_row; w += blockDim.x) loc_any |= g_row[w];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) loc_any |= __shfl_xor_sync(0xFFFFFFFFu, loc_any, off);
+        if (lane == 0u) smem.warp_any_allowed[warp_id] = loc_any;
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        if (!g_armed) {
+            smem.any_allowed = 1u;
+        } else if (node_grammar_any_glob != nullptr) {
+            smem.any_allowed = (node_grammar_any_glob[u] != 0u) ? 1u : 0u;
+        } else {
+            uint32_t acc = 0u;
+            for (uint32_t w = 0u; w < 8u; ++w) acc |= smem.warp_any_allowed[w];
+            smem.any_allowed = (acc != 0u) ? 1u : 0u;
+        }
+    }
+    __syncthreads();
+
+    const bool   dead_grammar = g_armed && (smem.any_allowed == 0u);
+    const float  inv_temp     = (tree.temperature > 1e-7f) ? (1.0f / tree.temperature) : 1.0f;
+    const float* row_l        = local_logits + static_cast<size_t>(u) * V_local;
+
+    auto eval_transformed = [&](uint32_t v_loc, float& out_z) -> bool {
+        const int32_t gid = static_cast<int32_t>(vocab_offset + v_loc);
+        if (g_armed) {
+            if (dead_grammar) {
+                if (gid != eos_token_id) return false;
+            } else {
+                const uint32_t wi = v_loc >> 5u;
+                if (wi >= grammar_words_per_row || (g_row[wi] & (1u << (v_loc & 31u))) == 0u) {
+                    return false;
+                }
+            }
+        }
+        float lv = row_l[v_loc];
+        if (!(lv > -INFINITY && lv < INFINITY)) {
+            if (dead_grammar && gid == eos_token_id) {
+                lv = 0.0f;
+            } else {
+                return false;
+            }
+        }
+        uint32_t cnt = (base_gen_counts_loc != nullptr) ? base_gen_counts_loc[v_loc] : 0u;
+        for (uint32_t a = 0u; a < 32u; ++a) {
+            const int32_t at = smem.anc_toks[a];
+            if (at < 0) break;
+            if (at == gid) ++cnt;
+        }
+        if (cnt > 0u) {
+            lv -= (frequency_penalty * static_cast<float>(cnt) + presence_penalty);
+        }
+        out_z = lv * inv_temp;
+        return true;
+    };
+
+    /* Pass 1: Local max over transformed shard logits */
+    float lmax = -INFINITY;
+    for (uint32_t v_loc = tid; v_loc < V_local; v_loc += blockDim.x) {
+        float z = -INFINITY;
+        if (eval_transformed(v_loc, z) && z > lmax) lmax = z;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float o = __shfl_xor_sync(0xFFFFFFFFu, lmax, off);
+        if (o > lmax) lmax = o;
+    }
+    if (lane == 0u) smem.warp_max[warp_id] = lmax;
+    __syncthreads();
+
+    if (tid == 0u) {
+        float m_best = -INFINITY;
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            if (smem.warp_max[w] > m_best) m_best = smem.warp_max[w];
+        }
+        smem.row_max_logit = m_best;
+    }
+    __syncthreads();
+
+    const float m_ref = (pivot_hi != nullptr) ? pivot_hi[u] : smem.row_max_logit;
+    const float p_lo  = (pivot_lo != nullptr) ? pivot_lo[u] : (m_ref - 24.0f);
+    const float p_hi  = (pivot_hi != nullptr) ? pivot_hi[u] : (m_ref + 1e-5f);
+    const float inv_w = (p_hi > p_lo) ? (16.0f / (p_hi - p_lo)) : 1.0f;
+
+    /* Pass 2: Populate 64 B/row 16-bin exp-mass summary + kept & non-child residual Gumbel winners */
+    const float   tau_cut = smem.tau_threshold;
+    const int32_t tie_lim = smem.max_tie_global_v;
+    const float   inv_Z   = (global_kept_sum_exp != nullptr && global_kept_sum_exp[u] > 0.0f)
+                                ? (1.0f / global_kept_sum_exp[u])
+                                : 1.0f;
+
+    const uint64_t step_seed = dev_derive_philox_step_seed(tree.philox_seed, tree.philox_step);
+    const uint64_t seq_pos   = static_cast<uint64_t>(tree.base_pos) + tree.nodes[u].depth;
+
+    float   kept_best_sc  = -INFINITY;
+    int32_t kept_best_id  = -1;
+    float   resid_best_sc = -INFINITY;
+    int32_t resid_best_id = -1;
+    float   lsum_exp      = 0.0f;
+
+    for (uint32_t v_loc = tid; v_loc < V_local; v_loc += blockDim.x) {
+        float z = -INFINITY;
+        if (!eval_transformed(v_loc, z)) continue;
+
+        const uint32_t global_v = vocab_offset + v_loc;
+        const int32_t  gid      = static_cast<int32_t>(global_v);
+        const float    ev       = (m_ref > -INFINITY) ? expf(z - m_ref) : 0.0f;
+        lsum_exp += ev;
+
+        int b = static_cast<int>((p_hi - z) * inv_w);
+        if (b < 0) b = 0;
+        if (b > 15) b = 15;
+        atomicAdd(&smem.bin_acc[b], ev);
+
+        const bool is_kept = (z > tau_cut) || (z == tau_cut && gid <= tie_lim);
+        if (!is_kept) continue;
+
+        /* Check if global_v is one of cur_node u's direct speculative children */
+        bool is_child = false;
+        for (uint16_t c = static_cast<uint16_t>(u + 1u); c < W; ++c) {
+            if (tree.nodes[c].parent_idx == static_cast<int16_t>(u) &&
+                tree.nodes[c].token_id == gid) {
+                is_child = true;
+                smem.child_probs[c] = ev * inv_Z;
+            }
+        }
+
+        const double uk  = dev_philox4x32_uniform_f64(step_seed, seq_pos, global_v, kDomainGumbel);
+        const float  sck = static_cast<float>(static_cast<double>(z) - log(-log(uk)));
+        if (sck > kept_best_sc ||
+            (sck == kept_best_sc && (kept_best_id < 0 || gid < kept_best_id))) {
+            kept_best_sc = sck;
+            kept_best_id = gid;
+        }
+
+        if (!is_child) {
+            const double ur  = dev_philox4x32_uniform_f64(step_seed, seq_pos, global_v, kDomainResidual);
+            const float  scr = static_cast<float>(static_cast<double>(z) - log(-log(ur)));
+            if (scr > resid_best_sc ||
+                (scr == resid_best_sc && (resid_best_id < 0 || gid < resid_best_id))) {
+                resid_best_sc = scr;
+                resid_best_id = gid;
+            }
+        }
+    }
+
+    lsum_exp = sm121::warp_sum_f32(lsum_exp);
+    if (lane == 0u) smem.warp_sum[warp_id] = lsum_exp;
+
+    /* Reduce kept_best across CTA */
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float   ov = __shfl_xor_sync(0xFFFFFFFFu, kept_best_sc, off);
+        const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, kept_best_id, off);
+        if (ov > kept_best_sc ||
+            (ov == kept_best_sc && oi >= 0 && (kept_best_id < 0 || oi < kept_best_id))) {
+            kept_best_sc = ov;
+            kept_best_id = oi;
+        }
+    }
+    if (lane == 0u) {
+        smem.warp_best_sc[warp_id] = kept_best_sc;
+        smem.warp_best_id[warp_id] = kept_best_id;
+    }
+    __syncthreads();
+
+    if (tid == 0u && out_local_kept_winners != nullptr) {
+        float   bv = -INFINITY;
+        int32_t bi = -1;
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            const float   wv = smem.warp_best_sc[w];
+            const int32_t wi = smem.warp_best_id[w];
+            if (wv > bv || (wv == bv && wi >= 0 && (bi < 0 || wi < bi))) {
+                bv = wv;
+                bi = wi;
+            }
+        }
+        out_local_kept_winners[u] = ShardedGumbelWinner{bv, bi};
+    }
+    __syncthreads();
+
+    /* Reduce resid_best across CTA */
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float   ov = __shfl_xor_sync(0xFFFFFFFFu, resid_best_sc, off);
+        const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, resid_best_id, off);
+        if (ov > resid_best_sc ||
+            (ov == resid_best_sc && oi >= 0 && (resid_best_id < 0 || oi < resid_best_id))) {
+            resid_best_sc = ov;
+            resid_best_id = oi;
+        }
+    }
+    if (lane == 0u) {
+        smem.warp_best_sc[warp_id] = resid_best_sc;
+        smem.warp_best_id[warp_id] = resid_best_id;
+    }
+    __syncthreads();
+
+    if (tid == 0u && out_local_resid_winners != nullptr) {
+        float   bv = -INFINITY;
+        int32_t bi = -1;
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            const float   wv = smem.warp_best_sc[w];
+            const int32_t wi = smem.warp_best_id[w];
+            if (wv > bv || (wv == bv && wi >= 0 && (bi < 0 || wi < bi))) {
+                bv = wv;
+                bi = wi;
+            }
+        }
+        out_local_resid_winners[u] = ShardedGumbelWinner{bv, bi};
+    }
+
+    if (tid < 16u && out_ar16_summaries != nullptr) {
+        out_ar16_summaries[u].bins[tid] = smem.bin_acc[tid];
+    }
+}
+
+/* ============================================================================
  * 4. Host-Callable CUDA Launch Wrappers
  * ============================================================================ */
 
@@ -1025,6 +1734,87 @@ cudaError_t launch_patch_merger_2x2_and_scatter(
     S16_LAUNCH_KERNEL(
         s16_patch_merger_2x2_tpool_kernel, num_merged, 256u, 0u, stream,
         d_vit_tokens, d_out_merged_4x, temporal_frames, grid_h, grid_w, vt_hidden);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_gpu_sharded_penalty_grammar_gumbel_max(
+    const float* d_local_logits,
+    const uint32_t* d_slot_gen_counts_loc,
+    const int32_t* d_row_slot_ids,
+    const int32_t* d_row_ancestor_tokens,
+    const uint32_t* d_row_ancestor_lens,
+    const uint32_t* d_grammar_allowed_bits,
+    const uint8_t* d_row_grammar_armed,
+    const uint8_t* d_row_grammar_any_glob,
+    const uint64_t* d_row_philox_seeds,
+    const uint64_t* d_row_philox_steps,
+    const uint64_t* d_row_seq_positions,
+    const float* d_row_temperatures,
+    const float* d_row_freq_penalties,
+    const float* d_row_pres_penalties,
+    ShardedGumbelWinner* d_out_winners,
+    uint32_t M,
+    uint32_t V_local,
+    uint32_t vocab_offset,
+    uint32_t grammar_words_per_row,
+    int32_t eos_token_id,
+    cudaStream_t stream)
+{
+    if (M == 0u || V_local == 0u) return cudaSuccess;
+    S16_LAUNCH_KERNEL(
+        s16_gpu_sharded_penalty_grammar_gumbel_max_kernel, M, 256u, 0u, stream,
+        d_local_logits, d_slot_gen_counts_loc, d_row_slot_ids,
+        d_row_ancestor_tokens, d_row_ancestor_lens,
+        d_grammar_allowed_bits, d_row_grammar_armed, d_row_grammar_any_glob,
+        d_row_philox_seeds, d_row_philox_steps, d_row_seq_positions,
+        d_row_temperatures, d_row_freq_penalties, d_row_pres_penalties,
+        d_out_winners, M, V_local, vocab_offset, grammar_words_per_row, eos_token_id);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_gpu_sharded_nucleus_tree_verify(
+    const WireTreeCmd* d_tree_cmd,
+    const float* d_local_logits,
+    const uint32_t* d_base_gen_counts_loc,
+    const uint32_t* d_grammar_allowed_bits,
+    const uint8_t* d_node_grammar_armed,
+    const uint8_t* d_node_grammar_any_glob,
+    const float* d_pivot_lo,
+    const float* d_pivot_hi,
+    const float* d_global_tau_thresholds,
+    const int32_t* d_global_max_tie_ids,
+    const float* d_global_kept_sum_exp,
+    const float* d_global_child_probs,
+    const ShardedGumbelWinner* d_ag16_kept_winners,
+    const ShardedGumbelWinner* d_ag16_resid_winners,
+    ShardedNucleusAr16Summary* d_out_ar16_summaries,
+    ShardedGumbelWinner* d_out_local_kept_winners,
+    ShardedGumbelWinner* d_out_local_resid_winners,
+    GpuTreeVerifyOutcome* d_out_outcome_32b,
+    uint32_t num_nodes,
+    uint32_t V_local,
+    uint32_t vocab_offset,
+    uint32_t grammar_words_per_row,
+    int32_t top_k,
+    int32_t eos_token_id,
+    float frequency_penalty,
+    float presence_penalty,
+    uint32_t phase,
+    cudaStream_t stream)
+{
+    if (d_tree_cmd == nullptr || num_nodes == 0u) return cudaSuccess;
+    const uint32_t grid_ctas = (phase == 1u) ? 1u : num_nodes;
+    const uint32_t block_ths = (phase == 1u) ? 32u : 256u;
+    S16_LAUNCH_KERNEL(
+        s16_gpu_sharded_nucleus_tree_verify_kernel, grid_ctas, block_ths, 0u, stream,
+        d_tree_cmd, d_local_logits, d_base_gen_counts_loc,
+        d_grammar_allowed_bits, d_node_grammar_armed, d_node_grammar_any_glob,
+        d_pivot_lo, d_pivot_hi, d_global_tau_thresholds, d_global_max_tie_ids,
+        d_global_kept_sum_exp, d_global_child_probs,
+        d_ag16_kept_winners, d_ag16_resid_winners,
+        d_out_ar16_summaries, d_out_local_kept_winners, d_out_local_resid_winners,
+        d_out_outcome_32b, num_nodes, V_local, vocab_offset, grammar_words_per_row,
+        top_k, eos_token_id, frequency_penalty, presence_penalty, phase);
     return cudaGetLastError();
 }
 

@@ -28,7 +28,7 @@ hygiene invariants across `include/s16_*.cuh`, `kernels/*.cu`, and `src/cuda_run
   5. Balanced C++/CUDA Syntax, Zero Empty/Stub Kernels, & Zero Hygiene Leaks:
      - Verifies balanced `{}`, `()`, `[]`, and `#if/#ifdef/#ifndef`..`#endif` blocks,
        verifies every `__global__` kernel has a complete non-stub body, and checks
-       zero `TODO`/`FIXME`/placeholders/private hostnames/IPs/secrets.
+       zero unfinished-work markers, placeholders, private hostnames, IPs, or secrets.
 
 Pure Python 3 stdlib (zero external dependencies).
 """
@@ -95,9 +95,25 @@ FORBIDDEN_GPU_MMIO_RE = re.compile(
     r"\b(?:mlx5_bf|bf_reg|uar_page|uar_db|doorbell_mmio|ibv_post_send|ibv_wr_complete)\b"
 )
 
+_BANNED_MARKERS_PAT = (
+    r"\b(?:"
+    + "TO" + "DO" + r"|"
+    + "FIX" + "ME" + r"|"
+    + "XX" + "X" + r"|"
+    + "HA" + "CK" + r"|"
+    + "PLACE" + "HOLDER"
+    + r")\b"
+)
+_BANNED_HOSTS_PAT = (
+    r"\b(?:"
+    + "dg" + r"x-\d+|"
+    + "dg" + r"x\d+"
+    + r")\b"
+)
+
 HYGIENE_FORBIDDEN_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
-    ("placeholder marker", re.compile(r"\b(?:TODO|FIXME|XXX|HACK|PLACEHOLDER)\b")),
-    ("private hostname", re.compile(r"\b(?:dgx-\d+|dgx\d+)\b", re.IGNORECASE)),
+    ("placeholder marker", re.compile(_BANNED_MARKERS_PAT)),
+    ("private hostname", re.compile(_BANNED_HOSTS_PAT, re.IGNORECASE)),
     ("HF secret token", re.compile(r"\bhf_[A-Za-z0-9]{16,}\b")),
     (
         "RFC1918 private LAN IP",

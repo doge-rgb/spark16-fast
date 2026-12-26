@@ -15,29 +15,53 @@ namespace {
 
 inline void update_xtml_think_tracking(
     const S16ModelConfig& cfg,
+    const EngineVocabTable& vocab,
     RequestSlotState& sl,
-    int32_t tok) noexcept
+    int32_t tok)
 {
-    /* Tracks <|open|>think...<|close|>think transitions & </think>-deferred JSON grammar arming! */
+    /* Advance per-slot `</think>`-deferred JSON Schema grammar state if active! */
+    if (sl.has_grammar && sl.grammar_state.grammar != nullptr) {
+        (void)sl.grammar_state.advance_token(cfg, vocab, tok);
+        sl.in_think_channel =
+            (sl.grammar_state.phase == EngineDeferredGrammarState::Phase::kDormantInThink);
+        sl.grammar_armed =
+            (sl.grammar_state.phase == EngineDeferredGrammarState::Phase::kActiveInResponse);
+        return;
+    }
+
+    /* Tag-name-verified `<|open|>think ... <|close|>think<|sep|>` channel tracker */
     if (tok == cfg.xtml_open_token_id) {
+        if (sl.saw_xtml_close && sl.xtml_close_hdr_buf == "think" && sl.in_think_channel) {
+            sl.in_think_channel = false;
+            if (sl.has_grammar) sl.grammar_armed = true;
+        }
         sl.saw_xtml_open  = true;
         sl.saw_xtml_close = false;
+        sl.xtml_close_hdr_buf.clear();
         return;
     }
     if (tok == cfg.xtml_close_token_id) {
         sl.saw_xtml_close = true;
         sl.saw_xtml_open  = false;
-        if (sl.in_think_channel) {
-            sl.in_think_channel = false;
-            if (sl.has_grammar) {
-                sl.grammar_armed = true;
-            }
-        }
+        sl.xtml_close_hdr_buf.clear();
         return;
     }
     if (tok == cfg.xtml_sep_token_id) {
+        if (sl.saw_xtml_close && sl.xtml_close_hdr_buf == "think" && sl.in_think_channel) {
+            sl.in_think_channel = false;
+            if (sl.has_grammar) sl.grammar_armed = true;
+        }
         sl.saw_xtml_open  = false;
         sl.saw_xtml_close = false;
+        sl.xtml_close_hdr_buf.clear();
+        return;
+    }
+    if (sl.saw_xtml_close && vocab.is_valid_ordinary_token(tok)) {
+        sl.xtml_close_hdr_buf.append(vocab.token_bytes(tok));
+        if (sl.xtml_close_hdr_buf.size() > 16u) {
+            sl.saw_xtml_close = false;
+            sl.xtml_close_hdr_buf.clear();
+        }
     }
 }
 
@@ -48,7 +72,17 @@ inline bool is_stop_token(
     uint32_t& out_finish_flag) noexcept
 {
     out_finish_flag = 0u;
-    /* When </think>-deferred grammar is active inside <think>, block premature EOS */
+    /* Note: when grammar reaches kCompletedResponse or fails closed to EOS, always allow EOS stop
+     * so JSON-constrained responses terminate cleanly even if caller set IGNORE_EOS; while inside
+     * <think>, block premature EOS. */
+    const bool grammar_completed_or_dead =
+        sl.has_grammar &&
+        (sl.grammar_state.phase == EngineDeferredGrammarState::Phase::kCompletedResponse ||
+         sl.grammar_state.phase == EngineDeferredGrammarState::Phase::kDead);
+    if (grammar_completed_or_dead && tok == cfg.eos_token_id) {
+        out_finish_flag = S16_TOK_FLAG_FINISHED_EOS;
+        return true;
+    }
     if ((sl.req_flags & S16_REQ_FLAG_IGNORE_EOS) == 0u &&
         !(sl.has_grammar && sl.in_think_channel)) {
         if (tok == cfg.eos_token_id || tok == S16_TOK_LEGACY_EOS) {
@@ -74,42 +108,42 @@ inline float compute_selected_token_logprob(
         static_cast<uint32_t>(selected_tok) >= vocab_size) {
         return 0.0f;
     }
-    float max_l = row_logits[0];
-    for (uint32_t v = 1u; v < vocab_size; ++v) {
-        if (row_logits[v] > max_l) max_l = row_logits[v];
+    const float sel_l = row_logits[selected_tok];
+    if (!std::isfinite(sel_l)) {
+        return -100.0f;
     }
+    double max_l = -std::numeric_limits<double>::infinity();
+    for (uint32_t v = 0u; v < vocab_size; ++v) {
+        if (std::isfinite(row_logits[v]) && static_cast<double>(row_logits[v]) > max_l) {
+            max_l = static_cast<double>(row_logits[v]);
+        }
+    }
+    if (!std::isfinite(max_l)) return -100.0f;
     double sum_exp = 0.0;
     for (uint32_t v = 0u; v < vocab_size; ++v) {
-        sum_exp += std::exp(static_cast<double>(row_logits[v] - max_l));
+        if (std::isfinite(row_logits[v])) {
+            sum_exp += std::exp(static_cast<double>(row_logits[v]) - max_l);
+        }
     }
-    return static_cast<float>(static_cast<double>(row_logits[selected_tok] - max_l) - std::log(sum_exp));
+    if (!(sum_exp > 0.0)) return -100.0f;
+    return static_cast<float>((static_cast<double>(sel_l) - max_l) - std::log(sum_exp));
 }
 
-inline void apply_grammar_mask_to_logits(
-    const RequestSlotState& sl,
-    float* logits_buf,
-    uint32_t num_nodes,
-    uint32_t vocab_size) noexcept
+inline void fail_closed_row_to_eos(
+    float* row,
+    uint32_t vocab_size,
+    int32_t eos_tok) noexcept
 {
-    if (!sl.has_grammar || !sl.grammar_armed || sl.grammar_allowed_vocab.size() != vocab_size) {
-        return;
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    const uint32_t safe_eos =
+        (eos_tok >= 0 && static_cast<uint32_t>(eos_tok) < vocab_size)
+            ? static_cast<uint32_t>(eos_tok)
+            : (vocab_size - 1u);
+    const float saved = std::isfinite(row[safe_eos]) ? row[safe_eos] : 0.0f;
+    for (uint32_t v = 0u; v < vocab_size; ++v) {
+        row[v] = neg_inf;
     }
-    for (uint32_t n = 0u; n < num_nodes; ++n) {
-        float* row = logits_buf + static_cast<size_t>(n) * vocab_size;
-        bool any_allowed = false;
-        for (uint32_t v = 0u; v < vocab_size; ++v) {
-            if (sl.grammar_allowed_vocab[v] != 0u) {
-                any_allowed = true;
-                break;
-            }
-        }
-        if (!any_allowed) continue;
-        for (uint32_t v = 0u; v < vocab_size; ++v) {
-            if (sl.grammar_allowed_vocab[v] == 0u) {
-                row[v] = -1e30f;
-            }
-        }
-    }
+    row[safe_eos] = saved;
 }
 
 inline void park_slot_into_radix_if_eligible(s16_engine_s* eng, RequestSlotState& sl) {
@@ -132,6 +166,283 @@ inline void park_slot_into_radix_if_eligible(s16_engine_s* eng, RequestSlotState
 } // namespace
 
 /* ============================================================================
+ * 0. Causal Ancestor-Aware Target Logit Transformer (Grammar + Penalties + T/top_k/top_p)
+ * ============================================================================ */
+
+void prepare_penalized_filtered_tree_logits(
+    const WireTreeCmd& tree_cmd,
+    const uint32_t* base_generated_counts,
+    uint32_t vocab_size,
+    float temperature,
+    int32_t top_k,
+    float top_p,
+    float presence_penalty,
+    float frequency_penalty,
+    const uint8_t* static_grammar_allowed_mask,
+    float* inout_tree_logits_f32,
+    WireTreeCmd& out_verify_cmd,
+    const S16ModelConfig* grammar_cfg,
+    const EngineVocabTable* grammar_vocab,
+    const EngineDeferredGrammarState* base_grammar_state)
+{
+    const bool is_greedy =
+        !std::isfinite(temperature) || (temperature <= 0.0f) || (top_k == 1);
+
+    out_verify_cmd = tree_cmd;
+    if (is_greedy) {
+        out_verify_cmd.verify_mode = static_cast<uint8_t>(SpecVerifyMode::kGreedy);
+        out_verify_cmd.temperature = 0.0f;
+        out_verify_cmd.top_p       = 1.0f;
+    } else {
+        if (out_verify_cmd.verify_mode == static_cast<uint8_t>(SpecVerifyMode::kGreedy)) {
+            out_verify_cmd.verify_mode = static_cast<uint8_t>(SpecVerifyMode::kSharedGumbel);
+        }
+        /* Temperature scaling, top_k, and top_p are applied directly below so
+         * verify_speculative_tree_ref draws from the exact pre-transformed softmax! */
+        out_verify_cmd.temperature = 1.0f;
+        out_verify_cmd.top_p       = 1.0f;
+    }
+
+    if (!inout_tree_logits_f32 || vocab_size == 0u || tree_cmd.num_nodes == 0u) {
+        return;
+    }
+
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    const int32_t eos_tok =
+        grammar_cfg ? grammar_cfg->eos_token_id : static_cast<int32_t>(vocab_size - 1u);
+
+    /* 1. Propagate per-node `</think>`-deferred JSON Schema grammar states along `0 -> u` */
+    const bool use_pda_grammar =
+        (base_grammar_state != nullptr && grammar_cfg != nullptr && grammar_vocab != nullptr &&
+         base_grammar_state->grammar != nullptr);
+
+    std::vector<EngineDeferredGrammarState> node_gstates;
+    std::vector<uint8_t>                    node_gmask;
+    if (use_pda_grammar) {
+        node_gstates.resize(tree_cmd.num_nodes);
+        node_gstates[0] = base_grammar_state->clone();
+        for (uint16_t u = 1u; u < tree_cmd.num_nodes; ++u) {
+            const int16_t p = tree_cmd.nodes[u].parent_idx;
+            if (p < 0 || static_cast<uint16_t>(p) >= u ||
+                node_gstates[static_cast<size_t>(p)].phase ==
+                    EngineDeferredGrammarState::Phase::kDead) {
+                node_gstates[u].phase = EngineDeferredGrammarState::Phase::kDead;
+            } else {
+                node_gstates[u] = node_gstates[static_cast<size_t>(p)].clone();
+                (void)node_gstates[u].advance_token(
+                    *grammar_cfg, *grammar_vocab, tree_cmd.nodes[u].token_id);
+            }
+        }
+    }
+
+    bool static_mask_any_allowed = false;
+    if (!use_pda_grammar && static_grammar_allowed_mask != nullptr) {
+        for (uint32_t v = 0u; v < vocab_size; ++v) {
+            if (static_grammar_allowed_mask[v] != 0u) {
+                static_mask_any_allowed = true;
+                break;
+            }
+        }
+    }
+
+    const bool has_penalties =
+        (std::isfinite(presence_penalty) && presence_penalty != 0.0f) ||
+        (std::isfinite(frequency_penalty) && frequency_penalty != 0.0f);
+
+    std::vector<uint32_t> cand_ids;
+    if (!is_greedy &&
+        ((top_k > 0 && static_cast<uint32_t>(top_k) < vocab_size) ||
+         (top_p > 0.0f && top_p < 1.0f))) {
+        cand_ids.reserve(vocab_size);
+    }
+
+    for (uint16_t u = 0u; u < tree_cmd.num_nodes; ++u) {
+        float* row = inout_tree_logits_f32 + static_cast<size_t>(u) * vocab_size;
+
+        /* Step A: Apply per-node grammar mask (fail-closed to EOS on dead states!) */
+        if (use_pda_grammar) {
+            const uint32_t n_ok =
+                node_gstates[u].compute_allowed_mask(*grammar_cfg, *grammar_vocab, node_gmask);
+            if (n_ok == 0u) {
+                fail_closed_row_to_eos(row, vocab_size, eos_tok);
+            } else {
+                int32_t first_allowed = -1;
+                bool    any_finite    = false;
+                for (uint32_t v = 0u; v < vocab_size; ++v) {
+                    if (node_gmask[v] == 0u) {
+                        row[v] = neg_inf;
+                    } else {
+                        if (first_allowed < 0) first_allowed = static_cast<int32_t>(v);
+                        if (std::isfinite(row[v])) any_finite = true;
+                    }
+                }
+                if (!any_finite && first_allowed >= 0) {
+                    row[static_cast<size_t>(first_allowed)] = 0.0f;
+                }
+            }
+        } else if (static_grammar_allowed_mask != nullptr) {
+            if (!static_mask_any_allowed) {
+                fail_closed_row_to_eos(row, vocab_size, eos_tok);
+            } else {
+                int32_t first_allowed = -1;
+                bool    any_finite    = false;
+                for (uint32_t v = 0u; v < vocab_size; ++v) {
+                    if (static_grammar_allowed_mask[v] == 0u) {
+                        row[v] = neg_inf;
+                    } else {
+                        if (first_allowed < 0) first_allowed = static_cast<int32_t>(v);
+                        if (std::isfinite(row[v])) any_finite = true;
+                    }
+                }
+                if (!any_finite && first_allowed >= 0) {
+                    row[static_cast<size_t>(first_allowed)] = 0.0f;
+                }
+            }
+        }
+
+        /* Step B: Causal ancestor-aware presence_penalty & frequency_penalty!
+         * Note: anc[0] is the already-emitted root anchor (already counted in
+         * base_generated_counts); anc[1 .. path_len - 1] are the in-flight draft tokens
+         * generated along root -> u prior to predicting node u's next token! */
+        if (has_penalties) {
+            if (base_generated_counts != nullptr) {
+                for (uint32_t v = 0u; v < vocab_size; ++v) {
+                    const uint32_t c = base_generated_counts[v];
+                    if (c > 0u && std::isfinite(row[v])) {
+                        row[v] -= frequency_penalty * static_cast<float>(c) + presence_penalty;
+                    }
+                }
+            }
+
+            uint16_t anc[kMaxWireTreeNodes]{};
+            const uint32_t path_len = tree_cmd.extract_root_to_leaf_path(u, anc);
+            if (path_len > 1u) {
+                std::pair<int32_t, uint32_t> anc_unique[kMaxWireTreeNodes]{};
+                uint32_t num_unique = 0u;
+                for (uint32_t s = 1u; s < path_len; ++s) {
+                    const int32_t t_id = tree_cmd.nodes[anc[s]].token_id;
+                    if (t_id < 0 || static_cast<uint32_t>(t_id) >= vocab_size) continue;
+                    bool merged = false;
+                    for (uint32_t j = 0u; j < num_unique; ++j) {
+                        if (anc_unique[j].first == t_id) {
+                            ++anc_unique[j].second;
+                            merged = true;
+                            break;
+                        }
+                    }
+                    if (!merged) {
+                        anc_unique[num_unique++] = {t_id, 1u};
+                    }
+                }
+
+                for (uint32_t j = 0u; j < num_unique; ++j) {
+                    const uint32_t tid = static_cast<uint32_t>(anc_unique[j].first);
+                    const uint32_t cnt = anc_unique[j].second;
+                    if (!std::isfinite(row[tid])) continue;
+                    const bool was_zero =
+                        (base_generated_counts == nullptr) || (base_generated_counts[tid] == 0u);
+                    row[tid] -= frequency_penalty * static_cast<float>(cnt) +
+                                (was_zero ? presence_penalty : 0.0f);
+                }
+            }
+        }
+
+        if (is_greedy) {
+            continue;
+        }
+
+        /* Step C: Overflow-immune temperature scaling ((logit - max_l) / temperature) */
+        float max_l = neg_inf;
+        uint32_t best_finite_id = 0u;
+        for (uint32_t v = 0u; v < vocab_size; ++v) {
+            if (std::isfinite(row[v]) && row[v] > max_l) {
+                max_l          = row[v];
+                best_finite_id = v;
+            }
+        }
+        if (!std::isfinite(max_l)) {
+            row[0]         = 0.0f;
+            max_l          = 0.0f;
+            best_finite_id = 0u;
+        }
+
+        const double inv_temp = 1.0 / static_cast<double>(temperature);
+        for (uint32_t v = 0u; v < vocab_size; ++v) {
+            if (std::isfinite(row[v])) {
+                const double scaled = (static_cast<double>(row[v]) - static_cast<double>(max_l)) * inv_temp;
+                row[v] = (scaled < -87.0) ? neg_inf : static_cast<float>(scaled);
+            } else {
+                row[v] = neg_inf;
+            }
+        }
+        /* Ensure at least the top-1 token remains finite (0.0f) even for tiny T -> 0+ */
+        if (!std::isfinite(row[best_finite_id])) {
+            row[best_finite_id] = 0.0f;
+        }
+
+        /* Step D: Exact top_k filtering (deterministic descending logit, ascending ID tie-break) */
+        const bool need_topk = (top_k > 0 && static_cast<uint32_t>(top_k) < vocab_size);
+        const bool need_topp = (top_p > 0.0f && top_p < 1.0f);
+        if (!need_topk && !need_topp) {
+            continue;
+        }
+
+        cand_ids.clear();
+        for (uint32_t v = 0u; v < vocab_size; ++v) {
+            if (std::isfinite(row[v])) {
+                cand_ids.push_back(v);
+            }
+        }
+        if (cand_ids.empty()) {
+            row[best_finite_id] = 0.0f;
+            cand_ids.push_back(best_finite_id);
+        }
+
+        auto logit_better = [&](uint32_t a, uint32_t b) noexcept {
+            if (row[a] != row[b]) return row[a] > row[b];
+            return a < b;
+        };
+
+        if (need_topk && cand_ids.size() > static_cast<size_t>(top_k)) {
+            const size_t k = static_cast<size_t>(top_k);
+            std::nth_element(cand_ids.begin(),
+                             cand_ids.begin() + static_cast<std::ptrdiff_t>(k),
+                             cand_ids.end(),
+                             logit_better);
+            for (size_t i = k; i < cand_ids.size(); ++i) {
+                row[cand_ids[i]] = neg_inf;
+            }
+            cand_ids.resize(k);
+        }
+
+        /* Step E: Exact top_p nucleus filtering over the post-top_k softmax distribution */
+        if (need_topp && cand_ids.size() > 1u) {
+            std::sort(cand_ids.begin(), cand_ids.end(), logit_better);
+            const double top_l = static_cast<double>(row[cand_ids[0]]);
+            double sum_exp = 0.0;
+            for (uint32_t id : cand_ids) {
+                sum_exp += std::exp(static_cast<double>(row[id]) - top_l);
+            }
+            if (sum_exp > 0.0) {
+                double cum = 0.0;
+                size_t keep = 0u;
+                for (; keep < cand_ids.size(); ++keep) {
+                    cum += std::exp(static_cast<double>(row[cand_ids[keep]]) - top_l) / sum_exp;
+                    if (cum >= static_cast<double>(top_p)) {
+                        ++keep;
+                        break;
+                    }
+                }
+                if (keep == 0u) keep = 1u;
+                for (size_t i = keep; i < cand_ids.size(); ++i) {
+                    row[cand_ids[i]] = neg_inf;
+                }
+            }
+        }
+    }
+}
+
+/* ============================================================================
  * 1. Request Submission, Cancellation & </think>-Deferred JSON Grammar Binding
  * ============================================================================ */
 
@@ -147,6 +458,14 @@ s16_status_t scheduler_submit_request(
         return S16_ERR_INVALID_ARG;
     }
     if (num_tokens >= eng->init_cfg.max_model_len) {
+        return S16_ERR_INVALID_ARG;
+    }
+    if (!std::isfinite(opts->temperature) || opts->temperature < 0.0f ||
+        !std::isfinite(opts->top_p) || opts->top_p < 0.0f || opts->top_p > 1.0f ||
+        opts->top_k < -1 ||
+        !std::isfinite(opts->presence_penalty) || std::fabs(opts->presence_penalty) > 2.0f ||
+        !std::isfinite(opts->frequency_penalty) || std::fabs(opts->frequency_penalty) > 2.0f ||
+        opts->verify_mode > static_cast<uint8_t>(SpecVerifyMode::kOtFork)) {
         return S16_ERR_INVALID_ARG;
     }
     for (uint32_t i = 0u; i < num_tokens; ++i) {
@@ -185,10 +504,18 @@ s16_status_t scheduler_submit_request(
     sl.max_new_tokens     = opts->max_new_tokens;
     sl.temperature        = opts->temperature;
     sl.top_p              = (opts->top_p > 0.0f && opts->top_p <= 1.0f) ? opts->top_p : 1.0f;
-    sl.top_k              = opts->top_k;
+    sl.top_k              = (opts->top_k == 0) ? -1 : opts->top_k;
+    sl.presence_penalty   = opts->presence_penalty;
+    sl.frequency_penalty  = opts->frequency_penalty;
     sl.req_flags          = opts->req_flags;
-    sl.verify_mode        = opts->verify_mode;
+    const bool req_greedy = (sl.temperature <= 0.0f) || (sl.top_k == 1);
+    sl.verify_mode        = req_greedy
+                                ? static_cast<uint8_t>(SpecVerifyMode::kGreedy)
+                                : ((opts->verify_mode == static_cast<uint8_t>(SpecVerifyMode::kGreedy))
+                                       ? static_cast<uint8_t>(SpecVerifyMode::kSharedGumbel)
+                                       : opts->verify_mode);
     sl.max_spec_tree_nodes= opts->max_spec_tree_nodes;
+    sl.generated_tok_counts.assign(eng->model_cfg.vocab_size, 0u);
     sl.num_stop_tokens    = std::min<uint8_t>(opts->num_stop_tokens, 4u);
     for (uint8_t i = 0u; i < sl.num_stop_tokens; ++i) {
         sl.stop_token_ids[i] = opts->stop_token_ids[i];
@@ -197,6 +524,11 @@ s16_status_t scheduler_submit_request(
     sl.in_think_channel = ((opts->req_flags & S16_REQ_FLAG_THINKING_ON) != 0u);
     sl.has_grammar      = ((opts->req_flags & S16_REQ_FLAG_GRAMMAR_ACTIVE) != 0u);
     sl.grammar_armed    = sl.has_grammar && !sl.in_think_channel;
+    if (sl.has_grammar) {
+        /* Default permissive RFC-8259 JSON value grammar until s16_engine_set_request_grammar binds schema */
+        auto any_json = EngineJsonSchemaGrammar::compile_utf8("true", nullptr);
+        sl.grammar_state = EngineDeferredGrammarState::make(std::move(any_json), sl.in_think_channel);
+    }
 
     sl.sam_index.reset();
     sl.sam_index.extend_span(token_ids, num_tokens);
@@ -256,16 +588,20 @@ s16_status_t scheduler_set_grammar(
     }
     for (auto& sl : eng->slots) {
         if (sl.lifecycle != SlotLifecycle::kFree && sl.request_id == request_id) {
-            sl.has_grammar    = true;
-            sl.grammar_schema.assign(schema_utf8, schema_len);
-            /* Defer grammar arming until </think> if currently thinking! */
-            sl.grammar_armed  = !sl.in_think_channel;
-            sl.grammar_allowed_vocab.assign(eng->model_cfg.vocab_size, 1u);
-            /* Block raw special XTML opener inside structured JSON body except <|close|>response / EOS */
-            if (eng->model_cfg.xtml_open_token_id >= 0 &&
-                static_cast<uint32_t>(eng->model_cfg.xtml_open_token_id) < eng->model_cfg.vocab_size) {
-                sl.grammar_allowed_vocab[static_cast<size_t>(eng->model_cfg.xtml_open_token_id)] = 0u;
+            std::string comp_err;
+            auto compiled = EngineJsonSchemaGrammar::compile_utf8(
+                std::string_view(schema_utf8, schema_len), &comp_err);
+            if (!compiled || !compiled->valid()) {
+                return S16_ERR_INVALID_ARG;
             }
+            sl.has_grammar = true;
+            sl.grammar_schema.assign(schema_utf8, schema_len);
+            /* Defer JSON Schema arming until `<|close|>think<|sep|><|open|>response<|sep|>` if thinking! */
+            sl.grammar_state =
+                EngineDeferredGrammarState::make(std::move(compiled), sl.in_think_channel);
+            sl.grammar_armed =
+                (sl.grammar_state.phase == EngineDeferredGrammarState::Phase::kActiveInResponse);
+            sl.grammar_allowed_vocab.clear();
             return S16_OK;
         }
     }
@@ -380,12 +716,15 @@ s16_status_t scheduler_driver_step(
                 eng->last_fwd.full_logits_f32.empty()
                     ? nullptr
                     : (eng->last_fwd.full_logits_f32.data() + static_cast<size_t>(chunk - 1u) * V);
-            if (last_logits) {
-                apply_grammar_mask_to_logits(sl, last_logits, 1u, V);
-            }
 
             int32_t first_tok = eng->last_fwd.certified_argmax_ids.back();
-            if (last_logits && (sl.temperature > 0.0f || (sl.has_grammar && sl.grammar_armed))) {
+            const bool need_logit_transform =
+                (sl.temperature > 0.0f && sl.top_k != 1) ||
+                sl.has_grammar ||
+                sl.presence_penalty != 0.0f ||
+                sl.frequency_penalty != 0.0f;
+
+            if (last_logits && need_logit_transform) {
                 WireTreeCmd single_node{};
                 single_node.slot        = static_cast<int32_t>(sl.slot_idx);
                 single_node.base_pos    = static_cast<int32_t>(sl.prompt_len - 1u);
@@ -396,18 +735,52 @@ s16_status_t scheduler_driver_step(
                 single_node.philox_seed = sl.rng_seed;
                 single_node.philox_step = ++sl.step_counter;
                 single_node.nodes[0]    = {sl.tokens.back(), -1, 0u, 1.0f, 1.0f};
-                const auto vo = cpu_ref::verify_speculative_tree_ref(single_node, last_logits, V);
+
+                const uint8_t* static_gmask =
+                    (sl.has_grammar && sl.grammar_state.grammar == nullptr &&
+                     sl.grammar_allowed_vocab.size() == V)
+                        ? sl.grammar_allowed_vocab.data()
+                        : nullptr;
+                const EngineDeferredGrammarState* pda_gstate =
+                    (sl.has_grammar && sl.grammar_state.grammar != nullptr)
+                        ? &sl.grammar_state
+                        : nullptr;
+                const uint32_t* base_counts =
+                    (sl.generated_tok_counts.size() == V) ? sl.generated_tok_counts.data() : nullptr;
+
+                WireTreeCmd verify_cmd{};
+                prepare_penalized_filtered_tree_logits(
+                    single_node,
+                    base_counts,
+                    V,
+                    sl.temperature,
+                    sl.top_k,
+                    sl.top_p,
+                    sl.presence_penalty,
+                    sl.frequency_penalty,
+                    static_gmask,
+                    last_logits,
+                    verify_cmd,
+                    &eng->model_cfg,
+                    &eng->vocab_table,
+                    pda_gstate);
+
+                const auto vo = cpu_ref::verify_speculative_tree_ref(verify_cmd, last_logits, V);
                 first_tok = vo.bonus_token_id;
             }
 
             const float lp = compute_selected_token_logprob(last_logits, V, first_tok);
             const int32_t emit_pos = static_cast<int32_t>(sl.tokens.size());
             sl.tokens.push_back(first_tok);
+            if (first_tok >= 0 && static_cast<uint32_t>(first_tok) < V &&
+                sl.generated_tok_counts.size() == V) {
+                ++sl.generated_tok_counts[static_cast<size_t>(first_tok)];
+            }
             sl.sam_index.extend_token(first_tok);
             sl.prompt_lookup.ingest_one(first_tok);
             ++sl.generated_tokens;
             ++eng->metrics.emitted_tokens_total;
-            update_xtml_think_tracking(eng->model_cfg, sl, first_tok);
+            update_xtml_think_tracking(eng->model_cfg, eng->vocab_table, sl, first_tok);
 
             uint32_t fin_flag = 0u;
             const bool hit_stop = is_stop_token(eng->model_cfg, sl, first_tok, fin_flag);
@@ -512,9 +885,12 @@ s16_status_t scheduler_driver_step(
             }
         }
 
-        const auto vmode = (sl.temperature <= 0.0f)
+        const bool slot_greedy = (sl.temperature <= 0.0f) || (sl.top_k == 1);
+        const auto vmode = slot_greedy
                                ? SpecVerifyMode::kGreedy
-                               : static_cast<SpecVerifyMode>(sl.verify_mode);
+                               : ((sl.verify_mode == static_cast<uint8_t>(SpecVerifyMode::kGreedy))
+                                      ? SpecVerifyMode::kSharedGumbel
+                                      : static_cast<SpecVerifyMode>(sl.verify_mode));
         WireTreeCmd tcmd = DSparkTreePlanner::assemble_speculative_tree(
             static_cast<int32_t>(s_idx),
             anchor_pos,
@@ -555,9 +931,37 @@ s16_status_t scheduler_driver_step(
 
         float* tree_logits = eng->last_fwd.full_logits_f32.data() + row_cursor * V;
         row_cursor += tr.num_nodes;
-        apply_grammar_mask_to_logits(sl, tree_logits, tr.num_nodes, V);
 
-        const auto outcome = cpu_ref::verify_speculative_tree_ref(tr, tree_logits, V);
+        const uint8_t* static_gmask =
+            (sl.has_grammar && sl.grammar_state.grammar == nullptr &&
+             sl.grammar_allowed_vocab.size() == V)
+                ? sl.grammar_allowed_vocab.data()
+                : nullptr;
+        const EngineDeferredGrammarState* pda_gstate =
+            (sl.has_grammar && sl.grammar_state.grammar != nullptr)
+                ? &sl.grammar_state
+                : nullptr;
+        const uint32_t* base_counts =
+            (sl.generated_tok_counts.size() == V) ? sl.generated_tok_counts.data() : nullptr;
+
+        WireTreeCmd verify_cmd{};
+        prepare_penalized_filtered_tree_logits(
+            tr,
+            base_counts,
+            V,
+            sl.temperature,
+            sl.top_k,
+            sl.top_p,
+            sl.presence_penalty,
+            sl.frequency_penalty,
+            static_gmask,
+            tree_logits,
+            verify_cmd,
+            &eng->model_cfg,
+            &eng->vocab_table,
+            pda_gstate);
+
+        const auto outcome = cpu_ref::verify_speculative_tree_ref(verify_cmd, tree_logits, V);
         /* Number of newly generated tokens accepted from draft + 1 bonus token:
          * outcome.committed_count is path length tau (root + tau-1 draft tokens), plus bonus_token_id!
          * Total new tokens emitted in this step = (tau - 1) draft tokens + 1 bonus token = tau! */
@@ -596,11 +1000,15 @@ s16_status_t scheduler_driver_step(
                 tree_logits + static_cast<size_t>(src_node) * V, V, emit_t);
 
             sl.tokens.push_back(emit_t);
+            if (emit_t >= 0 && static_cast<uint32_t>(emit_t) < V &&
+                sl.generated_tok_counts.size() == V) {
+                ++sl.generated_tok_counts[static_cast<size_t>(emit_t)];
+            }
             sl.sam_index.extend_token(emit_t);
             sl.prompt_lookup.ingest_one(emit_t);
             ++sl.generated_tokens;
             ++eng->metrics.emitted_tokens_total;
-            update_xtml_think_tracking(eng->model_cfg, sl, emit_t);
+            update_xtml_think_tracking(eng->model_cfg, eng->vocab_table, sl, emit_t);
 
             uint32_t fin_flag = 0u;
             const bool hit_stop = is_stop_token(eng->model_cfg, sl, emit_t, fin_flag);

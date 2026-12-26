@@ -448,9 +448,11 @@ const std::vector<KernelSmemSpec>& query_all_sm121_kernel_smem_specs() {
         {"s16_moe_lpt144_w13_situ_quant_kernel",           "kernels/s16_latent_moe_mxfp4_sm121.cu",      sizeof(MoeLptMxfp4TileSmem),   128u, 144u},
         {"s16_moe_lpt144_w2_mxfp4_kernel",                 "kernels/s16_latent_moe_mxfp4_sm121.cu",      sizeof(MoeLptMxfp4TileSmem),   128u, 144u},
         {"s16_gemm_mxfp8_tma_wormhole_kernel",             "kernels/s16_latent_moe_mxfp4_sm121.cu",      sizeof(DenseGemmTma2StageSmem),128u, 144u},
-        {"s16_lmhead_cert_stage1_bounds_kernel",           "kernels/s16_dspark_lmhead_vision_sm121.cu",  sizeof(CertifiedLmHeadSmem),   256u,  96u},
-        {"s16_dspark_swa2048_gqa_block7_kernel",           "kernels/s16_dspark_lmhead_vision_sm121.cu",  sizeof(DsparkSwaGqaSmem),       64u,  48u},
-        {"s16_moonvit3d_2drope_mha_kernel",                "kernels/s16_dspark_lmhead_vision_sm121.cu",  sizeof(MoonVit2dRopeAttnSmem), 128u,  48u}
+        {"s16_lmhead_cert_stage1_bounds_kernel",           "kernels/s16_dspark_lmhead_vision_sm121.cu",  sizeof(CertifiedLmHeadSmem),      256u,  96u},
+        {"s16_dspark_swa2048_gqa_block7_kernel",           "kernels/s16_dspark_lmhead_vision_sm121.cu",  sizeof(DsparkSwaGqaSmem),          64u,  48u},
+        {"s16_moonvit3d_2drope_mha_kernel",                "kernels/s16_dspark_lmhead_vision_sm121.cu",  sizeof(MoonVit2dRopeAttnSmem),    128u,  48u},
+        {"s16_gpu_sharded_penalty_grammar_gumbel_max_kernel","kernels/s16_dspark_lmhead_vision_sm121.cu",sizeof(ShardedGumbelMaxSmem),     256u,  48u},
+        {"s16_gpu_sharded_nucleus_tree_verify_kernel",     "kernels/s16_dspark_lmhead_vision_sm121.cu",  sizeof(ShardedNucleusVerifySmem), 256u,  32u}
     };
     return s_specs;
 }
@@ -1315,6 +1317,760 @@ void emulate_moe_router_topk16_lpt(
         local_counts.data(), num_local_experts,
         S16_K31_MOE_INTERMEDIATE_SIZE, S16_K31_ROUTED_EXPERT_HIDDEN_SIZE,
         out_lpt_active_exps);
+}
+
+/* ============================================================================
+ * 7. Host-Emulated 16-Way Vocab-Sharded GPU Fused Stochastic Sampling &
+ *    Distributed Dual-Pivot Nucleus / Top-K Tree Verification
+ * ============================================================================ */
+
+namespace {
+
+inline uint64_t host_splitmix64_mix(uint64_t x) noexcept {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27u)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31u);
+}
+
+inline uint64_t host_derive_philox_step_seed(uint64_t seed, uint64_t step) noexcept {
+    return host_splitmix64_mix(seed) ^
+           host_splitmix64_mix(step ^ 0xD1B54A32D192ED03ULL);
+}
+
+inline double host_philox4x32_uniform_f64(
+    uint64_t seed,
+    uint64_t pos,
+    uint32_t id,
+    uint32_t domain) noexcept
+{
+    uint32_t k0 = static_cast<uint32_t>(seed);
+    uint32_t k1 = static_cast<uint32_t>(seed >> 32u);
+    uint32_t c0 = id;
+    uint32_t c1 = static_cast<uint32_t>(pos);
+    uint32_t c2 = static_cast<uint32_t>(pos >> 32u);
+    uint32_t c3 = domain;
+
+    for (int r = 0; r < 10; ++r) {
+        const uint64_t p0  = static_cast<uint64_t>(0xD2511F53u) * c0;
+        const uint64_t p1  = static_cast<uint64_t>(0xCD9E8D57u) * c2;
+        const uint32_t hi0 = static_cast<uint32_t>(p0 >> 32u);
+        const uint32_t lo0 = static_cast<uint32_t>(p0);
+        const uint32_t hi1 = static_cast<uint32_t>(p1 >> 32u);
+        const uint32_t lo1 = static_cast<uint32_t>(p1);
+        c0 = hi1 ^ c1 ^ k0;
+        c1 = lo1;
+        c2 = hi0 ^ c3 ^ k1;
+        c3 = lo0;
+        k0 += 0x9E3779B9u;
+        k1 += 0xBB67AE85u;
+    }
+    const uint64_t bits52 =
+        ((static_cast<uint64_t>(c0) << 20u) ^ (c1 & 0xFFFFFu)) & ((1ULL << 52u) - 1ULL);
+    return (static_cast<double>(bits52) + 0.5) * (1.0 / 4503599627370496.0);
+}
+
+/* Transforms one shard's local [V_local] logits for tree node u using ONLY local shard state */
+void transform_shard_node_logits(
+    const WireTreeCmd& tree_cmd,
+    uint16_t node_u,
+    const float* shard_raw_logits,         /* [V_local] */
+    uint32_t V_local,
+    uint32_t vocab_offset,
+    uint32_t global_words_per_row,
+    const uint32_t* base_gen_counts,       /* optional [V_global] (each rank reads [vocab_offset..]) */
+    const uint32_t* per_node_grammar_bits, /* optional [W, global_words_per_row] */
+    bool grammar_armed,
+    bool dead_grammar_global,
+    const ShardedGpuSamplingParams& params,
+    std::vector<float>& out_scaled_logits)
+{
+    uint16_t path[kMaxWireTreeNodes]{};
+    const uint32_t plen = tree_cmd.extract_root_to_leaf_path(node_u, path);
+    int32_t anc_toks[kMaxWireTreeNodes]{};
+    const uint32_t anc_len = (plen > 1u) ? (plen - 1u) : 0u;
+    for (uint32_t i = 0u; i < anc_len; ++i) {
+        anc_toks[i] = tree_cmd.nodes[path[i + 1u]].token_id;
+    }
+
+    const float inv_t = (tree_cmd.temperature > 1e-7f) ? (1.0f / tree_cmd.temperature) : 1.0f;
+    out_scaled_logits.assign(V_local, -std::numeric_limits<float>::infinity());
+
+    const uint32_t* g_node = (grammar_armed && per_node_grammar_bits != nullptr)
+        ? (per_node_grammar_bits + static_cast<size_t>(node_u) * global_words_per_row)
+        : nullptr;
+
+    for (uint32_t vl = 0u; vl < V_local; ++vl) {
+        const uint32_t gv = vocab_offset + vl;
+        const int32_t gid = static_cast<int32_t>(gv);
+
+        if (grammar_armed) {
+            if (dead_grammar_global) {
+                if (gid != params.eos_token_id) continue;
+            } else if (g_node != nullptr) {
+                const uint32_t wi = gv >> 5u;
+                if (wi >= global_words_per_row || (g_node[wi] & (1u << (gv & 31u))) == 0u) {
+                    continue;
+                }
+            }
+        }
+
+        float lv = shard_raw_logits[vl];
+        if (!std::isfinite(lv)) {
+            if (grammar_armed && dead_grammar_global && gid == params.eos_token_id) {
+                lv = 0.0f;
+            } else {
+                continue;
+            }
+        }
+
+        uint32_t cnt = (base_gen_counts != nullptr) ? base_gen_counts[gv] : 0u;
+        for (uint32_t a = 0u; a < anc_len; ++a) {
+            if (anc_toks[a] == gid) ++cnt;
+        }
+        if (cnt > 0u) {
+            lv -= (params.frequency_penalty * static_cast<float>(cnt) + params.presence_penalty);
+        }
+        out_scaled_logits[vl] = lv * inv_t;
+    }
+}
+
+} // namespace
+
+void emulate_16way_sharded_gpu_gumbel_max(
+    const WireTreeCmd& tree_cmd,
+    const float* full_raw_logits,
+    uint32_t vocab_size,
+    const uint32_t* base_gen_counts,
+    const uint32_t* per_node_grammar_bits,
+    const uint8_t* per_node_grammar_armed,
+    const ShardedGpuSamplingParams& params,
+    GpuTreeVerifyOutcome& out_gpu_32b,
+    size_t* out_pair_ag16_bytes)
+{
+    out_gpu_32b = GpuTreeVerifyOutcome{};
+    if (!full_raw_logits || vocab_size == 0u || !tree_cmd.validate_topology()) return;
+
+    const uint32_t nranks  = (params.world_size > 0u) ? params.world_size : 16u;
+    const uint32_t V_local = vocab_size / nranks;
+    const uint16_t W       = tree_cmd.num_nodes;
+    const uint32_t g_words = (vocab_size + 31u) / 32u;
+    const uint64_t s_seed  = host_derive_philox_step_seed(tree_cmd.philox_seed, tree_cmd.philox_step);
+    constexpr uint32_t kDomainGumbel = 0x53313647u;
+
+    /* Each rank r in 0..15 runs s16_gpu_sharded_penalty_grammar_gumbel_max_kernel independently
+     * on its local [W, V_local] shard (ZERO exp() / softmax!), producing 8 B/row ShardedGumbelWinner */
+    std::vector<ShardedGumbelWinner> ag16_winners(static_cast<size_t>(W) * nranks,
+                                                  ShardedGumbelWinner{-std::numeric_limits<float>::infinity(), -1});
+
+    for (uint16_t u = 0u; u < W; ++u) {
+        const bool g_armed = (per_node_grammar_bits != nullptr) &&
+                             ((per_node_grammar_armed == nullptr) || (per_node_grammar_armed[u] != 0u));
+        bool dead_grammar = false;
+        if (g_armed) {
+            uint32_t any_bits = 0u;
+            const uint32_t* g_row = per_node_grammar_bits + static_cast<size_t>(u) * g_words;
+            for (uint32_t w = 0u; w < g_words; ++w) any_bits |= g_row[w];
+            dead_grammar = (any_bits == 0u);
+        }
+
+        const uint64_t seq_pos =
+            static_cast<uint64_t>(tree_cmd.base_pos) + tree_cmd.nodes[u].depth;
+
+        std::vector<float> shard_scaled;
+        for (uint32_t r = 0u; r < nranks; ++r) {
+            const uint32_t v_off = r * V_local;
+            transform_shard_node_logits(
+                tree_cmd, u,
+                full_raw_logits + static_cast<size_t>(u) * vocab_size + v_off,
+                V_local, v_off, g_words, base_gen_counts,
+                per_node_grammar_bits, g_armed, dead_grammar, params,
+                shard_scaled);
+
+            float   best_g = -std::numeric_limits<float>::infinity();
+            int32_t best_t = -1;
+            for (uint32_t vl = 0u; vl < V_local; ++vl) {
+                const float z = shard_scaled[vl];
+                if (!std::isfinite(z)) continue;
+                const uint32_t gv = v_off + vl;
+                const double u_f64 = host_philox4x32_uniform_f64(s_seed, seq_pos, gv, kDomainGumbel);
+                const float g_sc   = static_cast<float>(static_cast<double>(z) - std::log(-std::log(u_f64)));
+                const int32_t gid  = static_cast<int32_t>(gv);
+                if (g_sc > best_g || (g_sc == best_g && (best_t < 0 || gid < best_t))) {
+                    best_g = g_sc;
+                    best_t = gid;
+                }
+            }
+            ag16_winners[static_cast<size_t>(u) * nranks + r] = ShardedGumbelWinner{best_g, best_t};
+        }
+    }
+
+    if (out_pair_ag16_bytes != nullptr) {
+        /* 16 ranks x 8 B/row PAIR_AG16 payload */
+        *out_pair_ag16_bytes = static_cast<size_t>(W) * nranks * sizeof(ShardedGumbelWinner);
+    }
+
+    /* Reduce 16 x 8 B/row winners and walk speculative tree */
+    uint16_t cur_node  = 0u;
+    int32_t  bonus_tok = 0;
+    float    bonus_sc  = -std::numeric_limits<float>::infinity();
+
+    while (true) {
+        ShardedGumbelWinner win{-std::numeric_limits<float>::infinity(), 0};
+        bool has_any = false;
+        for (uint32_t r = 0u; r < nranks; ++r) {
+            const auto cand = ag16_winners[static_cast<size_t>(cur_node) * nranks + r];
+            if (cand.best_tok < 0) continue;
+            if (!has_any || cand.best_gumbel > win.best_gumbel ||
+                (cand.best_gumbel == win.best_gumbel && cand.best_tok < win.best_tok)) {
+                win     = cand;
+                has_any = true;
+            }
+        }
+
+        int32_t matched = -1;
+        for (uint16_t c = static_cast<uint16_t>(cur_node + 1u); c < W; ++c) {
+            if (tree_cmd.nodes[c].parent_idx == static_cast<int16_t>(cur_node) &&
+                tree_cmd.nodes[c].token_id == win.best_tok) {
+                matched = static_cast<int32_t>(c);
+                break;
+            }
+        }
+        if (matched >= 0) {
+            cur_node = static_cast<uint16_t>(matched);
+        } else {
+            bonus_tok = win.best_tok;
+            bonus_sc  = win.best_gumbel;
+            break;
+        }
+    }
+
+    uint16_t path[kMaxWireTreeNodes]{};
+    const uint32_t tau = tree_cmd.extract_root_to_leaf_path(cur_node, path);
+    uint32_t pmask = 0u;
+    for (uint32_t s = 0u; s < tau; ++s) pmask |= (1u << path[s]);
+
+    out_gpu_32b.accepted_leaf_idx  = cur_node;
+    out_gpu_32b.committed_count    = static_cast<uint16_t>(tau);
+    out_gpu_32b.accepted_path_mask = pmask;
+    out_gpu_32b.bonus_token_id     = bonus_tok;
+    out_gpu_32b.accepted_logprob   = bonus_sc;
+    out_gpu_32b.philox_step_used   = tree_cmd.philox_step;
+    out_gpu_32b.slot               = tree_cmd.slot;
+    out_gpu_32b.flags              = static_cast<uint32_t>(SpecVerifyMode::kSharedGumbel);
+}
+
+void emulate_16way_sharded_gpu_nucleus_tree_verify(
+    const WireTreeCmd& tree_cmd,
+    const float* full_raw_logits,
+    uint32_t vocab_size,
+    const uint32_t* base_gen_counts,
+    const uint32_t* per_node_grammar_bits,
+    const uint8_t* per_node_grammar_armed,
+    const ShardedGpuSamplingParams& params,
+    GpuTreeVerifyOutcome& out_gpu_32b,
+    size_t* out_ar16_collective_bytes)
+{
+    out_gpu_32b = GpuTreeVerifyOutcome{};
+    if (!full_raw_logits || vocab_size == 0u || !tree_cmd.validate_topology()) return;
+
+    const uint32_t nranks  = (params.world_size > 0u) ? params.world_size : 16u;
+    const uint32_t V_local = vocab_size / nranks;
+    const uint16_t W       = tree_cmd.num_nodes;
+    const uint32_t g_words = (vocab_size + 31u) / 32u;
+    const uint64_t s_seed  = host_derive_philox_step_seed(tree_cmd.philox_seed, tree_cmd.philox_step);
+    const auto     mode    = static_cast<SpecVerifyMode>(tree_cmd.verify_mode);
+
+    constexpr uint32_t kDomainGumbel   = 0x53313647u;
+    constexpr uint32_t kDomainUniform  = 0x42565531u;
+    constexpr uint32_t kDomainBlockU   = 0x424C4B55u;
+    constexpr uint32_t kDomainResidual = 0x42565231u;
+
+    size_t collective_bytes = 0u;
+
+    /* Per-node distributed results obtained strictly via 64 B/row AR16 & 16x8 B PAIR_AG16 */
+    std::vector<std::array<double, kMaxWireTreeNodes>> node_child_probs(W);
+    std::vector<ShardedGumbelWinner> node_kept_win(W, {-std::numeric_limits<float>::infinity(), 0});
+    std::vector<ShardedGumbelWinner> node_resid_win(W, {-std::numeric_limits<float>::infinity(), -1});
+
+    for (uint16_t u = 0u; u < W; ++u) {
+        node_child_probs[u].fill(0.0);
+
+        const bool g_armed = (per_node_grammar_bits != nullptr) &&
+                             ((per_node_grammar_armed == nullptr) || (per_node_grammar_armed[u] != 0u));
+        bool dead_grammar = false;
+        if (g_armed) {
+            uint32_t any_bits = 0u;
+            const uint32_t* g_row = per_node_grammar_bits + static_cast<size_t>(u) * g_words;
+            for (uint32_t w = 0u; w < g_words; ++w) any_bits |= g_row[w];
+            dead_grammar = (any_bits == 0u);
+        }
+
+        /* Step 1: Each shard r in 0..15 transforms ONLY its local [V_local] logits */
+        std::vector<std::vector<float>> shard_z(nranks);
+        float global_max = -std::numeric_limits<float>::infinity();
+        float global_min = std::numeric_limits<float>::infinity();
+        uint32_t total_valid = 0u;
+
+        for (uint32_t r = 0u; r < nranks; ++r) {
+            const uint32_t v_off = r * V_local;
+            transform_shard_node_logits(
+                tree_cmd, u,
+                full_raw_logits + static_cast<size_t>(u) * vocab_size + v_off,
+                V_local, v_off, g_words, base_gen_counts,
+                per_node_grammar_bits, g_armed, dead_grammar, params,
+                shard_z[r]);
+            for (uint32_t vl = 0u; vl < V_local; ++vl) {
+                const float z = shard_z[r][vl];
+                if (std::isfinite(z)) {
+                    global_max = std::max(global_max, z);
+                    global_min = std::min(global_min, z);
+                    ++total_valid;
+                }
+            }
+        }
+        collective_bytes += sizeof(ShardedNucleusAr16Summary); /* 64 B/row scalar max/min/count AR16 */
+
+        if (total_valid == 0u || !std::isfinite(global_max)) {
+            node_kept_win[u] = ShardedGumbelWinner{0.0f, 0};
+            continue;
+        }
+
+        /* Step 2: Optional distributed Top-K (64 B/row 16-bin count AR16 zoom, 0 vocab AllGather!) */
+        if (params.top_k > 0 && static_cast<uint32_t>(params.top_k) < total_valid) {
+            const uint32_t k_need = static_cast<uint32_t>(params.top_k);
+            double lo = static_cast<double>(global_min);
+            double hi = static_cast<double>(global_max);
+            bool lo_inc = true;
+            uint32_t rem_k = k_need;
+
+            for (int pass = 0; pass < 14; ++pass) {
+                if (hi - lo <= 1e-12) break;
+                double edge[17]{};
+                edge[0]  = hi;
+                edge[16] = lo;
+                for (int b = 1; b < 16; ++b) {
+                    edge[b] = hi - (hi - lo) * (static_cast<double>(b) * 0.0625);
+                }
+
+                ShardedNucleusAr16Summary ar_cnt{};
+                for (uint32_t r = 0u; r < nranks; ++r) {
+                    for (uint32_t vl = 0u; vl < V_local; ++vl) {
+                        const float z = shard_z[r][vl];
+                        if (!std::isfinite(z)) continue;
+                        const double zd = static_cast<double>(z);
+                        if (zd > hi || (lo_inc ? (zd < lo) : (zd <= lo))) continue;
+                        int b = 15;
+                        for (int kb = 0; kb < 15; ++kb) {
+                            if (zd > edge[kb + 1]) {
+                                b = kb;
+                                break;
+                            }
+                        }
+                        ar_cnt.bins[b] += 1.0f;
+                    }
+                }
+                collective_bytes += sizeof(ShardedNucleusAr16Summary);
+
+                uint32_t cum_c = 0u;
+                int chosen_b   = 15;
+                for (int b = 0; b < 16; ++b) {
+                    const uint32_t bc = static_cast<uint32_t>(ar_cnt.bins[b] + 0.5f);
+                    if (cum_c + bc >= rem_k) {
+                        chosen_b = b;
+                        break;
+                    }
+                    cum_c += bc;
+                }
+                rem_k -= cum_c;
+                lo_inc = (chosen_b == 15) ? lo_inc : false;
+                hi     = edge[chosen_b];
+                lo     = edge[chosen_b + 1];
+            }
+
+            /* Resolve exact IEEE-754 float pivot & lowest-global_v tie budget via 1 x 64 B AR16 */
+            float tau_k = -std::numeric_limits<float>::infinity();
+            for (uint32_t r = 0u; r < nranks; ++r) {
+                for (uint32_t vl = 0u; vl < V_local; ++vl) {
+                    const float z = shard_z[r][vl];
+                    if (!std::isfinite(z)) continue;
+                    const double zd = static_cast<double>(z);
+                    if (zd <= hi && (lo_inc ? (zd >= lo) : (zd > lo))) {
+                        tau_k = std::max(tau_k, z);
+                    }
+                }
+            }
+            uint32_t strict_above = 0u;
+            uint32_t rank_ties[16]{};
+            for (uint32_t r = 0u; r < nranks; ++r) {
+                for (uint32_t vl = 0u; vl < V_local; ++vl) {
+                    const float z = shard_z[r][vl];
+                    if (!std::isfinite(z)) continue;
+                    if (z > tau_k) ++strict_above;
+                    else if (z == tau_k && r < 16u) ++rank_ties[r];
+                }
+            }
+            collective_bytes += sizeof(ShardedNucleusAr16Summary);
+
+            uint32_t tie_need = (k_need > strict_above) ? (k_need - strict_above) : 0u;
+            int32_t max_tie_gv = -1;
+            for (uint32_t r = 0u; r < nranks && tie_need > 0u; ++r) {
+                for (uint32_t vl = 0u; vl < V_local && tie_need > 0u; ++vl) {
+                    if (shard_z[r][vl] == tau_k) {
+                        max_tie_gv = static_cast<int32_t>(r * V_local + vl);
+                        --tie_need;
+                    }
+                }
+            }
+
+            for (uint32_t r = 0u; r < nranks; ++r) {
+                for (uint32_t vl = 0u; vl < V_local; ++vl) {
+                    const float z = shard_z[r][vl];
+                    const int32_t gv = static_cast<int32_t>(r * V_local + vl);
+                    if (!(z > tau_k || (z == tau_k && gv <= max_tie_gv))) {
+                        shard_z[r][vl] = -std::numeric_limits<float>::infinity();
+                    }
+                }
+            }
+        }
+
+        /* Step 3: Distributed sum-exp Z_total & optional Top-P 64 B/row 16-bin AR16 zoom */
+        double Z_total = 0.0;
+        float kept_min = std::numeric_limits<float>::infinity();
+        for (uint32_t r = 0u; r < nranks; ++r) {
+            for (uint32_t vl = 0u; vl < V_local; ++vl) {
+                const float z = shard_z[r][vl];
+                if (std::isfinite(z)) {
+                    Z_total += std::exp(static_cast<double>(z) - static_cast<double>(global_max));
+                    kept_min = std::min(kept_min, z);
+                }
+            }
+        }
+        collective_bytes += sizeof(ShardedNucleusAr16Summary);
+
+        float   tau_p      = -std::numeric_limits<float>::infinity();
+        int32_t max_tie_gv = 0x7FFFFFFF;
+
+        if (tree_cmd.top_p > 0.0f && tree_cmd.top_p < 1.0f && std::isfinite(kept_min)) {
+            const double target_mass = static_cast<double>(tree_cmd.top_p) * Z_total;
+            double lo = static_cast<double>(kept_min);
+            double hi = static_cast<double>(global_max);
+            bool lo_inc = true;
+            double rem_mass = target_mass;
+
+            for (int pass = 0; pass < 14; ++pass) {
+                if (hi - lo <= 1e-12) break;
+                double edge[17]{};
+                edge[0]  = hi;
+                edge[16] = lo;
+                for (int b = 1; b < 16; ++b) {
+                    edge[b] = hi - (hi - lo) * (static_cast<double>(b) * 0.0625);
+                }
+
+                double bin_mass[16]{};
+                for (uint32_t r = 0u; r < nranks; ++r) {
+                    for (uint32_t vl = 0u; vl < V_local; ++vl) {
+                        const float z = shard_z[r][vl];
+                        if (!std::isfinite(z)) continue;
+                        const double zd = static_cast<double>(z);
+                        if (zd > hi || (lo_inc ? (zd < lo) : (zd <= lo))) continue;
+                        int b = 15;
+                        for (int kb = 0; kb < 15; ++kb) {
+                            if (zd > edge[kb + 1]) {
+                                b = kb;
+                                break;
+                            }
+                        }
+                        bin_mass[b] += std::exp(zd - static_cast<double>(global_max));
+                    }
+                }
+                collective_bytes += sizeof(ShardedNucleusAr16Summary); /* 64 B/row 16-bin AR16 */
+
+                double cum_m = 0.0;
+                int chosen_b = 15;
+                for (int b = 0; b < 16; ++b) {
+                    if (cum_m + bin_mass[b] >= rem_mass - 1e-15) {
+                        chosen_b = b;
+                        break;
+                    }
+                    cum_m += bin_mass[b];
+                }
+                rem_mass = std::max(0.0, rem_mass - cum_m);
+                lo_inc   = (chosen_b == 15) ? lo_inc : false;
+                hi       = edge[chosen_b];
+                lo       = edge[chosen_b + 1];
+            }
+
+            bool found_tau = false;
+            for (uint32_t r = 0u; r < nranks; ++r) {
+                for (uint32_t vl = 0u; vl < V_local; ++vl) {
+                    const float z = shard_z[r][vl];
+                    if (!std::isfinite(z)) continue;
+                    const double zd = static_cast<double>(z);
+                    if (zd <= hi && (lo_inc ? (zd >= lo) : (zd > lo))) {
+                        tau_p = found_tau ? std::max(tau_p, z) : z;
+                        found_tau = true;
+                    }
+                }
+            }
+            if (!found_tau) tau_p = global_max;
+
+            /* Exact lowest-global_v tie resolution at boundary logit == tau_p */
+            double above_norm = 0.0;
+            uint32_t above_cnt = 0u;
+            for (uint32_t r = 0u; r < nranks; ++r) {
+                for (uint32_t vl = 0u; vl < V_local; ++vl) {
+                    const float z = shard_z[r][vl];
+                    if (std::isfinite(z) && z > tau_p) {
+                        above_norm += std::exp(static_cast<double>(z) - static_cast<double>(global_max)) / Z_total;
+                        ++above_cnt;
+                    }
+                }
+            }
+            collective_bytes += sizeof(ShardedNucleusAr16Summary);
+
+            const double tie_unit_norm =
+                std::exp(static_cast<double>(tau_p) - static_cast<double>(global_max)) / Z_total;
+            double run_norm = above_norm;
+            uint32_t kept_cnt = above_cnt;
+            max_tie_gv = -1;
+            if (run_norm < static_cast<double>(tree_cmd.top_p) || kept_cnt == 0u) {
+                for (uint32_t r = 0u; r < nranks; ++r) {
+                    for (uint32_t vl = 0u; vl < V_local; ++vl) {
+                        if (shard_z[r][vl] == tau_p) {
+                            max_tie_gv = static_cast<int32_t>(r * V_local + vl);
+                            run_norm += tie_unit_norm;
+                            ++kept_cnt;
+                            if (run_norm >= static_cast<double>(tree_cmd.top_p)) break;
+                        }
+                    }
+                    if (run_norm >= static_cast<double>(tree_cmd.top_p) && kept_cnt > 0u) break;
+                }
+            }
+        }
+
+        /* Step 4: Per-shard kept partition sum, child probabilities, & local Gumbel-Max winners */
+        double kept_Z = 0.0;
+        for (uint32_t r = 0u; r < nranks; ++r) {
+            for (uint32_t vl = 0u; vl < V_local; ++vl) {
+                const float z = shard_z[r][vl];
+                const int32_t gv = static_cast<int32_t>(r * V_local + vl);
+                if (std::isfinite(z) && (z > tau_p || (z == tau_p && gv <= max_tie_gv))) {
+                    kept_Z += std::exp(static_cast<double>(z) - static_cast<double>(global_max));
+                }
+            }
+        }
+        collective_bytes += sizeof(ShardedNucleusAr16Summary);
+
+        const uint64_t seq_pos =
+            static_cast<uint64_t>(tree_cmd.base_pos) + tree_cmd.nodes[u].depth;
+        double best_kept_f64  = -std::numeric_limits<double>::infinity();
+        int32_t best_kept_id  = 0;
+        double best_resid_f64 = -std::numeric_limits<double>::infinity();
+        int32_t best_resid_id = -1;
+
+        for (uint32_t r = 0u; r < nranks; ++r) {
+            double r_kept_sc  = -std::numeric_limits<double>::infinity();
+            int32_t r_kept_id = -1;
+            double r_res_sc   = -std::numeric_limits<double>::infinity();
+            int32_t r_res_id  = -1;
+
+            for (uint32_t vl = 0u; vl < V_local; ++vl) {
+                const float z = shard_z[r][vl];
+                const uint32_t gv_u = r * V_local + vl;
+                const int32_t  gv   = static_cast<int32_t>(gv_u);
+                if (!(std::isfinite(z) && (z > tau_p || (z == tau_p && gv <= max_tie_gv)))) {
+                    continue;
+                }
+                const double pv =
+                    std::exp(static_cast<double>(z) - static_cast<double>(global_max)) / kept_Z;
+
+                bool is_child = false;
+                for (uint16_t c = static_cast<uint16_t>(u + 1u); c < W; ++c) {
+                    if (tree_cmd.nodes[c].parent_idx == static_cast<int16_t>(u) &&
+                        tree_cmd.nodes[c].token_id == gv) {
+                        is_child = true;
+                        node_child_probs[u][c] = pv;
+                    }
+                }
+
+                const double uk  = host_philox4x32_uniform_f64(s_seed, seq_pos, gv_u, kDomainGumbel);
+                const double sck = pv / (-std::log(uk));
+                if (sck > r_kept_sc || (sck == r_kept_sc && (r_kept_id < 0 || gv < r_kept_id))) {
+                    r_kept_sc = sck;
+                    r_kept_id = gv;
+                }
+
+                if (!is_child) {
+                    const double ur  = host_philox4x32_uniform_f64(s_seed, seq_pos, gv_u, kDomainResidual);
+                    const double scr = pv / (-std::log(ur));
+                    if (scr > r_res_sc || (scr == r_res_sc && (r_res_id < 0 || gv < r_res_id))) {
+                        r_res_sc = scr;
+                        r_res_id = gv;
+                    }
+                }
+            }
+
+            if (r_kept_id >= 0 &&
+                (r_kept_sc > best_kept_f64 ||
+                 (r_kept_sc == best_kept_f64 && r_kept_id < best_kept_id))) {
+                best_kept_f64 = r_kept_sc;
+                best_kept_id  = r_kept_id;
+            }
+            if (r_res_id >= 0 &&
+                (r_res_sc > best_resid_f64 ||
+                 (r_res_sc == best_resid_f64 && (best_resid_id < 0 || r_res_id < best_resid_id)))) {
+                best_resid_f64 = r_res_sc;
+                best_resid_id  = r_res_id;
+            }
+        }
+        collective_bytes += nranks * 2u * sizeof(ShardedGumbelWinner);
+
+        node_kept_win[u]  = ShardedGumbelWinner{static_cast<float>(best_kept_f64), best_kept_id};
+        node_resid_win[u] = ShardedGumbelWinner{static_cast<float>(best_resid_f64), best_resid_id};
+    }
+
+    if (out_ar16_collective_bytes != nullptr) {
+        *out_ar16_collective_bytes = collective_bytes;
+    }
+
+    /* Step 5: Device Phase-1 Tree Walk (kSharedGumbel / kBlockVerify / kOtFork) -> 32 B/slot */
+    uint16_t subtree_sz[kMaxWireTreeNodes]{};
+    if (mode == SpecVerifyMode::kBlockVerify) {
+        for (int i = static_cast<int>(W) - 1; i >= 0; --i) {
+            subtree_sz[i] = static_cast<uint16_t>(subtree_sz[i] + 1u);
+            const int16_t p = tree_cmd.nodes[i].parent_idx;
+            if (p >= 0 && static_cast<uint16_t>(p) < W) {
+                subtree_sz[p] = static_cast<uint16_t>(subtree_sz[p] + subtree_sz[i]);
+            }
+        }
+    }
+
+    const uint32_t c_dom =
+        (mode == SpecVerifyMode::kBlockVerify) ? kDomainBlockU : kDomainUniform;
+
+    uint16_t cur_node  = 0u;
+    int32_t  bonus_tok = 0;
+    float    bonus_sc  = 0.0f;
+
+    while (true) {
+        uint16_t children[kMaxWireTreeNodes]{};
+        uint32_t n_ch = 0u;
+        for (uint16_t c = static_cast<uint16_t>(cur_node + 1u); c < W; ++c) {
+            if (tree_cmd.nodes[c].parent_idx == static_cast<int16_t>(cur_node)) {
+                children[n_ch++] = c;
+            }
+        }
+
+        if (mode == SpecVerifyMode::kSharedGumbel) {
+            const auto win = node_kept_win[cur_node];
+            int32_t matched = -1;
+            for (uint32_t j = 0u; j < n_ch; ++j) {
+                if (tree_cmd.nodes[children[j]].token_id == win.best_tok) {
+                    matched = static_cast<int32_t>(children[j]);
+                    break;
+                }
+            }
+            if (matched >= 0) {
+                cur_node = static_cast<uint16_t>(matched);
+                continue;
+            }
+            bonus_tok = win.best_tok;
+            bonus_sc  = win.best_gumbel;
+            break;
+        }
+
+        if (n_ch == 0u) {
+            const auto r_leaf = node_resid_win[cur_node];
+            if (r_leaf.best_tok >= 0) {
+                bonus_tok = r_leaf.best_tok;
+                bonus_sc  = r_leaf.best_gumbel;
+            } else {
+                bonus_tok = node_kept_win[cur_node].best_tok;
+                bonus_sc  = node_kept_win[cur_node].best_gumbel;
+            }
+            break;
+        }
+
+        if (mode == SpecVerifyMode::kBlockVerify && n_ch > 1u) {
+            std::sort(children, children + n_ch, [&](uint16_t a, uint16_t b) {
+                if (subtree_sz[a] != subtree_sz[b]) return subtree_sz[a] > subtree_sz[b];
+                return a < b;
+            });
+        }
+
+        const uint64_t seq_pos =
+            static_cast<uint64_t>(tree_cmd.base_pos) + tree_cmd.nodes[cur_node].depth;
+
+        double   rem            = 1.0;
+        int32_t  accepted_child = -1;
+        int32_t  last_pos_child = -1;
+        int32_t  tested_toks[kMaxWireTreeNodes]{};
+        uint32_t n_tested       = 0u;
+
+        for (uint32_t j = 0u; j < n_ch; ++j) {
+            const uint16_t c   = children[j];
+            const int32_t  tok = tree_cmd.nodes[c].token_id;
+            bool dup = false;
+            for (uint32_t k = 0u; k < n_tested; ++k) {
+                if (tested_toks[k] == tok) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            tested_toks[n_tested++] = tok;
+
+            const double pc = node_child_probs[cur_node][c];
+            if (pc <= 0.0) continue;
+            last_pos_child = static_cast<int32_t>(c);
+            if (rem <= 0.0) {
+                accepted_child = static_cast<int32_t>(c);
+                break;
+            }
+            const double alpha = std::clamp(pc / rem, 0.0, 1.0);
+            const double u_d   = host_philox4x32_uniform_f64(
+                s_seed, seq_pos, static_cast<uint32_t>(c), c_dom);
+            if (u_d < alpha) {
+                accepted_child = static_cast<int32_t>(c);
+                break;
+            }
+            rem = std::max(0.0, rem - pc);
+        }
+
+        if (accepted_child >= 0) {
+            cur_node = static_cast<uint16_t>(accepted_child);
+            continue;
+        }
+
+        const auto r_win = node_resid_win[cur_node];
+        if (rem <= 1e-7 && r_win.best_tok < 0 && last_pos_child >= 0) {
+            cur_node = static_cast<uint16_t>(last_pos_child);
+            continue;
+        }
+        if (r_win.best_tok >= 0) {
+            bonus_tok = r_win.best_tok;
+            bonus_sc  = r_win.best_gumbel;
+        } else {
+            bonus_tok = node_kept_win[cur_node].best_tok;
+            bonus_sc  = node_kept_win[cur_node].best_gumbel;
+        }
+        break;
+    }
+
+    uint16_t path[kMaxWireTreeNodes]{};
+    const uint32_t tau = tree_cmd.extract_root_to_leaf_path(cur_node, path);
+    uint32_t pmask = 0u;
+    for (uint32_t s = 0u; s < tau; ++s) pmask |= (1u << path[s]);
+
+    out_gpu_32b.accepted_leaf_idx  = cur_node;
+    out_gpu_32b.committed_count    = static_cast<uint16_t>(tau);
+    out_gpu_32b.accepted_path_mask = pmask;
+    out_gpu_32b.bonus_token_id     = bonus_tok;
+    out_gpu_32b.accepted_logprob   = bonus_sc;
+    out_gpu_32b.philox_step_used   = tree_cmd.philox_step;
+    out_gpu_32b.slot               = tree_cmd.slot;
+    out_gpu_32b.flags              = static_cast<uint32_t>(tree_cmd.verify_mode);
 }
 
 } // namespace s16::kernels

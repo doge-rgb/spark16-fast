@@ -419,13 +419,14 @@ void extract_tool_choice_opts(
     }
 }
 
-void populate_common_submit_opts(
+bool populate_common_submit_opts(
     uint64_t req_id,
     const JsonValue& body,
     const TiktokenTokenizer& tokenizer,
     const XtmlEncodedPrompt& encoded,
     uint32_t default_max_tokens,
-    s16_submit_opts_t& out_opts)
+    s16_submit_opts_t& out_opts,
+    std::string* out_err)
 {
     std::memset(&out_opts, 0, sizeof(out_opts));
     out_opts.request_id = req_id;
@@ -434,26 +435,146 @@ void populate_common_submit_opts(
         !cs->as_string().empty()) {
         out_opts.cache_salt_hash = Sha256::hash_u64(cs->as_string());
     }
-    if (const JsonValue* sd = body.find("seed"); sd && sd->is_number()) {
+    if (const JsonValue* sd = body.find("seed"); sd && !sd->is_null()) {
+        if (!sd->is_number()) {
+            if (out_err) *out_err = "Invalid 'seed': expected integer";
+            return false;
+        }
         out_opts.seed = sd->as_uint64(0ULL);
     }
 
     uint32_t max_toks = default_max_tokens;
     for (const char* k : {"max_completion_tokens", "max_output_tokens", "max_tokens"}) {
-        if (const JsonValue* mv = body.find(k); mv && mv->is_number()) {
-            const int64_t v = mv->as_int64();
-            if (v > 0) {
-                max_toks = static_cast<uint32_t>(v);
-                break;
+        if (const JsonValue* mv = body.find(k); mv && !mv->is_null()) {
+            if (!mv->is_number()) {
+                if (out_err) *out_err = std::string("Invalid '") + k + "': expected positive integer";
+                return false;
             }
+            const int64_t v = mv->as_int64();
+            if (v <= 0) {
+                if (out_err) *out_err = std::string("Invalid '") + k + "': must be > 0";
+                return false;
+            }
+            max_toks = static_cast<uint32_t>(v);
+            break;
         }
     }
-    out_opts.max_new_tokens    = max_toks;
-    out_opts.temperature       = static_cast<float>(body.get_or_null("temperature").as_double(0.0));
-    out_opts.top_p             = static_cast<float>(body.get_or_null("top_p").as_double(1.0));
-    out_opts.top_k             = static_cast<int32_t>(body.get_or_null("top_k").as_int64(-1));
-    out_opts.presence_penalty  = static_cast<float>(body.get_or_null("presence_penalty").as_double(0.0));
-    out_opts.frequency_penalty = static_cast<float>(body.get_or_null("frequency_penalty").as_double(0.0));
+    out_opts.max_new_tokens = max_toks;
+
+    /* Kimi K3.1 Pro generation_config.json & ops/kimi/deploy.sh defaults:
+     *   omitted temperature -> 1.0f, omitted top_p -> 0.95f (explicit temperature: 0 -> greedy). */
+    float temperature = 1.0f;
+    if (const JsonValue* tv = body.find("temperature"); tv && !tv->is_null()) {
+        if (!tv->is_number()) {
+            if (out_err) *out_err = "Invalid 'temperature': expected number >= 0";
+            return false;
+        }
+        const double td = tv->as_double();
+        if (!std::isfinite(td) || td < 0.0) {
+            if (out_err) *out_err = "Invalid 'temperature': must be finite and >= 0";
+            return false;
+        }
+        temperature = static_cast<float>(td);
+    }
+
+    float top_p = 0.95f;
+    if (const JsonValue* pv = body.find("top_p"); pv && !pv->is_null()) {
+        if (!pv->is_number()) {
+            if (out_err) *out_err = "Invalid 'top_p': expected number in (0, 1]";
+            return false;
+        }
+        const double pd = pv->as_double();
+        if (!std::isfinite(pd) || pd <= 0.0 || pd > 1.0) {
+            if (out_err) *out_err = "Invalid 'top_p': must be in (0, 1]";
+            return false;
+        }
+        top_p = static_cast<float>(pd);
+    }
+
+    int32_t top_k = -1;
+    if (const JsonValue* kv = body.find("top_k"); kv && !kv->is_null()) {
+        if (!kv->is_number()) {
+            if (out_err) *out_err = "Invalid 'top_k': expected integer >= -1";
+            return false;
+        }
+        const double kd = kv->as_double();
+        if (!std::isfinite(kd) || kd < -1.0 || kd > static_cast<double>(INT32_MAX) ||
+            std::floor(kd) != kd) {
+            if (out_err) *out_err = "Invalid 'top_k': must be an integer >= -1";
+            return false;
+        }
+        const int32_t ki = static_cast<int32_t>(kd);
+        top_k = (ki == 0) ? -1 : ki;
+    }
+
+    float presence_penalty = 0.0f;
+    if (const JsonValue* ppv = body.find("presence_penalty"); ppv && !ppv->is_null()) {
+        if (!ppv->is_number()) {
+            if (out_err) *out_err = "Invalid 'presence_penalty': expected number in [-2.0, 2.0]";
+            return false;
+        }
+        const double ppd = ppv->as_double();
+        if (!std::isfinite(ppd) || std::fabs(ppd) > 2.0) {
+            if (out_err) *out_err = "Invalid 'presence_penalty': must be in [-2.0, 2.0]";
+            return false;
+        }
+        presence_penalty = static_cast<float>(ppd);
+    }
+
+    float frequency_penalty = 0.0f;
+    if (const JsonValue* fpv = body.find("frequency_penalty"); fpv && !fpv->is_null()) {
+        if (!fpv->is_number()) {
+            if (out_err) *out_err = "Invalid 'frequency_penalty': expected number in [-2.0, 2.0]";
+            return false;
+        }
+        const double fpd = fpv->as_double();
+        if (!std::isfinite(fpd) || std::fabs(fpd) > 2.0) {
+            if (out_err) *out_err = "Invalid 'frequency_penalty': must be in [-2.0, 2.0]";
+            return false;
+        }
+        frequency_penalty = static_cast<float>(fpd);
+    }
+
+    uint8_t verify_mode = 0u; /* 0 = kGreedy, 1 = kSharedGumbel, 2 = kBlockVerify, 3 = kOtFork */
+    if (const JsonValue* vmv = body.find("verify_mode"); vmv && !vmv->is_null()) {
+        if (vmv->is_string()) {
+            const std::string& s = vmv->as_string();
+            if (s == "greedy")             verify_mode = 0u;
+            else if (s == "shared_gumbel") verify_mode = 1u;
+            else if (s == "block_verify")  verify_mode = 2u;
+            else if (s == "ot_fork")       verify_mode = 3u;
+            else {
+                if (out_err) *out_err = "Invalid 'verify_mode': unknown mode '" + s + "'";
+                return false;
+            }
+        } else if (vmv->is_number()) {
+            const int64_t vm = vmv->as_int64(-1);
+            if (vm < 0 || vm > 3) {
+                if (out_err) *out_err = "Invalid 'verify_mode': must be in 0..3";
+                return false;
+            }
+            verify_mode = static_cast<uint8_t>(vm);
+        } else {
+            if (out_err) *out_err = "Invalid 'verify_mode'";
+            return false;
+        }
+    }
+
+    /* Automatic lossless verify_mode promotion:
+     *   temperature == 0 or top_k == 1 -> kGreedy (0);
+     *   temperature > 0 and top_k != 1 -> upgrade kGreedy (0) to kSharedGumbel (1)! */
+    if (temperature <= 0.0f || top_k == 1) {
+        verify_mode = 0u;
+    } else if (verify_mode == 0u) {
+        verify_mode = 1u;
+    }
+
+    out_opts.temperature       = temperature;
+    out_opts.top_p             = top_p;
+    out_opts.top_k             = top_k;
+    out_opts.presence_penalty  = presence_penalty;
+    out_opts.frequency_penalty = frequency_penalty;
+    out_opts.verify_mode       = verify_mode;
 
     uint32_t rflags = S16_REQ_FLAG_SPEC_TREE;
     if (body.get_or_null("ignore_eos").as_bool(false)) {
@@ -493,6 +614,7 @@ void populate_common_submit_opts(
             }
         }
     }
+    return true;
 }
 
 } // namespace
@@ -788,16 +910,6 @@ void HttpServer::driver_thread_main() {
         for (auto& sub : pending) {
             if (!sub) continue;
 
-            if (!sub->grammar_schema_utf8.empty() &&
-                api_.set_request_grammar != nullptr &&
-                (engine_info_.capabilities & S16_CAP_JSON_GRAMMAR) != 0ULL) {
-                (void)api_.set_request_grammar(
-                    engine_,
-                    sub->request_id,
-                    sub->grammar_schema_utf8.data(),
-                    static_cast<uint32_t>(sub->grammar_schema_utf8.size()));
-            }
-
             /* Repoint pixels_or_bytes to owned PreparedImage buffers right before submit */
             for (size_t i = 0u; i < sub->image_refs.size() && i < sub->prepared_images.size(); ++i) {
                 sub->image_refs[i].pixels_or_bytes =
@@ -821,6 +933,22 @@ void HttpServer::driver_thread_main() {
                     sub->token_ids.data(),
                     static_cast<uint32_t>(sub->token_ids.size()),
                     &sub->opts);
+            }
+
+            /* Bind per-request JSON Schema grammar immediately AFTER slot allocation and BEFORE engine_step! */
+            if (st == S16_OK &&
+                !sub->grammar_schema_utf8.empty() &&
+                api_.set_request_grammar != nullptr &&
+                (engine_info_.capabilities & S16_CAP_JSON_GRAMMAR) != 0ULL) {
+                const s16_status_t gst = api_.set_request_grammar(
+                    engine_,
+                    sub->request_id,
+                    sub->grammar_schema_utf8.data(),
+                    static_cast<uint32_t>(sub->grammar_schema_utf8.size()));
+                if (gst != S16_OK) {
+                    if (api_.engine_cancel) (void)api_.engine_cancel(engine_, sub->request_id);
+                    st = gst;
+                }
             }
 
             if (st == S16_OK) {
@@ -1263,7 +1391,9 @@ bool HttpServer::handle_post_chat_completions(
         body.get_or_null("stream_options").get_or_null("include_usage").as_bool(false);
 
     s16_submit_opts_t sopts{};
-    populate_common_submit_opts(req_id, body, tokenizer_, encoded, 1024u, sopts);
+    if (!populate_common_submit_opts(req_id, body, tokenizer_, encoded, 1024u, sopts, &parse_err)) {
+        return send_json_error(client_fd, 400, "invalid_request_error", parse_err, keep_alive);
+    }
     if (!grammar_schema_str.empty()) {
         sopts.req_flags |= S16_REQ_FLAG_GRAMMAR_ACTIVE;
     }
@@ -1716,7 +1846,9 @@ bool HttpServer::handle_post_responses(
     const uint32_t prompt_toks = encoded.reported_prompt_tokens;
 
     s16_submit_opts_t sopts{};
-    populate_common_submit_opts(req_id, body, tokenizer_, encoded, 1024u, sopts);
+    if (!populate_common_submit_opts(req_id, body, tokenizer_, encoded, 1024u, sopts, &parse_err)) {
+        return send_json_error(client_fd, 400, "invalid_request_error", parse_err, keep_alive);
+    }
     if (!grammar_schema_str.empty()) {
         sopts.req_flags |= S16_REQ_FLAG_GRAMMAR_ACTIVE;
     }
@@ -2222,7 +2354,10 @@ bool HttpServer::handle_post_anthropic_messages(
     const uint32_t input_toks  = encoded.reported_prompt_tokens;
 
     s16_submit_opts_t sopts{};
-    populate_common_submit_opts(req_id, body, tokenizer_, encoded, 1024u, sopts);
+    if (!populate_common_submit_opts(req_id, body, tokenizer_, encoded, 1024u, sopts, &err)) {
+        return send_json_error(
+            client_fd, 400, "invalid_request_error", err, keep_alive, true);
+    }
 
     std::shared_ptr<PaceStreamHandle> stream;
     const s16_status_t sub_st =

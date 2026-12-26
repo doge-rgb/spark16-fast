@@ -169,6 +169,60 @@ struct alignas(128) MoonVit2dRopeAttnSmem {
 };
 static_assert(sizeof(MoonVit2dRopeAttnSmem) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
 
+/* 16-Way Vocab-Sharded GPU Fused Stochastic Sampling & Tree Verification Wire & SMEM:
+ *   - Fast Path (top_p >= 1.0 && top_k <= 0): 8 B/row ShardedGumbelWinner for 16x8 B PAIR_AG16.
+ *   - Nucleus / Top-K Path (0 < top_p < 1 || top_k > 0): 64 B/row ShardedNucleusAr16Summary
+ *     for 16-way AR16 dual-pivot threshold + kSharedGumbel / Point-Mass Residual Telescoping,
+ *     returning compact 32 B/slot GpuTreeVerifyOutcome to host (zero full-vocab AllGather!). */
+struct alignas(8) ShardedGumbelWinner {
+    float   best_gumbel; /* max_{v_loc} (penalized_logit / T - ln(-ln(U_philox))) */
+    int32_t best_tok;    /* winning global token ID in [0, V_global), or -1 if shard empty */
+};
+static_assert(sizeof(ShardedGumbelWinner) == 8, "ShardedGumbelWinner must be 8 B/row");
+
+struct alignas(64) ShardedNucleusAr16Summary {
+    float bins[16]; /* 64 B/row AR16 summary: 16-bin exp-mass / count histogram or child mass */
+};
+static_assert(sizeof(ShardedNucleusAr16Summary) == 64, "ShardedNucleusAr16Summary must be 64 B/row");
+
+struct alignas(32) GpuTreeVerifyOutcome {
+    uint16_t accepted_leaf_idx;  /*  0..2  : winning tree node index in 0..31 */
+    uint16_t committed_count;    /*  2..4  : accepted path length tau in 1..32 */
+    uint32_t accepted_path_mask; /*  4..8  : bitmask of accepted tree node indices */
+    int32_t  bonus_token_id;     /*  8..12 : sampled bonus token in 0..V_global-1 */
+    float    accepted_logprob;   /* 12..16 : target log-prob / score of bonus_token_id */
+    uint64_t philox_step_used;   /* 16..24 : deterministic philox_step verified */
+    int32_t  slot;               /* 24..28 : target request slot ID */
+    uint32_t flags;              /* 28..32 : mode & status bitmask */
+};
+static_assert(sizeof(GpuTreeVerifyOutcome) == 32, "GpuTreeVerifyOutcome must be 32 B/slot");
+
+struct alignas(128) ShardedGumbelMaxSmem {
+    int32_t  anc_toks[32];         /* 128 B */
+    float    warp_best_val[8];     /*  32 B */
+    int32_t  warp_best_tok[8];     /*  32 B */
+    uint32_t warp_any_allowed[8];  /*  32 B */
+    uint32_t any_allowed;
+};
+static_assert(sizeof(ShardedGumbelMaxSmem) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
+
+struct alignas(128) ShardedNucleusVerifySmem {
+    int32_t  anc_toks[32];         /* 128 B */
+    float    warp_max[8];          /*  32 B */
+    float    warp_sum[8];          /*  32 B */
+    float    bin_acc[16];          /*  64 B */
+    float    child_probs[32];      /* 128 B */
+    float    warp_best_sc[8];      /*  32 B */
+    int32_t  warp_best_id[8];      /*  32 B */
+    uint32_t warp_any_allowed[8];  /*  32 B */
+    uint32_t any_allowed;
+    float    row_max_logit;
+    float    row_sum_exp;
+    float    tau_threshold;
+    int32_t  max_tie_global_v;
+};
+static_assert(sizeof(ShardedNucleusVerifySmem) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
+
 /* ============================================================================
  * 2. Kernel SMEM Audit Descriptor & Launch / VMM / Graph Planners (Host + CUDA)
  * ============================================================================ */
@@ -356,6 +410,40 @@ void emulate_moe_router_topk16_lpt(
     uint32_t local_expert_begin,
     uint32_t num_local_experts,
     float routed_scaling_factor = S16_K31_ROUTED_SCALING_FACTOR);
+
+/* Host-emulated 16-Way Vocab-Sharded GPU Fused Stochastic Sampling & Tree Verification
+ * (Simulates 16 independent GPU vocab shards [W, V / 16] communicating ONLY 8 B/row
+ *  ShardedGumbelWinner PAIR_AG16 packets or 64 B/row ShardedNucleusAr16Summary AR16 packets,
+ *  with ZERO full-vocab AllGather, returning 32 B/slot GpuTreeVerifyOutcome!) */
+struct ShardedGpuSamplingParams {
+    float    frequency_penalty = 0.0f;
+    float    presence_penalty  = 0.0f;
+    int32_t  top_k             = -1;   /* <= 0 disables top_k */
+    int32_t  eos_token_id      = 0;    /* fail-closed dead-grammar fallback */
+    uint32_t world_size        = 16u;  /* 16-way sharded vocab across K2xK8 */
+};
+
+void emulate_16way_sharded_gpu_gumbel_max(
+    const WireTreeCmd& tree_cmd,
+    const float* full_raw_logits,            /* [W, V_global] partitioned across 16 shards */
+    uint32_t vocab_size,
+    const uint32_t* base_gen_counts,         /* optional [V_global] committed generated counts */
+    const uint32_t* per_node_grammar_bits,   /* optional [W, ceil(V_global / 32)] allowed mask */
+    const uint8_t* per_node_grammar_armed,   /* optional [W] 1 if grammar armed on node u */
+    const ShardedGpuSamplingParams& params,
+    GpuTreeVerifyOutcome& out_gpu_32b,
+    size_t* out_pair_ag16_bytes = nullptr);
+
+void emulate_16way_sharded_gpu_nucleus_tree_verify(
+    const WireTreeCmd& tree_cmd,
+    const float* full_raw_logits,            /* [W, V_global] partitioned across 16 shards */
+    uint32_t vocab_size,
+    const uint32_t* base_gen_counts,         /* optional [V_global] committed generated counts */
+    const uint32_t* per_node_grammar_bits,   /* optional [W, ceil(V_global / 32)] allowed mask */
+    const uint8_t* per_node_grammar_armed,   /* optional [W] 1 if grammar armed on node u */
+    const ShardedGpuSamplingParams& params,
+    GpuTreeVerifyOutcome& out_gpu_32b,
+    size_t* out_ar16_collective_bytes = nullptr);
 
 /* ============================================================================
  * 4. Native CUDA sm_121a Kernel & Runtime Launchers
@@ -695,6 +783,60 @@ cudaError_t launch_patch_merger_2x2_and_scatter(
     uint32_t grid_h,
     uint32_t grid_w,
     uint32_t vt_hidden,
+    cudaStream_t stream);
+
+/* 16-Way Vocab-Sharded GPU Fused Ancestor-Penalty + Grammar + Philox Gumbel-Max & Nucleus Tree Verify */
+cudaError_t launch_gpu_sharded_penalty_grammar_gumbel_max(
+    const float* d_local_logits,           /* [M, V_local] (10,240 cols/GPU on K3.1 Pro) */
+    const uint32_t* d_slot_gen_counts_loc, /* optional [num_slots, V_local] base counts */
+    const int32_t* d_row_slot_ids,         /* optional [M] slot index per row */
+    const int32_t* d_row_ancestor_tokens,  /* optional [M, 32] root->node draft ancestors */
+    const uint32_t* d_row_ancestor_lens,   /* optional [M] ancestor count per row */
+    const uint32_t* d_grammar_allowed_bits,/* optional [M, grammar_words_per_row] local bitmask */
+    const uint8_t* d_row_grammar_armed,    /* optional [M] 1 if grammar armed on row m */
+    const uint8_t* d_row_grammar_any_glob, /* optional [M] 0 triggers fail-closed EOS fallback */
+    const uint64_t* d_row_philox_seeds,    /* [M] */
+    const uint64_t* d_row_philox_steps,    /* [M] */
+    const uint64_t* d_row_seq_positions,   /* [M] base_pos + depth */
+    const float* d_row_temperatures,       /* [M] T > 0 */
+    const float* d_row_freq_penalties,     /* optional [M] */
+    const float* d_row_pres_penalties,     /* optional [M] */
+    ShardedGumbelWinner* d_out_winners,    /* [M] 8 B/row for 16x8 B PAIR_AG16 reduction */
+    uint32_t M,
+    uint32_t V_local,
+    uint32_t vocab_offset,
+    uint32_t grammar_words_per_row,
+    int32_t eos_token_id,
+    cudaStream_t stream);
+
+cudaError_t launch_gpu_sharded_nucleus_tree_verify(
+    const WireTreeCmd* d_tree_cmd,                   /* [1] device WireTreeCmd (W <= 32) */
+    const float* d_local_logits,                     /* [W, V_local] */
+    const uint32_t* d_base_gen_counts_loc,           /* optional [V_local] */
+    const uint32_t* d_grammar_allowed_bits,          /* optional [W, grammar_words_per_row] */
+    const uint8_t* d_node_grammar_armed,             /* optional [W] */
+    const uint8_t* d_node_grammar_any_glob,          /* optional [W] */
+    const float* d_pivot_lo,                         /* optional [W] current AR16 zoom lo */
+    const float* d_pivot_hi,                         /* optional [W] current AR16 zoom hi */
+    const float* d_global_tau_thresholds,            /* optional [W] resolved AR16 threshold tau */
+    const int32_t* d_global_max_tie_ids,             /* optional [W] tie-break global token ceiling */
+    const float* d_global_kept_sum_exp,              /* optional [W] reduced kept partition Z */
+    const float* d_global_child_probs,               /* optional [W, 32] AR16-reduced child probs */
+    const ShardedGumbelWinner* d_ag16_kept_winners,  /* optional [W, 16] kept Gumbel winners */
+    const ShardedGumbelWinner* d_ag16_resid_winners, /* optional [W, 16] non-child residual winners */
+    ShardedNucleusAr16Summary* d_out_ar16_summaries, /* [W] 64 B/row AR16 histogram/mass output */
+    ShardedGumbelWinner* d_out_local_kept_winners,   /* [W] 8 B/row local kept Gumbel winner */
+    ShardedGumbelWinner* d_out_local_resid_winners,  /* [W] 8 B/row local non-child winner */
+    GpuTreeVerifyOutcome* d_out_outcome_32b,         /* [1] 32 B/slot final tree verify outcome */
+    uint32_t num_nodes,
+    uint32_t V_local,
+    uint32_t vocab_offset,
+    uint32_t grammar_words_per_row,
+    int32_t top_k,
+    int32_t eos_token_id,
+    float frequency_penalty,
+    float presence_penalty,
+    uint32_t phase, /* 0 = local 64B/row summary & winners, 1 = device tree verify -> 32B outcome */
     cudaStream_t stream);
 
 #endif /* S16_CUDA_DEVICE_COMPILATION */

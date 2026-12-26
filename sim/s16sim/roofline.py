@@ -66,6 +66,9 @@ class DecodePrediction:
     sglang_matched_c_status: str
     speedup_vs_r6v4_anchor_x: float
     status: str
+    sampling_regime: str = "gpu_sharded_nucleus_top_p"
+    lm_head_verify_overhead_ms: float = 0.0
+    naive_cpu_ag16_avoided_ms: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -204,6 +207,10 @@ def predict_decode_step(
     override_accept_len: Optional[float] = None,
     workload: str = "general_thinking",
     kv_pool_tokens: int = 1_049_600,
+    temperature: float = 1.0,
+    top_p: float = 0.95,
+    top_k: int = -1,
+    naive_cpu_full_vocab_verify: bool = False,
     node: Gb10NodeSpec = GB10_NODE,
     fabric: K2K8FabricSpec = K2K8_FABRIC,
     model: KimiK31ModelSpec = KIMI_K31_MODEL,
@@ -221,7 +228,13 @@ def predict_decode_step(
     dense_mode = "mxfp8_opt_in_lossy" if dense_mxfp8 else "bf16_lossless_default"
 
     # 1. Per-node DRAM bytes streamed once per target step (decimal GB = 1e9 B, matching 245 GB/s)
-    dense_gb = 3.592 if dense_mxfp8 else 6.967
+    # Note on lm_head (10,240 local vocab rows x 7,168 x 2 B = 146.80 MB/GPU = 0.1468 GB/GPU -> 0.60 ms):
+    #   - 2-stage 4-bit Cauchy-Schwarz >99% vocab pruning (36.7 MB Q4 + <1% BF16 = 0.038 GB, saving 0.109 GB = 0.44 ms)
+    #     applies strictly when T == 0 (kGreedy) or narrow top_k <= 64!
+    #   - Under Kimi K3.1 Pro default T = 1.0, top_p = 0.95, all 10,240 local BF16 vocab rows stream (6.967 GB total).
+    is_cauchy_pruned = (temperature <= 0.0) or (0 < top_k <= 64)
+    base_dense_gb = 3.592 if dense_mxfp8 else 6.967
+    dense_gb = (base_dense_gb - (0.054 if dense_mxfp8 else 0.109)) if is_cauchy_pruned else base_dense_gb
     uniq_exp = _unique_local_experts_per_layer(slots_c, tree_width_w, model)
     single_exp_gb = model.single_expert_mxfp4_bytes / 1e9  # 0.017551 GB
     max_routed_gb = (56.0 * model.num_moe_layers * model.single_expert_mxfp4_bytes) / 1e9  # 90.42 GB
@@ -266,6 +279,37 @@ def predict_decode_step(
     raw_comm_ms = (93.0 * ar_est.latency_us + 48.0 * 14.0) / 1e3
     overlap_hidden_frac = 0.68 if m <= 32 else 0.84
     exposed_comm_ms = raw_comm_ms * (1.0 - overlap_hidden_frac) + (0.35 if tree_width_w > 1 else 0.20)
+
+    # 3b. Target Sampling & Speculative Tree Verification Cost (T == 0 vs T = 1.0, top_p = 0.95):
+    #   - Full-vocab PAIR_AG16 to host CPU (M * 163,840 * 4 B: e.g. 2.684 GB @ M=4096, 1.342 GB @ M=2048)
+    #     + host CPU softmax/top_p sort would cost > 300 ms/step at high M!
+    #   - Instead, spark16-fast runs 16-way vocab-sharded sm_121a GPU Fused Ancestor-Penalty + Grammar +
+    #     /T + top_p Dual-Pivot Threshold + Philox kSharedGumbel/Point-Mass Tree Verification (+0.4..1.8 ms
+    #     for M <= 2048, 64 B/row scalar/histogram AR16, returning 32 B/slot TreeVerifyOutcome to host).
+    full_vocab_f32_bytes = m * model.vocab_size * 4
+    naive_ag16_ms = predict_pair_ag16(full_vocab_f32_bytes, fabric=fabric).latency_us / 1e3
+    naive_host_scan_ms = (full_vocab_f32_bytes / 12.5e9) * 1e3  # Host Cortex-X925 softmax + radix top_p scan
+    naive_cpu_total_ms = naive_ag16_ms + naive_host_scan_ms
+
+    if temperature <= 0.0 or top_k == 1:
+        sampling_regime = "greedy_cauchy_schwarz_pruned"
+        verify_overhead_ms = 0.05 + 0.00015 * m
+    elif naive_cpu_full_vocab_verify:
+        sampling_regime = "naive_cpu_full_vocab_ag16"
+        verify_overhead_ms = naive_cpu_total_ms
+    elif top_p >= 1.0 and top_k <= 0:
+        # Fast path: unnormalized 16-way sharded Philox Gumbel-Max (8 B/row PAIR_AG16, zero exp()/softmax!)
+        sampling_regime = "gpu_sharded_gumbel_max_fast"
+        verify_overhead_ms = 0.18 + 0.00035 * m
+    else:
+        # Default T = 1.0, top_p = 0.95: 16-way sharded dual-pivot/histogram top_p threshold (64 B/row AR16)
+        sampling_regime = "gpu_sharded_nucleus_top_p"
+        verify_overhead_ms = 0.40 + (1.40 * min(float(m), 2048.0) / 2048.0) + (
+            0.0005 * max(0.0, float(m - 2048))
+        )
+
+    naive_avoided_ms = 0.0 if (temperature <= 0.0 or top_k == 1) else max(0.0, naive_cpu_total_ms - verify_overhead_ms)
+    exposed_comm_ms += verify_overhead_ms
 
     step_time_ms = core_exec_ms + exposed_comm_ms
 
@@ -319,6 +363,9 @@ def predict_decode_step(
         sglang_matched_c_status=matched_status,
         speedup_vs_r6v4_anchor_x=committed_tok_s / anchor_tps,
         status=BENCHMARK_STATUS_SPARK16_FAST,
+        sampling_regime=sampling_regime,
+        lm_head_verify_overhead_ms=verify_overhead_ms,
+        naive_cpu_ag16_avoided_ms=naive_avoided_ms,
     )
 
 

@@ -261,12 +261,30 @@ class TestSimPhysicsAndTopology(unittest.TestCase):
         self.assertTrue(any(not nv.fits_safe_envelope for _, nv in sweep))
 
     def test_roofline_sensitivity_and_thermal_rc(self) -> None:
-        # 1. C=1 M=1 lossless BF16 DRAM bandwidth physics ceiling
+        # 1. C=1 M=1 lossless BF16 DRAM bandwidth physics ceiling + T=0 vs T=1.0, top_p=0.95 delta
         c1_m1 = predict_decode_step(slots_c=1, tree_width_w=1)
         self.assertEqual(c1_m1.dense_precision, "bf16_lossless_default")
         self.assertEqual(c1_m1.status, BENCHMARK_STATUS_SPARK16_FAST)
-        self.assertTrue(36.3 <= c1_m1.step_time_ms <= 40.0)
-        self.assertTrue(25.0 <= c1_m1.committed_tok_s <= 27.5)
+        self.assertEqual(c1_m1.sampling_regime, "gpu_sharded_nucleus_top_p")
+        self.assertTrue(36.3 <= c1_m1.step_time_ms <= 40.5)
+        self.assertTrue(24.8 <= c1_m1.committed_tok_s <= 27.5)
+
+        c1_m1_greedy = predict_decode_step(slots_c=1, tree_width_w=1, temperature=0.0)
+        self.assertEqual(c1_m1_greedy.sampling_regime, "greedy_cauchy_schwarz_pruned")
+        self.assertLess(c1_m1_greedy.dense_bytes_gb, c1_m1.dense_bytes_gb)
+        self.assertLess(c1_m1_greedy.step_time_ms, c1_m1.step_time_ms)
+
+        c1_m1_gumbel_fast = predict_decode_step(slots_c=1, tree_width_w=1, temperature=1.0, top_p=1.0)
+        self.assertEqual(c1_m1_gumbel_fast.sampling_regime, "gpu_sharded_gumbel_max_fast")
+
+        # High-batch M=4096 (C=256, W=16): sharded sm_121a GPU verify saves >300 ms/step vs full-vocab host PAIR_AG16!
+        m4096_gpu = predict_decode_step(slots_c=256, tree_width_w=16, temperature=1.0, top_p=0.95)
+        m4096_cpu = predict_decode_step(
+            slots_c=256, tree_width_w=16, temperature=1.0, top_p=0.95, naive_cpu_full_vocab_verify=True
+        )
+        self.assertLessEqual(m4096_gpu.lm_head_verify_overhead_ms, 3.0)
+        self.assertGreater(m4096_cpu.lm_head_verify_overhead_ms, 300.0)
+        self.assertGreater(m4096_gpu.naive_cpu_ag16_avoided_ms, 300.0)
 
         # 2. C=1 Tree-DSpark W=24
         c1_w24 = predict_decode_step(slots_c=1, tree_width_w=24)
@@ -684,6 +702,16 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
         self.assertIn("response-cache / non-comparable", readme_txt)
         self.assertIn("cache_salt", readme_txt)
         self.assertIn("3.514", readme_txt)
+
+        roofline_txt = (REPO_ROOT / "docs" / "roofline-and-targets.md").read_text(encoding="utf-8")
+        self.assertIn("10,240", roofline_txt)
+        self.assertIn("2.68 GB", roofline_txt)
+        self.assertIn("300 ms/step", roofline_txt)
+        self.assertIn("0.9990", parity_txt)
+        self.assertIn("0.9995", parity_txt)
+        self.assertIn("0.15", parity_txt)
+        self.assertIn("99.0%", parity_txt)
+        self.assertIn("synthetic data solely to validate the comparison harness", parity_txt)
 
         idx_26 = readme_txt.index("2026-12-26")
         idx_25 = readme_txt.index("2026-12-25")
