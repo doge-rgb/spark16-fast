@@ -695,24 +695,28 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
         self.assertEqual(SGLANG_BASELINES_NEWEST_FIRST[1].profile_id, "R6v4")
         self.assertEqual(SGLANG_BASELINES_NEWEST_FIRST[-1].profile_id, "PP=15")
 
-        # 2. Verify README.md (concise bilingual) & roofline-and-targets.md newest-first ordering & required notes
+        # 2. Verify README.md (English) + README.zh-CN.md (Chinese) & roofline-and-targets.md ordering
         readme_txt = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        readme_zh_txt = (REPO_ROOT / "README.zh-CN.md").read_text(encoding="utf-8")
         parity_txt = (REPO_ROOT / "docs" / "parity-and-qualification.md").read_text(encoding="utf-8")
         roofline_txt = (REPO_ROOT / "docs" / "roofline-and-targets.md").read_text(encoding="utf-8")
         self.assertIn(PREDICTION_METHOD_LABEL, parity_txt)
         self.assertIn("host-compiled & unit/E2E tested on ARM64", parity_txt)
-        for txt in (readme_txt, parity_txt, roofline_txt):
+        for txt in (readme_txt, readme_zh_txt, parity_txt, roofline_txt):
             self.assertIn("CUDA", txt)
             self.assertIn("13.0.88", txt)
             self.assertIn("sm_121a", txt)
             self.assertNotIn("cubin uncompiled", txt)
-        self.assertIn("中文说明", readme_txt)
+        self.assertIn("README.zh-CN.md", readme_txt)
+        self.assertIn("README.md", readme_zh_txt)
         self.assertIn("SGLang", readme_txt)
+        self.assertIn("SGLang", readme_zh_txt)
         self.assertIn("cache_salt", readme_txt)
+        self.assertIn("cache_salt", readme_zh_txt)
         self.assertIn("Lossless `BF16` Dense + `MXFP4` Routed", roofline_txt)
         self.assertIn("2026-12-26 live measurements", roofline_txt)
 
-        for txt in (readme_txt, roofline_txt):
+        for txt in (readme_txt, readme_zh_txt, roofline_txt):
             self.assertIn("580.196.07", txt)
             self.assertIn("620.73.04", txt)
             self.assertIn("85018f0b8b8724ae033e283a58e4562b7b6e2584", txt)
