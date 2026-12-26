@@ -1,8 +1,16 @@
 # System & `sm_121a` Runtime Architecture (`spark16-fast`)
 
-This document specifies the end-to-end software, memory, kernel, and control-plane architecture of `spark16-fast` across 16 NVIDIA DGX Spark GB10 nodes (`spark-00 .. spark-15`). Live 16-Spark cluster benchmarks for `spark16-fast` are currently **`not measured (cluster powered off for cooling)`**; see [`roofline-and-targets.md`](roofline-and-targets.md) and [`proven-ops-lessons.md`](proven-ops-lessons.md) for measured silicon ceilings and historical guardrails.
+**2026-12-26 · Live qualification is underway** on 16 NVIDIA GB10 Spark nodes (`spark-00` through `spark-15`). The CUDA 13.0.88 `sm_121a` build passed the binary audit and GPU parity tests, including a real-weight layer 1 check at `M=1, 8, 24` on rank 0. [Qualification criteria](parity-and-qualification.md) distinguish that check from 93-layer SGLang parity, end-to-end quality and [matched serving measurements](roofline-and-targets.md).
+
+The live `part16` profile uses 16-way tensor parallelism for attention, eight expert groups and two ranks per expert. Each rank holds 112 half-experts with an intermediate width of 1,536. `C` denotes active slots, `W` counts tree nodes including the anchor, and `M` counts active rows in a forward pass. A prefill batch contains consecutive positions from one slot. A verification batch can contain trees of different widths across slots.
 
 ---
+
+## Bounded-pool serving options
+
+Default eight-way ownership distributes the MLA pages. The optional `--replicate-mla` mode stores all 24 layers per rank, computes the same sparse attention on six local heads and bypasses query gathering and context scattering. For a 131,072-token pool, the extra 21 layers cost 1.68 GiB per rank. Both modes use the same page mapping, causal tree mask, copy-on-write and accepted-path commit.
+
+When a latent down-projection shard ends on a 32-element boundary, the producer rounds to BF16 and encodes the same MXFP8 blocks before exchanging them. Each 224-element shard sends 224 E4M3 values and seven UE8M0 scale bytes. The receiver restores both planes in row order. Router logits retain FP32 precision. Unaligned shards and the separate sequence-parallel path retain the BF16 gather.
 
 ## 1. Two-Layer Process Architecture & Layout-Locked C ABI (`v1`)
 
@@ -30,19 +38,17 @@ flowchart LR
 ```
 
 ### 1.1 Symmetric Lockstep Replica Invariant
-- **Rank 0 (`spark-07`):** Sole HTTP/SSE ingress (`127.0.0.1:8199` default; external bind requires explicit `--allow-remote-bind`), request scheduler, Philox4x32 seed distributor, and `ThermalPaceState` coordinator.
-- **Worker Ranks `1..15`:** Launch with `--worker`, open **zero HTTP ports**, and execute deterministic lockstep transitions driven exclusively over the **100% wired 200GbE ConnectX-7 fabric** (zero management-LAN or Wi-Fi traffic).
-- **Zero-Traffic State Agreement:** Because all 16 ranks execute identical state transitions from each 24-byte `StepCmdHeader` (`"S16M"`), every rank independently computes identical:
-  1. Active request slot tables (`0 .. max_slots - 1`, up to `S16_MAX_SLOTS = 256`).
-  2. Physical 64-token KV page IDs via `LowestFreeBitmap::allocate_lowest()` ([`../include/s16_kv_state.hpp`](../include/s16_kv_state.hpp)) without broadcasting page lists over RoCEv2.
-  3. Canonical 24-bucket CUDA Graph row bucket `M in {1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 128, 192}`.
+- **Rank 0 (`spark-07`)** schedules requests, distributes Philox4x32 seeds and coordinates pacing. It serves HTTP and SSE on `127.0.0.1:8199` by default. External binding requires `--allow-remote-bind`.
+- **Workers on ranks `1..15`** launch with `--worker` and expose no HTTP ports. The wired fabric carries collective payloads. Measure management traffic separately from the four HCA counters on each node.
+- **Rank agreement** depends on each rank applying the same step header and payload. Ranks independently assign slots and 64-token KV pages using `LowestFreeBitmap` in [the KV state manager](../include/s16_kv_state.hpp). The ABI supports up to 256 slots. The qualification profile budgets 64.
+- **Segmented CUDA Graphs** require an eligible exact row bucket of at most 32 rows, slot 0 only, a short context, no vision rows and no probes. The runtime also supports uncaptured execution for prefill, long contexts and multi-slot verification.
 
 ### 1.2 Compile-Time C ABI Layout Locks
-All seven FFI structs in [`../include/s16_fast.h`](../include/s16_fast.h) enforce compile-time `static_assert` / `_Static_assert` byte sizes and 8-byte alignments across C11 and C++20:
+The public [C header](../include/s16_fast.h) checks the size and alignment of each ABI structure at compile time in C11 and C++20.
 
 | Struct Name | Exact Size | Alignment | Responsibility |
 | :--- | ---: | ---: | :--- |
-| `s16_init_cfg_t` | `128 B` | `8 B` | Rank/world geometry, `ep_size`, `.s16p` paths, UMA floor (`>= 6 GiB`), `2200 MHz` cap, `81.5 °C` VRM hold |
+| `s16_init_cfg_t` | `128 B` | `8 B` | Rank/world geometry, `ep_size`, checkpoint paths, UMA floor (`>= 8 GiB`), `2200 MHz` cap, `81.5 °C` VRM hold |
 | `s16_engine_info_t` | `128 B` | `8 B` | `S16_CAP_*` bitmask, `startup_digest`, `pack_digest`, `cache_namespace_id`, `model_id[48]` |
 | `s16_submit_opts_t` | `80 B` | `8 B` | `request_id`, `cache_salt_hash`, `seed`, `temperature`, `thinking_effort`, `verify_mode`, stop IDs |
 | `s16_step_token_t` | `40 B` | `8 B` | Emitted token ID, `S16_TOK_FLAG_IS_SPECIAL` provenance, `IN_THINK`, `draft_tree_size`, `accepted_in_step` |
@@ -54,45 +60,47 @@ All seven FFI structs in [`../include/s16_fast.h`](../include/s16_fast.h) enforc
 
 ## 2. Fail-Closed 4-Phase Startup & Wired Control Protocol
 
-Defined in [`../include/s16_ctrl_wire.hpp`](../include/s16_ctrl_wire.hpp), cluster initialization aborts before serving a single token if any rank disagrees on hardware, topology, or weight digests:
+The [control protocol](../include/s16_ctrl_wire.hpp) checks that the ranks agree on topology, model layout and runtime configuration before serving requests.
 
-1. **Phase 1 — Skew-Tolerant Wired TCP Bootstrap (`29500 + rank`):** Lower ranks dial higher ranks across the wired `198.18.*` switch/direct interfaces with a 180-second retry window so SSH launch skew never causes spurious failures.
-2. **Phase 2 — 4-HCA Lockless Thread-Domain QP Bringup:** Every node opens all 4 ConnectX-7 RoCEv2 HCAs (`sw_r0, sw_r1, dr_r0, dr_r1`), verifies `IBV_PORT_ACTIVE` @ `200000Mb/s` and `gid_attrs/types/3 == "RoCE v2"`, and transitions RC QPs to `RTS` (`IBV_MTU_1024`, `hop_limit = 1`, `traffic_class = 0`, `timeout = 10`).
-3. **Phase 3 — 32-Byte `DirectSlabMrInfo` Exchange:** Ranks exchange virtual base addresses, `rkey_sw[2]`, `rkey_dr[2]`, and `DirectSlabLayout::checksum_fnv1a32()` for the 3-slot coherent `HOST_NUMA` Direct-MR slab.
-4. **Phase 4 — 64-Byte `StartupAgreement` Verification & `agree_cluster_min_avail_ram()`:** Every rank compares `protocol_rev`, `abi_version`, `world_size`, `ep_size`, `active_ibv_mtu`, `flags` (including lossless BF16 vs opt-in `kStartupFlagMxfp8Dense`), `pack_digest`, `model_cfg_digest`, `runtime_env_digest`, and `topo_digest` (`0x2921d416edba08a4` for canonical Spark16), then takes the cluster-wide `min(MemAvailable)` vote to verify the `>= 4.5–8.0 GiB` UMA safety floor.
+1. **Bootstrap.** Lower ranks dial higher ranks across the configured wired interfaces, using port `29500 + rank` and a 180-second retry window.
+2. **Queue pairs.** Each rank uses four ConnectX-7 RoCEv2 HCAs, two per rail type. Verify active ports, the selected RoCEv2 GID and `IBV_MTU_1024` before moving reliable connected queue pairs to `RTS`.
+3. **Memory registration.** Ranks exchange 32-byte `DirectSlabMrInfo` records containing virtual base addresses, switch and direct remote keys, and the coherent slab layout checksum.
+4. **Agreement.** The 64-byte `StartupAgreement` records include the ABI and protocol revisions, parallelism, feature flags, MTU and digests. The minimum available memory across ranks governs admission with an `8 GiB` floor.
 
-### 2-Hop Wired RDMA Control Ring & `CoalescedTruncate`
-- **2-Hop Tree (`~2–4 µs`):** Rank 0 (`spark-07`, Island A `pos=7`) writes inline `"S16M"` commands (`<= 256 B` via ConnectX-7 BlueFlame MMIO) to its 7 Island-A switch peers and its 1:1 cross-island direct partner Rank 3 (`spark-11`, Island B `pos=7`), which relays to the 7 Island-B switch peers (`RdmaCtrlRingConfig`: `64 × 320 KiB = 20 MiB` ring, 48-credit window reset free on every data-plane collective via `note_collective_sync()`).
-- **Multi-Frame Prefill Bursts (`"S16B"`):** Long prompts fragment across up to `8` `CompactPrefillBurstHeader` frames (`4 B/tok`), avoiding kernel TCP socket stalls even on 128K+ prompt submissions.
-- **Coalesced Truncate (`CoalescedTruncateItem`, `24 B`):** Step `t`'s KV page truncation, winning speculative leaf `accepted_path_mask`, and Delta-Log KDA replay flags piggyback onto step `t+1`'s forward/draft header (`kStepFlagCoalescedTrunc`), eliminating a separate control wakeup per decode step.
+### Two-hop wired RDMA control ring
+- **Two-hop tree.** Rank 0 (`spark-07`) sends commands to seven switch peers and its direct partner, rank 3 (`spark-11`). That partner relays commands to the other seven peers. The ring has 64 frames of 320 KiB each.
+- **Prefill bursts.** Long prompts fragment across up to eight `CompactPrefillBurstHeader` frames with four payload bytes per token.
+- **Coalesced truncation.** A 24-byte `CoalescedTruncateItem` carries the accepted path, KV extent and KDA replay flags. These records can travel with the next forward or draft command.
 
 ---
 
 ## 3. GB10 (`sm_121a`) Silicon, UMA Memory & CPU Affinity Architecture
 
-### 3.1 Interleaved 20-Core Grace ARMv9.2-A Thread Pinning (`Gb10CpuAffinity`)
-GB10 organizes 20 ARMv9.2-A cores into two interleaved 10-core clusters (`Cortex-A725` @ `2.8 GHz` on logical CPUs `0..4, 10..14`; `Cortex-X925` @ `3.9 GHz` on logical CPUs `5..9, 15..19`):
-- **CPU `5` (`Cortex-X925`):** Switch-port (`sw_r0, sw_r1`) lockless `ibv_td` RDMA proxy thread.
-- **CPU `15` (`Cortex-X925`):** Cross-island direct-port (`dr_r0, dr_r1`) lockless `ibv_td` RDMA proxy thread.
-- **CPU `6` (`Cortex-X925`):** Rank-0 lockstep engine driver / control worker.
-- **CPUs `7..8` (`Cortex-X925`):** `O_DIRECT` / `io_uring` `.s16p` weight loader workers (`16` parallel SHA-256 verifier threads during cold boot).
-- **CPU `4` (`Cortex-A725`):** Thermal telemetry & adaptive idle-nap monitor (`50 ms` hot spin $\to$ `50 µs` light nap $\to$ `1,000 µs` deep nap after `2.0 s` idle).
+### 3.1 CPU affinity
 
-### 3.2 GB10 UMA Allocator Matrix (Avoiding the `3.5×` Tegra SMMU Uncached L2 Trap)
+The default `Gb10CpuAffinity` layout assigns the switch and direct proxy threads to Cortex-X925 CPUs 5 and 15. It reserves CPU 6 for the lockstep driver and CPU 4 for thermal work. Verify active thread placement separately when profiling host overhead.
 
-| Memory Pool | Per-Node Footprint | Mandatory Backing API | Measured GPU BW & Architectural Rationale |
+### 3.2 UMA planning estimates
+
+These figures describe an example configuration with 64 slots, a 16-node tree limit and 64 snapshot slots. Buffer sizes exclude allocator alignment. Actual memory use also depends on replicated tensors, mapped KV pages, activation workspace and collective payload limits. Check `MemAvailable` on each rank and maintain at least `8 GiB` throughout each workload.
+
+| Memory pool | Per-node estimate | Backing API | Basis |
 | :--- | ---: | :--- | :--- |
-| **Target Model Weights** | `90.88 GiB` | `cudaMalloc` / `cuMemCreate(DEVICE)` | **`1,524.4 GB/s` L2-hot / `248.0 GB/s` cold DRAM**. Streamed via `O_DIRECT` `64 MiB` double-buffers so Linux Page Cache is never polluted (`mmap`/`cudaHostRegister` throttles L2 to `295–438.6 GB/s`!). |
-| **16-Way Sharded `DSpark`** | `0.28 GiB` | `cudaMalloc` | Full 24 MiB L2 retention (`L2::evict_last` on `confidence_head` & `fc` tiles). |
-| **3-Slot Direct-MR RDMA Ring** | `<= 0.13 GiB` (`0.80 GiB` w/ scratch) | `cuMemCreate(HOST_NUMA)` + `cuMemSetAccess(HOST+DEV)` | Single coherent VA (`host_ptr == dev_ptr`) registered across all 4 `ibv_pd` domains (`LOCAL_WRITE \| REMOTE_WRITE`); read on GPU via L1-bypassing `__ldcv`. |
-| **8-Way `OwnerCache` KV Pool** | `5.08 GiB` (`1,049,600` tok) | Elastic 2 MiB `cuMemCreate(DEVICE)` VMM | Constant virtual base (`cuMemAddressReserve`) prevents 24-bucket CUDA Graph invalidation as physical 2 MiB slabs map/unmap. |
-| **69-Layer KDA + Delta Log** | `1.88 – 7.52 GiB` (`C=64..256`) | `cudaMalloc` | `26.785 MiB/slot` committed (`FP32 ssm_state` + `BF16 conv_state`) + `~3.25 MiB/slot` rank-1 verify delta log. |
-| **BF16 Radix KDA Snapshots** | `4.00 – 8.00 GiB` (`295..590` snaps) | `cudaMalloc` | `13.85 MiB/snapshot/node` co-snapshotted at 64-token `HybridRadixPrefixCache` boundaries. |
+| Target and draft weights | `90.87 + 0.29 GiB` | Device allocations | The [simulator](../sim/s16sim/uma_budget.py) assumes evenly sharded checkpoints. Replicated tensors can change the actual footprint. |
+| Direct-MR ring and scratch | `0.80 GiB` | `cuMemCreate(HOST_NUMA)` and device allocations | Planning allowance with a 2 MiB collective payload. The coherent region is registered across four protection domains. |
+| Eight-way `OwnerCache` | `5.08 GiB` at 1,049,600 tokens | Device VMM or fallback allocation | Three owned MLA layers and all 24 DSA key arrays per rank, with a planning allowance for metadata. |
+| Draft state | `0.322 GiB` | Device allocation | BF16 sliding-window K/V rings per slot and snapshot, plus pending rank-local fusion inputs. |
+| **69-Layer KDA + Delta Log** | `2.585 GiB` (`C=64, W=16`) | `cudaMalloc` | Calculated from `26.785 MiB/slot` committed state and `955,512 B` per reserved verification row. |
+| **Radix KDA snapshots** | `1.674 GiB` (64 snapshots) | `cudaMalloc` | Each `26.785 MiB` snapshot stores FP32 recurrent and BF16 convolution state at a 64-token `HybridRadixPrefixCache` boundary. |
 
-### 3.3 CUDA-Graph-Capturable `HOST_NUMA` GPU–CPU-Proxy–NIC Synchronization
+### 3.3 Collective synchronization
+
+The [GPU runner](../src/cuda_runtime/s16_gpu_model_runner.cu) submits the active row count to the fabric. The synchronous collective wrappers wait for the producing CUDA stream before handing off buffers. Additional gathers, routing reductions and cache exchanges depend on the operator and checkpoint layout. Count calls and transferred bytes at the fabric boundary for each mode.
+
+The following diagram describes the device-signaled proxy design. Its sequence counters are separate from host-side synchronization in the synchronous wrappers.
 
 > [!CAUTION]
-> **Silicon Hard-Reset Hazard:** GPU kernels on GB10 must **never** write ConnectX-7 MMIO UAR doorbells directly inside captured CUDA Graphs. Direct GPU UAR writes trigger Tegra PCIe/SMMU credit deadlocks and hard node power resets.
+> Let the CPU proxy issue ConnectX-7 MMIO doorbells. GPU kernels must never write UAR doorbells directly on this platform.
 
 ```mermaid
 sequenceDiagram
@@ -106,14 +114,21 @@ sequenceDiagram
     Proxy->>NIC: "Single doorbell: WR#1 RDMA_WRITE(payload) + WR#2 RDMA_WRITE(INLINE 8B seq)"
     NIC->>GPU_RX: "PCIe posted-write ordered: payload visible before peer_rx_flag == seq"
     GPU_RX->>GPU_RX: "Leader warp polls ld.acquire.sys.global.u64 (5.0s globaltimer fault latch)"
-    GPU_RX->>GPU_RX: "Helper warps issue prefetch.global.L2 on next layer weights (1,375 GB/s)"
+    GPU_RX->>GPU_RX: "Helper warps prefetch next-layer weights"
     GPU_RX->>GPU_RX: "Unpack via __ldcv (L1 bypass) + canonical 0-ULP FP32 tree sum + PDL launch"
 ```
 
 ### 3.4 `sm_121a` Kernel Design Rules (`48` SMs, `<= 101,376 B` SMEM)
-1. **Strict `sm_121a` ISA Targeting:** Compiled with `-gencode arch=compute_121a,code=sm_121a -Xptxas=-v,--warn-on-spills`. Uses warp-level `mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0` and `m16n8k16.row.col.f32.bf16.bf16.f32`. Zero datacenter `sm_100a` `tcgen05` or `TMEM` instructions exist.
-2. **Hard `99.0 KiB` (`101,376 B`) Shared-Memory Limit:** Every kernel shared-memory allocation enforces `static_assert(sizeof(SmemStorage) <= 101376)`. Persistent grids quantize to multiples of `48` SMs (`48, 96, 144, 192` CTAs).
-3. **L2 Residency Partitioning & 2-Stage Certified LM Head:** Streamed MXFP4 routed experts (`17.55 MB` each) load with `L2::evict_first`, while router gates, norms, shared experts, and `DSpark` heads use `L2::evict_last`. Vocabulary projection (`V = 163,840`, `10,240` rows/rank) uses a 2-stage 4-bit Cauchy-Schwarz upper-bound filter pruning `>99%` of rows with **0-ULP exact** argmax/Gumbel fidelity.
+1. **Instruction set.** Compile for `compute_121a` and `sm_121a`. The kernels use warp-level `m16n8k32` block-scaled MXFP8 × MXFP4 and `m16n8k16` BF16 operations. The audit rejects `tcgen05` and `TMEM` instructions.
+2. **Resources.** Keep shared memory at or below `101,376 B` per block and inspect compiler output for register spills.
+3. **Vocabulary projection.** Rank `r` owns rows `[10240*r, 10240*(r+1))` of the 163,840-token vocabulary. The diagnostic path can also evaluate a certified argmax bound. Measure actual projection cost and survivors for the workload.
+
+### 3.5 Batched layer execution
+
+- **KDA** processes each row’s four causal convolution taps using the slot’s committed history and the row’s ancestors. Linear prefill keeps one FP32 state row per warp in registers across all prompt positions. Tree verification reads the packed row and slot metadata. On a fork the warp replays the new parent’s path. The selected root-to-leaf path commits FP32 recurrent operands and BF16 convolution inputs. The `B_T=64` WY implementation serves as a comparison path.
+- **Sparse MLA and DSA** use the same row metadata to select visible positions. Short contexts can bypass index selection. Longer contexts score candidate keys and select the top 2,048 with a full-width radix cutoff.
+- **Latent MoE** routes 16 experts per row and combines the 3,584-dimensional routed contributions before normalization and up-projection. The shared experts have a separate CUDA stream. The `SP=16, EP=16` prefill branch requires unsplit experts and is ineligible for this `EP=8, MoE-TP=2` layout.
+- **Attention residuals** move each completed block into the frozen bank and clear its running prefix. DSpark captures the prefix at target layers 76, 80, 84, 88 and 92 before any reset. See [operator equations](kimi-k31-math.md).
 
 ---
 
@@ -124,25 +139,24 @@ stateDiagram-v2
     [*] --> FREE
     FREE --> QUEUED: "s16_engine_submit / s16_engine_submit_multimodal"
     QUEUED --> RADIX_RESUME: "HybridRadixPrefixCache hit (MLA COW pages + KDA snapshot)"
-    QUEUED --> PREFILL_SP16: "Cold prompt (SP=16 + EP=16 chunked + ThermalPaceState)"
+    QUEUED --> PREFILL: "Cold prompt with chunked prefill"
     RADIX_RESUME --> ACTIVE_DECODE: ">=1 uncached suffix token forward"
-    PREFILL_SP16 --> ACTIVE_DECODE: "All chunks prefilled"
-    ACTIVE_DECODE --> ACTIVE_DECODE: "Tree-DSpark draft -> W<=32 verify -> Delta-Log KDA replay"
-    ACTIVE_DECODE --> PARKED_RADIX: "EOS / max_tokens (co-snapshots OwnerCache + BF16 KDA)"
+    PREFILL --> ACTIVE_DECODE: "All chunks prefilled"
+    ACTIVE_DECODE --> ACTIVE_DECODE: "Draft, verify packed rows, commit accepted path"
+    ACTIVE_DECODE --> PARKED_RADIX: "Eligible 64-token boundary with matched KV and KDA"
     ACTIVE_DECODE --> CANCELLED: "s16_engine_cancel (retains completed 64-tok checkpoints)"
     PARKED_RADIX --> FREE: "LRU leaf eviction releases BOTH MLA & KDA COW refs"
     CANCELLED --> FREE
 ```
 
 ### Critical Hybrid Prefix-Cache Invariants ([`../include/s16_kv_state.hpp`](../include/s16_kv_state.hpp))
-- **No Orphan MLA Reuse:** Because Kimi K3.1 Pro interleaves **69 recurrent KDA layers** with **24 Sparse-MLA + DSA layers**, resuming cached MLA KV pages without restoring the exact 69-layer FP32 `ssm_state` + BF16 `conv_state` at that token boundary corrupts all downstream representations. `HybridRadixPrefixCache::match_longest_valid_prefix()` **only** matches 64-token block nodes holding **both** valid COW `OwnerCache` page IDs and a valid `kda_snapshot_id`, and always leaves `>= 1` uncached suffix token so the target pass emits fresh next-token logits.
-- **Multi-Tenant Isolation Requirement:** Cache lookups incorporate `(namespace_id, cache_salt_hash)`. Multi-tenant deployments **must** isolate tenants via per-tenant `cache_salt` or `S16_REQ_FLAG_NO_PREFIX_CACHE` (`--no-prefix-cache`).
+- **Matched state.** A cache hit needs valid MLA pages and the corresponding recurrent and convolution state at the same token boundary. The GPU stores FP32 recurrent state and BF16 convolution history without requantization. When drafting is enabled, restore the corresponding DSpark ring as well. `HybridRadixPrefixCache::match_longest_valid_prefix()` leaves at least one uncached suffix token to compute fresh logits.
+- **Tenant isolation.** Cache lookups incorporate `namespace_id` and `cache_salt_hash`. Use a unique `cache_salt` per tenant or disable prefix sharing with `--no-prefix-cache`.
 
 ---
 
-## 5. `.s16p` (`S16PACK1`) Immutable Pre-Sharded Weight Format
+## 5. Read-only checkpoint binding
 
-Defined in [`../include/s16_pack.h`](../include/s16_pack.h), offline conversion (`pack/pack_kimi_k31.py`, `pack/pack_dspark.py`) pre-shards all `497,340` target tensors and `65` `DSpark` tensors into per-rank files (`rank00.s16p .. rank15.s16p`):
-- **`128`-byte `S16PackHeader` (`"S16PACK1"`):** Encodes `(world_size, rank, ep_size, ep_rank, moe_tp_size, moe_tp_rank)`, master checkpoint SHA-256, and cross-rank `layout_digest`.
-- **`256`-byte `S16TensorEntry` Directory:** Stores per-tensor local/global shapes, `s16_dtype_t` (including `S16_DTYPE_UE8M0_SFATOM` `SfAtom32x4` pre-swizzled scales and `S16_DTYPE_SCALE_HYBRID` lossless 1b/2b scale streams), 256-byte TMA-aligned file offsets, and 32-byte per-tensor SHA-256 digests.
-- **64 KiB `O_DIRECT` Data Slab:** Loaded at `~13.0 GB/s/node` (`~208 GB/s` cluster aggregate) through double-buffered `64 MiB` `O_DIRECT` windows directly into `cudaMalloc` with 16-core parallel SHA-256 verification (`~7–9 s` cold boot per rank, zero Linux Page Cache bloat, and zero temporary staging on `spark-00:/`).
+The [part16 loader](../src/pack/part16_safetensors_loader.cpp) reads the target and the separate 62-tensor DSpark checkpoint without modifying the source files. For global expert `e` and rank `r`, ownership requires `e / 112 == r / 2` with integer division. The rank stores half `r % 2`. Each rank selects six valid KDA heads, including from padded `A_log` tensors. See [the runbook](running-spark16.md) for paths, versions and launch arguments.
+
+The optional offline [`.s16p` format](../include/s16_pack.h) uses a 128-byte `S16PackHeader` and 256-byte tensor entries with offsets and digests. The live `part16` profile loads its existing shards directly.

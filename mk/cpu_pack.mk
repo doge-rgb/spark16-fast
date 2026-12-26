@@ -5,6 +5,7 @@ S16_CPU_PACK_SRCS := \
     src/cpu_ref/kda_mla_moe_ref.cpp \
     src/cpu_ref/spec_dspark_vision_runner.cpp \
     src/pack/pack_vmm_loader.cpp \
+    src/pack/part16_safetensors_loader.cpp \
     src/pack/synthetic_pack_gen.cpp
 
 S16_CPU_PACK_HDRS := $(PUBLIC_HEADERS) include/s16_pack_loader.hpp

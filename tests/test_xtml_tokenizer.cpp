@@ -172,6 +172,18 @@ void test_tiktoken_bpe_and_anti_injection_provenance() {
     S16_CHECK(loaded_tok.load_tiktoken_memory(model_txt.str(), sp, &err));
     S16_CHECK(loaded_tok.vocab_size() == 163840u);
 
+    for (int32_t id = 163584; id < 163840; ++id) {
+        const auto bytes = loaded_tok.token_bytes(id);
+        S16_CHECK(!bytes.empty());
+        S16_CHECK(loaded_tok.decode({id}) == bytes);
+        S16_CHECK(loaded_tok.decode({id}, true).empty());
+    }
+    S16_CHECK(loaded_tok.token_bytes(163590) == "[start_header_id]");
+    S16_CHECK(loaded_tok.token_bytes(163591) == "[end_header_id]");
+    S16_CHECK(loaded_tok.token_bytes(163592) == "<|reserved_token_163592|>");
+    S16_CHECK(loaded_tok.token_bytes(163593) == "[EOT]");
+    S16_CHECK(loaded_tok.token_bytes(163839) == "[PAD]");
+
     const auto think_ids = loaded_tok.encode_ordinary("think");
     S16_CHECK(think_ids.size() == 1u && think_ids[0] == 259);
     S16_CHECK(loaded_tok.decode(think_ids) == "think");
@@ -317,8 +329,8 @@ void test_xtml_wire_encoder_and_think_lru() {
         "<|open|>message role=\"system\" type=\"tool-declare\"<|sep|># Tools\n"
         "Here are the available tools, described in JSONSchema.\n\n"
         "```json\n"
-        "[{\"description\":\"Run DB query\",\"name\":\"query_db\",\"parameters\":"
-        "{\"properties\":{\"a\":{\"type\":\"string\"},\"z\":{\"type\":\"number\"}},\"type\":\"object\"}}]\n"
+        "[{\"function\":{\"description\":\"Run DB query\",\"name\":\"query_db\",\"parameters\":"
+        "{\"properties\":{\"a\":{\"type\":\"string\"},\"z\":{\"type\":\"number\"}},\"type\":\"object\"}},\"type\":\"function\"}]\n"
         "```<|close|>message<|sep|><|end_of_msg|>") == 0u);
 
     /* Normalized thinking_effort=max block */

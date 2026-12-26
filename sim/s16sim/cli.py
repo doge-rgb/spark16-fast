@@ -93,7 +93,8 @@ def _cmd_uma(args: argparse.Namespace) -> int:
         )
         return 0
 
-    print(f"=== spark16-fast Per-Node 128 GB UMA Memory Budget [{BENCHMARK_STATUS_SPARK16_FAST}] ===")
+    print("=== spark16-fast per-node UMA planning estimate ===")
+    print("Weight sharding and workspace are estimates. Check live MemAvailable before deployment.")
     print(f"Target Checkpoint : {TARGET_PROVENANCE}")
     print(f"Draft Checkpoint  : {DSPARK_PROVENANCE}")
     print(f"Target Weights    : {rep.target_weights_gib:6.2f} GiB / node")
@@ -113,10 +114,13 @@ def _cmd_uma(args: argparse.Namespace) -> int:
     )
     print(
         f"Radix KDA Snaps   : {rep.radix_snapshots_gib:6.2f} GiB / node "
-        f"({cfg.radix_kda_snapshots} x {rep.radix_snapshot_mib_each:.2f} MiB BF16)"
+        f"({cfg.radix_kda_snapshots} x {rep.radix_snapshot_mib_each:.2f} MiB)"
     )
     print(
-        f"Peak Resident     : {rep.total_resident_gib:6.2f} GiB / node "
+        f"DSpark State      : {rep.dspark_state_gib:6.2f} GiB / node (KV rings and pending FC inputs)"
+    )
+    print(
+        f"Projected Resident: {rep.total_resident_gib:6.2f} GiB / node "
         f"(MemAvailable left: {rep.remaining_mem_available_gib:.2f} GiB -> "
         f"{'FITS SAFE ENVELOPE' if rep.fits_safe_envelope else rep.oom_reason})"
     )
@@ -126,8 +130,8 @@ def _cmd_uma(args: argparse.Namespace) -> int:
     for dl, nv in sweep:
         print(
             f"{dl.config.max_slots:7d} | {dl.mean_kv_tokens_per_slot:12,d} | "
-            f"{dl.total_resident_gib:11.2f} GiB | {'PASS' if dl.fits_safe_envelope else 'OOM':>8} | "
-            f"{nv.total_resident_gib:11.2f} GiB | {'PASS' if nv.fits_safe_envelope else 'OOM':>11}"
+            f"{dl.total_resident_gib:11.2f} GiB | {'PASS' if dl.fits_safe_envelope else 'UNSAFE':>8} | "
+            f"{nv.total_resident_gib:11.2f} GiB | {'PASS' if nv.fits_safe_envelope else 'UNSAFE':>11}"
         )
     return 0
 
@@ -440,7 +444,7 @@ def _cmd_summary(args: argparse.Namespace) -> int:
     print(f"  - 65K Cold SP=16+EP=16 Prefill   : {cold65k.throughput_tok_s:7.0f} tok/s ({cold65k.total_ttft_s:.2f} s, {cold65k.rdma_volume_gb:.1f} GB RDMA) -> {cold65k.speedup_vs_r6v2_x:.2f}x vs R6v2 ({cold65k.rdma_reduction_vs_r6v2_x:.0f}x less RDMA)")
     print(f"  - 65K Warm Radix+KDA Suffix TTFT : {warm65k.total_ttft_ms:7.1f} ms (>=1 new tok) -> {warm65k.comparable_speedup_vs_r6v2_x:.1f}x vs R6v2 (527 ms) [<5 ms T=0 replay is response-cache / non-comparable]")
     print(f"  - 1M VRM-Paced Cold Prefill      : {therm1m.elapsed_time_s:7.1f} s ({therm1m.elapsed_time_s/60.0:.2f} min), peak acpitz={therm1m.peak_vrm_acpitz_c:.2f} C <= 81.5 C (vs R6v4 failed @ 112.6K)")
-    print(f"  - UMA @ C=256 (Delta-Log KDA)    : {uma256.total_resident_gib:7.2f} GiB / node (leaves {uma256.remaining_mem_available_gib:.2f} GiB MemAvailable >= 5.25 GiB floor)")
+    print(f"  - UMA @ C=256 (Delta-Log KDA)    : {uma256.total_resident_gib:7.2f} GiB / node (leaves {uma256.remaining_mem_available_gib:.2f} GiB estimated free, {uma256.config.uma_safe_floor_gib:g} GiB floor, {'PASS' if uma256.fits_safe_envelope else 'UNSAFE'})")
     return 0
 
 
@@ -459,7 +463,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_uma.add_argument("--slots", type=int, default=256)
     p_uma.add_argument("--tree-width", type=int, default=32)
     p_uma.add_argument("--kv-tokens", type=int, default=1_049_600)
-    p_uma.add_argument("--snapshots", type=int, default=295)
+    p_uma.add_argument("--snapshots", type=int, default=UmaBudgetConfig.radix_kda_snapshots)
     p_uma.add_argument("--dense-mxfp8", action="store_true")
     p_uma.add_argument("--json", action="store_true")
 

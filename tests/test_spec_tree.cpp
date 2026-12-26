@@ -97,6 +97,66 @@ void test_baker_skeleton_sam_and_4gram_pld() {
     S16_CHECK(p_conf[0] > p_conf[3]);
 }
 
+void test_dspark_ragged_batches() {
+    using namespace s16;
+    for (uint32_t n : {1u, 4u, 8u, 16u, 32u, 64u}) {
+        std::vector<WireDsparkDraft> drafts;
+        std::vector<uint32_t> labels;
+        std::vector<std::vector<DraftCandidateBranch>> branches(n);
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t slot = (i * 13u + 5u) % 64u;
+            const uint32_t depth = 1u + i % 7u;
+            drafts.push_back({slot, static_cast<int32_t>(31u + i), static_cast<int32_t>(100u + i), depth});
+            for (uint32_t j = 0; j < depth; ++j) labels.push_back(slot * 16u + j);
+        }
+        auto predict = [](uint32_t label, int32_t previous) {
+            const int32_t token = static_cast<int32_t>((label + 3u * static_cast<uint32_t>(previous)) % 983u);
+            return DsparkCandidates{token, token + 1, 0.7f, 0.2f, 0.8f};
+        };
+        uint32_t depth_calls = 0u;
+        auto evaluate = [&](const DsparkTransition* input, uint32_t rows, DsparkCandidates* output) {
+            uint32_t expected = 0;
+            for (const auto& d : drafts) {
+                if (d.depth > depth_calls) expected += depth_calls && depth_calls < 3u ? 2u : 1u;
+            }
+            S16_CHECK(rows == expected);
+            for (uint32_t r = 0; r < rows; ++r) {
+                S16_CHECK(input[r].row < labels.size());
+                const uint32_t label = labels[input[r].row];
+                S16_CHECK(label % 16u == depth_calls);
+                output[r] = predict(label, input[r].previous);
+            }
+            ++depth_calls;
+            return true;
+        };
+        S16_CHECK(dspark_batch_rollout(drafts.data(), n, branches.data(), evaluate));
+        S16_CHECK(depth_calls == std::min(7u, n));
+        for (uint32_t i = 0; i < n; ++i) {
+            const auto& d = drafts[i];
+            S16_CHECK(branches[i].size() == (d.depth == 1u ? 2u : 3u));
+            for (uint32_t fork = 0; fork < branches[i].size(); ++fork) {
+                const auto& b = branches[i][fork];
+                const uint32_t length = fork == 0u ? d.depth : std::min(d.depth, fork == 1u ? 3u : 2u);
+                S16_CHECK(b.tokens.size() == length && b.probs.size() == length && b.confidences.size() == length);
+                int32_t prev = d.anchor_token;
+                for (uint32_t j = 0; j < length; ++j) {
+                    const auto p = predict(d.slot * 16u + j, prev);
+                    const bool use_second = (fork == 1u && j == 0u) || (fork == 2u && j == 1u);
+                    prev = use_second ? p.second : p.first;
+                    S16_CHECK(b.tokens[j] == prev);
+                    S16_CHECK(b.probs[j] == (use_second ? p.p1 : p.p0));
+                    const float scale = fork == 1u ? 0.65f : (fork == 2u && j == 1u ? 0.7f : 1.0f);
+                    S16_CHECK(b.confidences[j] == p.confidence * scale);
+                }
+            }
+        }
+        drafts[0].depth = 0u;
+        S16_CHECK(!dspark_batch_rollout(drafts.data(), n, branches.data(), evaluate));
+        drafts[0].depth = S16_DSPARK_BLOCK_SIZE + 1u;
+        S16_CHECK(!dspark_batch_rollout(drafts.data(), n, branches.data(), evaluate));
+    }
+}
+
 void test_dspark_1rank_vs_16rank_rollout_and_tree_verify() {
     using namespace s16;
 
@@ -115,11 +175,56 @@ void test_dspark_1rank_vs_16rank_rollout_and_tree_verify() {
     uint64_t seq1 = 1ULL;
     std::vector<DraftCandidateBranch> branches_1rank;
     DSparkTreePlanner::run_dspark_sharded_rollout(
-        cfg, w1.dspark, w1.lm_head_vocab_shard.data(),
+        cfg, w1.dspark, w1.embed_vocab_shard.data(), w1.lm_head_vocab_shard.data(),
         0u, 1u, nullptr, seq1,
         25, 16, taps.data(), 5u, branches_1rank);
     S16_CHECK(branches_1rank.size() >= 2u);
     S16_CHECK(branches_1rank[0].tokens.size() == 5u);
+
+    // Zero the LM head so row zero can only select a nonzero token via
+    // the Markov transition from the anchor. Change only the anchor ID.
+    {
+        auto forced = w1.dspark;
+        const auto zero = bf16_t::from_float(0.0f);
+        const uint32_t rank = cfg.dspark_markov_rank;
+        std::fill(forced.markov_w1_vocab.begin(), forced.markov_w1_vocab.end(), zero);
+        std::fill(forced.markov_w2_vocab.begin(), forced.markov_w2_vocab.end(), zero);
+        std::vector<bf16_t> blank_head(w1.lm_head_vocab_shard.size(), zero);
+        for (uint32_t i = 0u; i < 2u; ++i) {
+            forced.markov_w1_vocab[(25u + i) * rank + i] = bf16_t::from_float(2.0f);
+            forced.markov_w2_vocab[(39u + i) * rank + i] = bf16_t::from_float(4.0f);
+        }
+        for (int32_t i = 0; i < 2; ++i) {
+            std::vector<DraftCandidateBranch> branches;
+            DSparkTreePlanner::run_dspark_sharded_rollout(
+                cfg, forced, w1.embed_vocab_shard.data(), blank_head.data(), 0u, 1u, nullptr, seq1,
+                25 + i, 16, taps.data(), 1u, branches);
+            S16_CHECK(!branches.empty() && branches[0].tokens[0] == 39 + i);
+        }
+    }
+
+    // A layer-free projection isolates the two shared embedding rows.
+    {
+        auto probe = cfg;
+        probe.dspark_num_layers = 0u;
+        auto shard = w1.dspark;
+        const auto zero = bf16_t::from_float(0.0f);
+        const auto one = bf16_t::from_float(1.0f);
+        std::fill(shard.markov_w2_vocab.begin(), shard.markov_w2_vocab.end(), zero);
+        std::fill(shard.final_norm.begin(), shard.final_norm.end(), one);
+        std::vector<bf16_t> emb(w1.embed_vocab_shard.size(), zero);
+        std::vector<bf16_t> head(w1.lm_head_vocab_shard.size(), zero);
+        emb[25u * cfg.hidden_size] = one;
+        emb[static_cast<size_t>(cfg.pad_token_id) * cfg.hidden_size + 1u] = one;
+        head[51u * cfg.hidden_size] = one;
+        head[52u * cfg.hidden_size + 1u] = one;
+        std::vector<DraftCandidateBranch> branches;
+        DSparkTreePlanner::run_dspark_sharded_rollout(
+            probe, shard, emb.data(), head.data(), 0u, 1u, nullptr, seq1,
+            25, 16, taps.data(), 3u, branches);
+        const std::vector<int32_t> expected{51, 52, 52};
+        S16_CHECK(!branches.empty() && branches.front().tokens == expected);
+    }
 
     /* 16-Rank sharded DSpark rollout over SimulatedK2K8Fabric */
     auto hub = create_simulated_k2k8_hub(16u);
@@ -157,7 +262,7 @@ void test_dspark_1rank_vs_16rank_rollout_and_tree_verify() {
 
             uint64_t seqr = 1ULL;
             DSparkTreePlanner::run_dspark_sharded_rollout(
-                cfg, wr.dspark, wr.lm_head_vocab_shard.data(),
+                cfg, wr.dspark, wr.embed_vocab_shard.data(), wr.lm_head_vocab_shard.data(),
                 r, 16u, fab.get(), seqr,
                 25, 16, taps.data(), 5u, branches_16[r]);
 
@@ -788,6 +893,7 @@ int main() {
     std::printf("=== spark16-fast Phase 3 Speculative Tree, Chi^2 & JSON Grammar Suite ===\n");
     S16_RUN_TEST(test_canonical_buckets_and_tree_cost_v2);
     S16_RUN_TEST(test_baker_skeleton_sam_and_4gram_pld);
+    S16_RUN_TEST(test_dspark_ragged_batches);
     S16_RUN_TEST(test_dspark_1rank_vs_16rank_rollout_and_tree_verify);
     S16_RUN_TEST(test_stochastic_penalties_topk_topp_tree_vs_w1_chi2);
     S16_RUN_TEST(test_per_node_deferred_json_schema_spec_tree_and_fail_closed);

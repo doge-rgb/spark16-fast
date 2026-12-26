@@ -85,12 +85,15 @@ struct Cluster16Fixture {
     std::vector<std::unique_ptr<AlignedSlab>>      slabs;
     std::vector<std::unique_ptr<s16::S16Fabric>>   fabrics;
 
-    explicit Cluster16Fixture(size_t per_peer_slab_bytes = 2097152u)
+    explicit Cluster16Fixture(size_t per_peer_slab_bytes = 2097152u, uint32_t delay_us = 0u)
         : topo(s16::S16ClusterTopology::default_spark16()),
           layout(s16::DirectSlabLayout::compute(16u, per_peer_slab_bytes))
     {
         s16::SimFabricFaultConfig fcfg{};
         fcfg.randomize_inter_qp_order = true;
+        fcfg.synthetic_delay_us = delay_us;
+        // Exercise local TX lifetime across three-slot wrap and phase changes.
+        fcfg.defer_noninline_reads = true;
         hub = s16::create_simulated_k2k8_hub(16u, fcfg);
 
         slabs.reserve(16u);
@@ -183,13 +186,14 @@ void test_pair_ag16_inline_and_bulk_xor() {
     using namespace s16;
     Cluster16Fixture fx(524288u);
 
-    for (size_t shard_bytes : {128u /* BlueFlame inline */, 24576u /* Dual-rail */, 40960u /* >512 KiB AG8 XOR */}) {
+    for (size_t shard_bytes : {128u /* BlueFlame inline */, 24576u /* Dual-rail */,
+                               40960u /* AG8 XOR */, 4u * 262144u + 53u /* ring wrap + short tail */}) {
         reset_simulated_hub_traffic(*fx.hub);
 
         fx.run_16_threads([&](uint32_t r, S16Fabric* fab) -> bool {
             std::vector<uint8_t> my_shard(shard_bytes);
             for (size_t i = 0u; i < shard_bytes; ++i) {
-                my_shard[i] = static_cast<uint8_t>((r * 37u + i * 13u + 7u) & 0xFFu);
+                my_shard[i] = static_cast<uint8_t>((r * 37u + i * 13u + (i >> 18) + 7u) & 0xFFu);
             }
             std::vector<uint8_t> gathered(16u * shard_bytes, 0u);
             if (!fab->pair_ag16(1ULL, my_shard.data(), shard_bytes, gathered.data())) {
@@ -198,7 +202,7 @@ void test_pair_ag16_inline_and_bulk_xor() {
             for (uint32_t src_r = 0u; src_r < 16u; ++src_r) {
                 const uint8_t* slice = gathered.data() + src_r * shard_bytes;
                 for (size_t i = 0u; i < shard_bytes; ++i) {
-                    const uint8_t exp = static_cast<uint8_t>((src_r * 37u + i * 13u + 7u) & 0xFFu);
+                    const uint8_t exp = static_cast<uint8_t>((src_r * 37u + i * 13u + (i >> 18) + 7u) & 0xFFu);
                     if (slice[i] != exp) return false;
                 }
             }
@@ -308,14 +312,92 @@ void test_ar16_f32_and_bf16_all_regimes_zero_ulp() {
             S16_CHECK(snap_f32.xor_7phase_schedules >= 32ULL); /* RS8 + AG8 */
             S16_CHECK(snap_f32.dual_rail_striped_ops > 0ULL);
         }
+        // Reuse the same slabs immediately with in-place inputs, including
+        // the multi-pass case. All wire payload lengths must be unchanged.
+        reset_simulated_hub_traffic(*fx.hub);
+        fx.run_16_threads([&](uint32_t r, S16Fabric* fab) -> bool {
+            std::vector<float> values(n);
+            for (size_t i = 0u; i < n; ++i) values[i] = adversarial_val(r, i);
+            if (!fab->ar16_f32(2ULL, values.data(), values.data(), n)) return false;
+            return std::memcmp(values.data(), oracle_f32.data(), n * sizeof(float)) == 0;
+        });
+        const SimHubTrafficSnapshot in_place = query_simulated_hub_traffic(*fx.hub);
+        S16_CHECK(in_place.cross_island_tx_bytes == snap_f32.cross_island_tx_bytes);
+        S16_CHECK(in_place.intra_switch_tx_bytes == snap_f32.intra_switch_tx_bytes);
 
         fx.run_16_threads([&](uint32_t r, S16Fabric* fab) -> bool {
             std::vector<bf16_t> in_bf16(n), out_bf16(n);
             for (size_t i = 0u; i < n; ++i) in_bf16[i] = bf16_t::from_float(adversarial_val(r, i));
-            if (!fab->ar16_bf16(2ULL, in_bf16.data(), out_bf16.data(), n)) return false;
+            if (!fab->ar16_bf16(3ULL, in_bf16.data(), out_bf16.data(), n)) return false;
             return std::memcmp(out_bf16.data(), oracle_bf16.data(), n * sizeof(bf16_t)) == 0;
         });
     }
+}
+
+void test_ar16_f32_to_bf16_round_once() {
+    using namespace s16;
+    Cluster16Fixture fx(196608u, 3u);
+    // Exercise both sides of the two-hop and XOR thresholds, including
+    // one-element tails after one or two complete 131072-element XOR passes.
+    for (size_t n : {7u, 3584u, 16384u, 16385u, 50021u, 131072u, 131073u, 262145u}) {
+        constexpr uint32_t edges[] = {
+            0x3f808000u, 0x3f818000u, 0xbf808000u, 0xbf818000u, 0x7f7fffffu, 0xff7fffffu,
+            0x00008000u, 0x00008001u, 0x80000000u, 0x7f800000u, 0xff800000u, 0x7fc12345u
+        };
+        reset_simulated_hub_traffic(*fx.hub);
+        fx.run_16_threads([&](uint32_t rank, S16Fabric* fab) -> bool {
+            std::vector<float> src(n), sums(n);
+            for (size_t i = 0; i < n; ++i) {
+                if ((i % 257u) < std::size(edges)) {
+                    const uint32_t bits = edges[i % 257u];
+                    src[i] = rank == 0u || bits == 0x80000000u ? std::bit_cast<float>(bits) : 0.0f;
+                } else {
+                    src[i] = adversarial_val(rank, i);
+                }
+            }
+            if (!fab->ar16_f32(1u, src.data(), sums.data(), n)) return false;
+            std::vector<bf16_t> narrow(n + 1u, bf16_t::from_bits(0xdeadu));
+            if (!fab->ar16_f32_to_bf16(2u, src.data(), narrow.data(), n)) return false;
+            if (narrow.back().bits != 0xdeadu) return false;
+            for (size_t i = 0; i < n; ++i) {
+                if (narrow[i].bits != bf16_t::from_float(sums[i]).bits) return false;
+            }
+            auto* packed = reinterpret_cast<bf16_t*>(src.data());
+            if (!fab->ar16_f32_to_bf16(3u, src.data(), packed, n)) return false;
+            return std::memcmp(narrow.data(), packed, n * sizeof(bf16_t)) == 0;
+        });
+        const auto traffic = query_simulated_hub_traffic(*fx.hub);
+        // One FP32 and two mixed calls. RS8 and the direct hop remain FP32.
+        if (traffic.cross_island_tx_bytes == 3u * 24u * n) {
+            S16_CHECK(traffic.intra_switch_tx_bytes == (112u + 2u * 84u) * n);
+        } else {
+            S16_CHECK(traffic.cross_island_tx_bytes == 3u * 64u * n);
+            S16_CHECK(traffic.intra_switch_tx_bytes == 3u * 896u * n);
+        }
+    }
+}
+
+void test_xor_mixed_collective_dma_lifetime() {
+    using namespace s16;
+    // Three complete 65,536-element passes and a tail shorter than one
+    // element per peer. Alternate different TX layouts across ring wraps.
+    Cluster16Fixture fx(98304u, 5u);
+    fx.run_16_threads([&](uint32_t rank, S16Fabric* fab) -> bool {
+        for (uint32_t it = 1u; it <= 4u; ++it) {
+            std::vector<float> values(3u * 65536u + it, static_cast<float>((rank + 1u) * it));
+            if (!fab->ar16_f32(2u * it - 1u, values.data(), values.data(), values.size())) return false;
+            for (float value : values) {
+                if (value != static_cast<float>(136u * it)) return false;
+            }
+            const size_t bytes = 64000u + it;
+            std::vector<uint8_t> shard(bytes, static_cast<uint8_t>(rank + it)), gathered(16u * bytes);
+            if (!fab->pair_ag16(2u * it, shard.data(), bytes, gathered.data())) return false;
+            for (size_t i = 0; i < gathered.size(); ++i) {
+                if (gathered[i] != i / bytes + it) return false;
+            }
+        }
+        return true;
+    });
 }
 
 /* ============================================================================
@@ -612,6 +694,8 @@ int main() {
     S16_RUN_TEST(test_pair_ag16_inline_and_bulk_xor);
     S16_RUN_TEST(test_rs16_bf16_zero_ulp_canonical);
     S16_RUN_TEST(test_ar16_f32_and_bf16_all_regimes_zero_ulp);
+    S16_RUN_TEST(test_ar16_f32_to_bf16_round_once);
+    S16_RUN_TEST(test_xor_mixed_collective_dma_lifetime);
     S16_RUN_TEST(test_ep16_dispatch_and_canonical_latent_combine);
     S16_RUN_TEST(test_owner_cache_24_mla_layers_zero_cross_island);
     S16_RUN_TEST(test_16thread_ring_wraparound_tsan_stress);

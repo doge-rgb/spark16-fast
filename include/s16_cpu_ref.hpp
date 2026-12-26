@@ -77,7 +77,8 @@ void situ_and_mul_bf16(
 
 /* 2. Attention Residual Stream (AttnResidual, block=12, NB=8)
  *    Snapshot rule: mix with current nvb FIRST, then if write_bank_snapshot==true
- *    write un-mixed running prefix `p` into `bank[:, nvb, :]` and increment `nvb`! */
+ *    move the un-mixed prefix into `bank[:, nvb, :]`, increment `nvb`, and clear `p`.
+ *    Layer zero similarly banks the embedding and starts with an empty prefix. */
 void attn_residual_init_l0_bf16(
     const bf16_t* x_embed,          /* [T, H] */
     const bf16_t* input_ln_weight,  /* [H] */
@@ -99,7 +100,7 @@ void attn_residual_aggregate_bf16(
     const bf16_t* res_norm_weight,  /* [H] */
     const bf16_t* res_proj_weight,  /* [1, H] */
     const bf16_t* out_ln_weight,    /* [H] */
-    bf16_t* out_unnormed_mixture_m, /* [T, H] (optional DSpark tap target, may be nullptr) */
+    bf16_t* out_unnormed_mixture_m, /* [T, H] optional probe, distinct from the DSpark prefix */
     bf16_t* out_normed_h_in,        /* [T, H] */
     uint32_t num_tokens,
     uint32_t hidden_size,
@@ -114,6 +115,15 @@ void gemm_bf16_f32(
     uint32_t M,
     uint32_t N,
     uint32_t K) noexcept;
+
+/* Column-parallel output projection. A full-width reference simulates
+ * the same FP32 partials and reduction tree as TP=16. With local_shard
+ * set, return the partial for a subsequent fabric reduction instead. */
+void tp_output_projection_f32(
+    const bf16_t* a, const bf16_t* weight, float* out,
+    uint32_t rows, uint32_t cols, uint32_t width, bool local_shard,
+    const bf16_t* shared_a = nullptr, const bf16_t* shared_weight = nullptr,
+    uint32_t shared_width = 0u) noexcept;
 
 void gemm_mxfp8_mxfp4_f32(
     const bf16_t* act_bf16,             /* [M, K], dynamically quantized per-32 to MXFP8 */

@@ -170,6 +170,7 @@ private:
     HttpServerConfig    cfg_{};
     s16_engine_info_t   engine_info_{};
     TiktokenTokenizer   tokenizer_{};
+    bool tokenizer_load_failed_ = false;
     ThinkLruCache       think_cache_;
     ResponseStore       response_store_;
     PaceHub             pace_hub_{};

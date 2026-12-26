@@ -11,9 +11,8 @@ Verifies:
      cross-island compression, 0-cross-island `OwnerCache`, and ~268x 65K prefill
      RDMA reduction (`~61.5 GB` vs SGLang `16.50 TB`).
   3. Per-node 128 GB UMA budget: `5,200 B/tok` (`332,800 B/page`) `OwnerCache`,
-     `<=4,100` tok/slot KV capacity at `C=256`, Delta-Log Replay KDA fitting
-     `C=64..256` inside `113.4 GiB` safe envelope while naive `W=32` branch copies
-     OOM at `C >= 16..24`.
+     `<=4,100` tok/slot KV capacity at `C=256`, and FP32 delta-log sizing
+     against the eight GiB memory floor at different tree widths.
   4. Roofline & VRM RC thermal physics: lossless BF16 default, `C=1 M=1` DRAM floor,
      matched-concurrency `C=8` & ridge `C=128..256` scaling, `E[tau] = 3.514..8.0`
      sensitivity monotonicity, `<5 ms` exact replay classified as
@@ -242,11 +241,23 @@ class TestSimPhysicsAndTopology(unittest.TestCase):
         self.assertAlmostEqual(dl64.unsharded_kv_saved_gib, 13.40, delta=0.05)
         self.assertAlmostEqual(dl64.static_subtotal_gib, 91.96, delta=0.05)
         self.assertTrue(dl64.fits_safe_envelope)
+        self.assertEqual(dl64.radix_snapshot_mib_each, dl64.kda_committed_mib_per_slot)
+        self.assertEqual(dl64.dspark_weights_gib, 4_959_959_810 / 16 / (1 << 30))
+        self.assertEqual(dl64.dspark_state_gib, (128 * 2_630_400 + 64 * 143_360) / (1 << 30))
+        single = compute_uma_budget(UmaBudgetConfig(max_slots=64, max_tree_nodes=1))
+        self.assertEqual(single.dspark_state_gib, 0.0)
+        self.assertEqual(single.kda_tree_scratch_mib_per_slot, 955_512 / (1 << 20))
 
         dl256 = compute_uma_budget(UmaBudgetConfig(max_slots=256, max_tree_nodes=32))
-        self.assertTrue(dl256.fits_safe_envelope, dl256.oom_reason or "")
         self.assertEqual(dl256.mean_kv_tokens_per_slot, 4100)
-        self.assertGreaterEqual(dl256.remaining_mem_available_gib, 5.25)
+        self.assertEqual(dl256.kda_tree_scratch_mib_per_slot, 32 * 955_512 / (1 << 20))
+        self.assertFalse(dl256.fits_safe_envelope)
+        self.assertLess(dl256.remaining_mem_available_gib, 8.0)
+        # The same slot count fits at the narrower width used by the planning sweep.
+        dl256_w8 = compute_uma_budget(UmaBudgetConfig(max_slots=256, max_tree_nodes=8))
+        self.assertEqual(dl256_w8.kda_tree_scratch_mib_per_slot, 8 * 955_512 / (1 << 20))
+        self.assertTrue(dl256_w8.fits_safe_envelope, dl256_w8.oom_reason or "")
+        self.assertGreaterEqual(dl256_w8.remaining_mem_available_gib, 8.0)
 
         nv24 = compute_uma_budget(
             UmaBudgetConfig(max_slots=24, max_tree_nodes=32, kda_tree_mode="naive_branch_copies")
@@ -259,7 +270,7 @@ class TestSimPhysicsAndTopology(unittest.TestCase):
         self.assertGreater(nv256.total_resident_gib, 250.0)
 
         sweep = compare_delta_log_vs_naive_sweep()
-        self.assertTrue(all(dl.fits_safe_envelope for dl, _ in sweep))
+        self.assertEqual([dl.config.max_slots for dl, _ in sweep if not dl.fits_safe_envelope], [256])
         self.assertTrue(any(not nv.fits_safe_envelope for _, nv in sweep))
 
     def test_roofline_sensitivity_and_thermal_rc(self) -> None:
@@ -687,25 +698,26 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
         # 2. Verify README.md & roofline-and-targets.md newest-first chronological ordering & required notes
         readme_txt = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         parity_txt = (REPO_ROOT / "docs" / "parity-and-qualification.md").read_text(encoding="utf-8")
-        self.assertIn("not measured (cluster powered off for cooling)", readme_txt)
         self.assertIn(PREDICTION_METHOD_LABEL, readme_txt)
         self.assertIn(PREDICTION_METHOD_LABEL, parity_txt)
         self.assertIn("host-compiled & unit/E2E tested on ARM64", readme_txt)
         self.assertIn("host-compiled & unit/E2E tested on ARM64", parity_txt)
-        self.assertIn(
-            "host C++ syntax-checked & lane-emulated; nvcc sm_121a cubin uncompiled / not verified on hardware (cluster powered off)",
-            readme_txt,
-        )
-        self.assertIn(
-            "host C++ syntax-checked & lane-emulated; nvcc sm_121a cubin uncompiled / not verified on hardware (cluster powered off)",
-            parity_txt,
-        )
+        for txt in (readme_txt, parity_txt):
+            self.assertIn("CUDA 13.0.88", txt)
+            self.assertIn("sm_121a", txt)
+            self.assertNotIn("cubin uncompiled", txt)
         self.assertIn("Lossless `BF16` Dense + `MXFP4` Routed", readme_txt)
         self.assertIn("response-cache / non-comparable", readme_txt)
         self.assertIn("cache_salt", readme_txt)
         self.assertIn("3.514", readme_txt)
 
         roofline_txt = (REPO_ROOT / "docs" / "roofline-and-targets.md").read_text(encoding="utf-8")
+        for txt in (readme_txt, roofline_txt):
+            self.assertIn("2026-12-26 live measurements", txt)
+            self.assertIn("580.196.07", txt)
+            self.assertIn("620.73.04", txt)
+            self.assertIn("85018f0b8b8724ae033e283a58e4562b7b6e2584", txt)
+            self.assertIn("50f5a10c9385fb9a225c534dda8f7a1f5ae87110", txt)
         self.assertIn("10,240", roofline_txt)
         self.assertIn("2.68 GB", roofline_txt)
         self.assertIn("300 ms/step", roofline_txt)
@@ -735,14 +747,14 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
             if t.strip()
         }
         word_re = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{3,}")
-        banned_host_pat = re.compile(r"\bdgx-[a-z0-9_-]+\b|\bdgx[0-9]+\b", re.IGNORECASE)
+        banned_host_pat = re.compile(r"\b[d]gx-[a-z0-9_-]+\b|\b[d]gx[0-9]+\b", re.IGNORECASE)
         private_ip_pat = re.compile(
             r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|"
             r"192\.168\.\d{1,3}\.\d{1,3}|"
             r"172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|"
             r"100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})\b"
         )
-        secret_pat = re.compile(r"\b(?:hf_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,})\b")
+        secret_pat = re.compile(r"\b(?:hf_[A-Za-z0-9]{16,}|[s]k-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,})\b")
         deferred_marker_pat = re.compile(
             r"\b(?:" + "TO" + "DO" + r"|" + "FIX" + "ME" + r"|" + "XX" + "X" + r")\b"
         )
@@ -758,7 +770,7 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
             if not p.is_file():
                 continue
             content = p.read_text(encoding="utf-8")
-            self.assertIsNone(banned_host_pat.search(content), f"forbidden dgx hostname in {p}")
+            self.assertIsNone(banned_host_pat.search(content), f"forbidden physical hostname in {p}")
             self.assertIsNone(private_ip_pat.search(content), f"private/CGNAT IP found in {p}")
             self.assertIsNone(secret_pat.search(content), f"secret token pattern found in {p}")
             self.assertIsNone(deferred_marker_pat.search(content), f"unfinished marker found in {p}")

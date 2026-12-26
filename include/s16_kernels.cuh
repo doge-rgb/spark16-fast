@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include "s16_config.h"
@@ -45,22 +46,21 @@ struct alignas(128) KdaConvGateSmem {
 };
 static_assert(sizeof(KdaConvGateSmem) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
 
-/* KDA Persistent Warp-Tiled FP32 [128, 128] Delta-Log Replay Tree-Verify SMEM:
- * Holds active [128, 128] FP32 state S (XOR-swizzled for 0 bank conflicts) + all W<=32
- * tree nodes' L2-normed k_hat and precomputed exp(g_log) for 0-DRAM fork replay! */
-struct alignas(128) KdaTreeVerifySmem {
-    float   sm_S[S16_K31_KDA_HEAD_DIM][S16_K31_KDA_HEAD_DIM];          /* 65,536 B */
-    float   sm_k_hat[S16_DSPARK_MAX_TREE_NODES][S16_K31_KDA_HEAD_DIM]; /* 16,384 B */
-    float   sm_exp_g[S16_DSPARK_MAX_TREE_NODES];                       /* per-step scratch hdr */
-    float   sm_q_cur[S16_K31_KDA_HEAD_DIM];                            /*    512 B */
-    float   sm_v_cur[S16_K31_KDA_HEAD_DIM];                            /*    512 B */
-    float   sm_expg_cur[S16_K31_KDA_HEAD_DIM];                         /*    512 B */
-    float   sm_beta[S16_DSPARK_MAX_TREE_NODES];                        /*    128 B */
-    int16_t  sm_parent[S16_DSPARK_MAX_TREE_NODES];                      /*     64 B */
-    uint16_t sm_anc_path[S16_DSPARK_MAX_TREE_NODES];                    /*     64 B */
-    uint32_t sm_anc_len;                                                /*      4 B */
+// Path masks fit the 32-node tree limit. Parent IDs are topological, so
+// consuming set bits from low to high reproduces the accepted path.
+struct KdaCommit {
+    uint32_t slot;
+    uint32_t first;
+    uint32_t path_mask;
 };
-static_assert(sizeof(KdaTreeVerifySmem) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
+
+// One contiguous span of packed verify rows per active slot. The slot indexes
+// the persistent state pool independently of the span's position in the batch.
+struct KdaVerifySpan {
+    uint32_t slot;
+    uint32_t first;
+    uint32_t count;
+};
 
 /* KDA Chunkwise WY Parallel Prefill (B_T = 64, B_C = 16) SMEM */
 struct alignas(128) KdaChunkWySmem {
@@ -72,7 +72,7 @@ struct alignas(128) KdaChunkWySmem {
 };
 static_assert(sizeof(KdaChunkWySmem) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
 
-/* Strict-NoPE DSA Indexer MQA m16n8k32 Scorer & 2-Pass Radix Top-2048 Selector SMEM */
+/* Strict-NoPE DSA Indexer MQA m16n8k32 Scorer & Exact Radix Top-2048 Selector SMEM */
 struct alignas(128) DsaMqaScorerSmem {
     uint8_t q_fp8[S16_K31_DSA_INDEX_NUM_HEADS][S16_K31_DSA_INDEX_HEAD_DIM]; /* 4,096 B */
     float   q_scale[S16_K31_DSA_INDEX_NUM_HEADS];                           /*   128 B */
@@ -84,13 +84,11 @@ struct alignas(128) DsaMqaScorerSmem {
 static_assert(sizeof(DsaMqaScorerSmem) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
 
 struct alignas(128) DsaRadixTopKSmem {
-    static constexpr uint32_t kRadixBins = 2048u;
-    uint32_t hist[kRadixBins];     /* 8,192 B */
-    uint32_t sub_hist[kRadixBins]; /* 8,192 B */
-    uint32_t pivot_bin;
+    uint32_t hist[256];
+    uint32_t warp_above[8];
+    uint32_t warp_equal[8];
     uint32_t count_above;
     uint32_t pivot_key;
-    uint32_t out_cursor;
 };
 static_assert(sizeof(DsaRadixTopKSmem) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
 
@@ -219,9 +217,8 @@ static_assert(sizeof(MoonVit2dRopeAttnSmem) <= 101376, "GB10 sm_121a 99 KiB SMEM
 
 /* 16-Way Vocab-Sharded GPU Fused Stochastic Sampling & Tree Verification Wire & SMEM:
  *   - Fast Path (top_p >= 1.0 && top_k <= 0): 8 B/row ShardedGumbelWinner for 16x8 B PAIR_AG16.
- *   - Nucleus / Top-K Path (0 < top_p < 1 || top_k > 0): 64 B/row ShardedNucleusAr16Summary
- *     for 16-way AR16 dual-pivot threshold + kSharedGumbel / Point-Mass Residual Telescoping,
- *     returning compact 32 B/slot GpuTreeVerifyOutcome to host (zero full-vocab AllGather!). */
+ *   - Nucleus / Top-K Path: distributed radix selection on normalized scores and global IDs.
+ *     Each digit gathers 128 FP64 counts or masses per row, without gathering logits. */
 struct alignas(8) ShardedGumbelWinner {
     float   best_gumbel; /* max_{v_loc} (penalized_logit / T - ln(-ln(U_philox))) */
     int32_t best_tok;    /* winning global token ID in [0, V_global), or -1 if shard empty */
@@ -232,6 +229,80 @@ struct alignas(64) ShardedNucleusAr16Summary {
     float bins[16]; /* 64 B/row AR16 summary: 16-bin exp-mass / count histogram or child mass */
 };
 static_assert(sizeof(ShardedNucleusAr16Summary) == 64, "ShardedNucleusAr16Summary must be 64 B/row");
+
+inline constexpr uint32_t kNucleusDigitBits = 7u;
+inline constexpr uint32_t kNucleusBins = 1u << kNucleusDigitBits;
+struct NucleusRadixBins {
+    double bins[kNucleusBins];
+};
+
+struct NucleusRadixRow {
+    uint64_t prefix; // Already selected digits, left in their original bit positions.
+    uint64_t limit;  // Inclusive upper bound from the preceding top-k pass.
+};
+
+// Scores are max-centered and nonpositive. Sort their absolute FP32 bit patterns
+// followed by global token ID, both ascending. The 163840-token vocabulary uses
+// 31 + 18 bits. Each refinement visits only the selected prefix and subtracts
+// the mass of earlier siblings once. Top-p starts with a fresh post-top-k sum.
+// collect() fills rank-major [shards, rows] bins, also used by the parity test.
+template <class Collect>
+bool select_nucleus_cutoff(uint32_t rows, uint32_t shards, uint32_t vocab,
+                           int32_t top_k, float top_p, NucleusRadixRow* state,
+                           const NucleusRadixBins* gathered, Collect collect,
+                           float* tau, int32_t* tie_id) {
+    if (!rows || rows > kMaxWireTreeNodes || !shards || !vocab || vocab > 0x7fffffffu)
+        return false;
+    uint32_t id_bits = 1u;
+    while ((1ULL << id_bits) < vocab) ++id_bits;
+    const uint32_t first_shift = ((30u + id_bits) / kNucleusDigitBits) * kNucleusDigitBits;
+    for (uint32_t u = 0; u < rows; ++u) state[u] = {0, UINT64_MAX};
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool mass = pass == 1;
+        if (mass ? !(top_p > 0 && top_p < 1)
+                 : !(top_k > 0 && static_cast<uint32_t>(top_k) < vocab)) continue;
+        double remaining[kMaxWireTreeNodes]{};
+        for (uint32_t u = 0; u < rows; ++u) state[u].prefix = 0;
+        for (uint32_t shift = first_shift; ; shift -= kNucleusDigitBits) {
+            if (!collect(id_bits, shift, mass)) return false;
+            for (uint32_t u = 0; u < rows; ++u) {
+                double hist[kNucleusBins]{};
+                for (uint32_t r = 0; r < shards; ++r) {
+                    const auto& part = gathered[r * rows + u];
+                    for (uint32_t b = 0; b < kNucleusBins; ++b) hist[b] += part.bins[b];
+                }
+                double total = 0;
+                for (double bin : hist) total += bin;
+                if (!(total > 0)) return false;
+                if (shift == first_shift) remaining[u] = mass ? top_p * total : top_k;
+                // The top-k request can exceed the number of eligible tokens.
+                // Clamp again at each digit for the last bin's FP64 roundoff.
+                if (remaining[u] > total) remaining[u] = total;
+                double before = 0;
+                uint32_t chosen = 0;
+                for (uint32_t b = 0; b < kNucleusBins; ++b) {
+                    if (hist[b] <= 0) continue;
+                    chosen = b;
+                    if (before + hist[b] >= remaining[u]) break;
+                    before += hist[b];
+                }
+                remaining[u] -= before;
+                state[u].prefix |= static_cast<uint64_t>(chosen) << shift;
+            }
+            if (!shift) break;
+        }
+        for (uint32_t u = 0; u < rows; ++u) state[u].limit = state[u].prefix;
+    }
+    for (uint32_t u = 0; u < rows; ++u) {
+        const uint64_t key = state[u].limit;
+        const uint32_t mag = key == UINT64_MAX ? 0x7f800000u : static_cast<uint32_t>(key >> id_bits);
+        float magnitude;
+        std::memcpy(&magnitude, &mag, sizeof(float));
+        tau[u] = -magnitude;
+        tie_id[u] = static_cast<int32_t>(key & ((1ULL << id_bits) - 1u));
+    }
+    return true;
+}
 
 struct alignas(32) GpuTreeVerifyOutcome {
     uint16_t accepted_leaf_idx;  /*  0..2  : winning tree node index in 0..31 */
@@ -438,7 +509,7 @@ void emulate_attn_res_fused_aggregate(
     const bf16_t* res_norm_weight,
     const bf16_t* res_proj_weight,
     const bf16_t* out_ln_weight,
-    bf16_t* out_dspark_tap,
+    bf16_t* out_mixture,
     bf16_t* out_normed_bf16,
     fp8_e4m3_t* out_normed_fp8,
     ue8m0_t* out_normed_sfatom,
@@ -525,11 +596,11 @@ cudaError_t launch_attn_res_fused_aggregate(
     bf16_t* d_inout_running_p,
     bf16_t* d_inout_bank,
     uint32_t current_nvb,             /* mix with current_nvb FIRST */
-    bool write_bank_snapshot_after,   /* snapshot un-mixed p into bank[:, current_nvb] AFTER mix! */
+    bool write_bank_snapshot_after,   /* after mixing, move p into bank[:, current_nvb] and clear p */
     const bf16_t* d_res_norm_weight,
     const bf16_t* d_res_proj_weight,
     const bf16_t* d_out_ln_weight,
-    bf16_t* d_out_dspark_tap,         /* optional un-normed mixture tap target [76,80,84,88,92] */
+    bf16_t* d_out_mixture,            /* optional un-normalized mixture for parity probes */
     bf16_t* d_out_normed_bf16,
     fp8_e4m3_t* d_out_normed_fp8,     /* optional block-32 dynamic MXFP8 */
     ue8m0_t* d_out_normed_scales_rm,  /* optional row-major UE8M0 scales */
@@ -539,7 +610,8 @@ cudaError_t launch_attn_res_fused_aggregate(
     uint32_t max_blocks,
     float eps,
     bool enable_pdl,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bf16_t* d_out_prefix = nullptr); /* optional residual snapshot for DSpark */
 
 /* 4.2 kernels/s16_kda_sm121.cu */
 cudaError_t launch_kda_fused_conv_silu_l2_gate(
@@ -565,7 +637,8 @@ cudaError_t launch_kda_fused_conv_silu_l2_gate(
     uint32_t head_dim,
     float l2_eps,
     float gate_lower_bound,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const WireRowMeta* d_rows = nullptr); // optional packed global parents and physical slots
 
 cudaError_t launch_kda_delta_log_tree_verify(
     const float* d_q_hat,
@@ -576,32 +649,44 @@ cudaError_t launch_kda_delta_log_tree_verify(
     const int16_t* d_parent_idx,      /* [num_slots, W] or [W] */
     const float* d_committed_ssm,     /* [num_slots, H_local, D, D] (READ-ONLY!) */
     float* d_out_attn_f32,            /* [num_slots * W, H_local, D] */
-    bf16_t* d_out_delta_k_bf16,       /* compact delta log: k_hat BF16 */
-    bf16_t* d_out_delta_v_bf16,       /* compact delta log: v BF16 */
-    bf16_t* d_out_delta_g_bf16,       /* compact delta log: g BF16 */
+    float* d_out_delta_k_f32,       /* lossless delta log: k_hat FP32 */
+    float* d_out_delta_v_f32,       /* lossless delta log: v FP32 */
+    float* d_out_delta_g_f32,       /* lossless delta log: g FP32 */
     float* d_out_delta_beta_f32,      /* compact delta log: beta F32 */
     uint32_t num_active_slots,
     uint32_t num_tree_nodes,
     uint32_t local_heads,
     uint32_t head_dim,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const KdaVerifySpan* d_spans = nullptr,
+    const WireRowMeta* d_rows = nullptr);
 
-cudaError_t launch_kda_delta_log_commit_69cta(
+cudaError_t launch_kda_delta_log_commit(
     float* d_inout_committed_ssm,     /* [69, max_slots, H_local, D, D] */
     bf16_t* d_inout_committed_conv,   /* [69, max_slots, 3, 3, H_local * D] */
-    const bf16_t* d_delta_k_bf16,     /* [69, pool_rows, H_local, D] */
-    const bf16_t* d_delta_v_bf16,
-    const bf16_t* d_delta_g_bf16,
+    const float* d_delta_k_f32,     /* [69, pool_rows, H_local, D] */
+    const float* d_delta_v_f32,
+    const float* d_delta_g_f32,
     const float* d_delta_beta_f32,    /* [69, pool_rows, H_local] */
     const bf16_t* d_raw_qkv_bf16,     /* [69, pool_rows, 3, H_local * D] */
-    const int32_t* d_commit_slots,    /* [num_commits] */
-    const uint32_t* d_base_rows,      /* [num_commits] */
-    const uint16_t* d_accepted_paths, /* [num_commits, 32] */
-    const uint32_t* d_accepted_taus,  /* [num_commits] */
+    KdaCommit commit,                 /* single-slot launch by value */
     uint32_t num_kda_layers,
     uint32_t max_slots,
     uint32_t pool_rows,
-    uint32_t num_commits,
+    uint32_t local_heads,
+    uint32_t head_dim,
+    cudaStream_t stream,
+    float* d_probe_state = nullptr);  /* optional [L, H_local, D, D], leaves state unchanged */
+
+cudaError_t launch_kda_linear_prefill(
+    const float* d_q_hat,
+    const float* d_k_hat,
+    const float* d_v_conv,
+    const float* d_g_log,
+    const float* d_beta,
+    float* d_inout_ssm_state,
+    float* d_out_attn_f32,
+    uint32_t num_tokens,
     uint32_t local_heads,
     uint32_t head_dim,
     cudaStream_t stream);
@@ -631,6 +716,32 @@ cudaError_t launch_kda_fused_rmsnorm_gated(
     cudaStream_t stream);
 
 /* 4.3 kernels/s16_sparse_mla_dsa_sm121.cu */
+/* Each long row addresses a compact causal prefix followed by its own
+ * root-to-node path. A zero visible length leaves the short-path result intact.
+ * Parent indices always refer to the full batch, even across scratch tiles. */
+struct DsaPagedBatch {
+    const WireRowMeta* rows;
+    const uint32_t* long_lengths;
+    const uint32_t* slot_seq_lens;
+    uint32_t pages_per_slot;
+    uint32_t row_offset;
+};
+
+cudaError_t launch_dsa_paged_batch(
+    const bf16_t* d_q_idx_bf16,
+    const bf16_t* d_w_raw_bf16,
+    const DsaIndexKTokenEntry* d_index_k_pool,
+    const uint32_t* d_slot_page_tables,
+    DsaPagedBatch batch,
+    float* d_scores_scratch,
+    int32_t* d_phys_topk,
+    uint32_t num_queries,
+    uint32_t score_stride,
+    uint32_t index_num_heads,
+    uint32_t index_head_dim,
+    uint32_t index_topk,
+    cudaStream_t stream);
+
 cudaError_t launch_dsa_indexer_strict_nope(
     const bf16_t* d_q_idx_bf16,       /* [T_q, H_idx, D_idx] */
     const bf16_t* d_k_raw_bf16,       /* [T_q, D_idx] */
@@ -649,6 +760,34 @@ cudaError_t launch_dsa_indexer_strict_nope(
     uint32_t index_head_dim,
     uint32_t index_topk,
     float layernorm_eps,
+    cudaStream_t stream);
+
+// At load, split per-head [nope + v_dim, rank] into [nope, rank] and
+// [rank, v_dim]. Both compute kernels then read contiguous weight columns.
+cudaError_t launch_owner_mla_unpack_weights(
+    const bf16_t* kvb, bf16_t* wkc, bf16_t* wvc_t, uint32_t heads, uint32_t nope,
+    uint32_t v_dim, uint32_t rank, cudaStream_t stream);
+cudaError_t launch_owner_mla_absorb(
+    const bf16_t* q, const bf16_t* wkc, float* query, uint32_t count, uint32_t heads,
+    uint32_t nope, uint32_t pe, uint32_t rank, cudaStream_t stream);
+cudaError_t launch_owner_mla_project(
+    const float* latent, const bf16_t* wvc_t, const bf16_t* gates, bf16_t* output,
+    uint32_t count, uint32_t heads, uint32_t rank, uint32_t v_dim, cudaStream_t stream);
+
+/* Queries and outputs are way-major. All ways of a given row share its
+ * chronologically ordered, -1-padded physical KV list. */
+cudaError_t launch_owner_sparse_mla(
+    const float* d_joined_queries,
+    const MlaFp8TokenEntry* d_mla_kv_pool,
+    const int32_t* d_phys_topk,
+    float* d_joined_outputs,
+    uint32_t joined_ways,
+    uint32_t num_queries,
+    uint32_t local_heads,
+    uint32_t kv_lora_rank,
+    uint32_t qk_nope_dim,
+    uint32_t qk_pe_dim,
+    uint32_t index_topk,
     cudaStream_t stream);
 
 cudaError_t launch_sparse_mla_strict_nope_decode(
@@ -675,6 +814,11 @@ cudaError_t launch_sparse_mla_strict_nope_decode(
     cudaStream_t stream);
 
 /* 4.4 kernels/s16_latent_moe_mxfp4_sm121.cu */
+/* A dedicated handle lives exactly as long as its stream. Unregistered
+ * streams continue to use the built-in Tensor Core kernels. */
+bool register_blas_stream(cudaStream_t stream);
+void unregister_blas_stream(cudaStream_t stream) noexcept;
+
 cudaError_t launch_moe_router_topk16_lpt_csr(
     const bf16_t* d_h_in,
     const bf16_t* d_gate_weight,
@@ -689,6 +833,25 @@ cudaError_t launch_moe_router_topk16_lpt_csr(
     uint32_t* d_out_num_active_exps,  /* [1] */
     uint32_t num_tokens,
     uint32_t hidden_size,
+    uint32_t num_experts,
+    uint32_t top_k,
+    uint32_t local_expert_begin,
+    uint32_t num_local_experts,
+    float routed_scaling_factor,
+    cudaStream_t stream);
+
+cudaError_t launch_moe_router_topk16_from_logits_lpt_csr(
+    const float* d_router_logits,    /* [M, E] merged projection, FP32 */
+    const float* d_e_score_corr_bias,
+    uint16_t* d_out_topk_ids,         /* [M, top_k] ascending expert_id */
+    float* d_out_topk_weights,        /* [M, top_k] unbiased renormalized */
+    int32_t* d_out_expert_offsets,    /* [E_local + 1] */
+    int32_t* d_out_expert_rows,       /* [M * top_k] */
+    int32_t* d_out_expert_kslots,     /* [M * top_k] */
+    float* d_out_expert_rweights,     /* [M * top_k] */
+    uint16_t* d_out_lpt_active_exps,  /* [E_local] LPT 4-bucket sorted */
+    uint32_t* d_out_num_active_exps,  /* [1] */
+    uint32_t num_tokens,
     uint32_t num_experts,
     uint32_t top_k,
     uint32_t local_expert_begin,
@@ -795,6 +958,37 @@ cudaError_t launch_certified_lmhead_2stage(
     uint32_t vocab_offset,
     cudaStream_t stream);
 
+/* Committed context is circular. Draft positions use a disjoint suffix so
+ * rejected tokens can never overwrite live context in a full window. */
+struct DsparkRow {
+    uint32_t slot;
+    uint32_t pos;
+    uint32_t local_row;
+    uint32_t request;
+    uint32_t valid_from = 0u;
+};
+
+struct DsparkRingView {
+    bf16_t* kv; // [window + block_size, 2, kv_heads, head_dim]
+    uint32_t window;
+    uint32_t kv_heads;
+    uint32_t head_dim;
+    float theta;
+    float eps;
+    const DsparkRow* rows = nullptr;
+    size_t slot_stride = 0u; // BF16 elements between slots
+};
+
+cudaError_t launch_dspark_ring_store(
+    const bf16_t* k_raw, const bf16_t* v_raw, const bf16_t* k_norm,
+    DsparkRingView ring, uint32_t first_pos, uint32_t rows,
+    uint32_t row_stride, bool draft, cudaStream_t stream);
+
+cudaError_t launch_dspark_ring_attention(
+    const bf16_t* q_raw, const bf16_t* q_norm, bf16_t* output,
+    DsparkRingView ring, uint32_t anchor, uint32_t rows,
+    uint32_t q_heads, cudaStream_t stream);
+
 cudaError_t launch_dspark_swa_block7_and_markov(
     const bf16_t* d_q_bf16,
     const bf16_t* d_k_bf16,
@@ -883,6 +1077,11 @@ cudaError_t launch_gpu_sharded_penalty_grammar_gumbel_max(
     uint32_t grammar_words_per_row,
     int32_t eos_token_id,
     cudaStream_t stream);
+
+cudaError_t launch_gpu_sharded_nucleus_radix(
+    float* d_scores, const float* d_max, float temperature, const NucleusRadixRow* d_state,
+    NucleusRadixBins* d_local, uint32_t rows, uint32_t vocab_local, uint32_t vocab_offset,
+    uint32_t id_bits, uint32_t shift, bool mass, cudaStream_t stream);
 
 cudaError_t launch_gpu_sharded_nucleus_tree_verify(
     const WireTreeCmd* d_tree_cmd,                   /* [1] device WireTreeCmd (W <= 32) */

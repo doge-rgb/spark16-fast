@@ -7,7 +7,7 @@ This document specifies the physical wiring, dual-PCIe Gen5 x4 HCA striping, loc
 ## 1. Physical $K_2 \square K_8$ Topology & Dual-PCIe Gen5 x4 ConnectX-7 Architecture
 
 ### 1.1 Why Each GB10 Exposes 4 RoCEv2 HCAs (`2 × PCIe Gen5 x4` Root Complexes)
-Each DGX Spark integrates one dual-port 200GbE QSFP56 ConnectX-7 ASIC (`FW 28.50.1002`) wired across **two independent PCIe Gen5 x4 root complexes** (`0000:01:00.{0,1}` and `0002:01:00.{0,1}`):
+Each Spark integrates one dual-port 200GbE QSFP56 ConnectX-7 ASIC (`FW 28.50.1002`) wired across **two independent PCIe Gen5 x4 root complexes** (`0000:01:00.{0,1}` and `0002:01:00.{0,1}`):
 - **Physical Port `P0`:** `rocep1s0f0` (`enp1s0f0np0`, domain `0000`) + `roceP2p1s0f0` (`enP2p1s0f0np0`, domain `0002`).
 - **Physical Port `P1`:** `rocep1s0f1` (`enp1s0f1np1`, domain `0000`) + `roceP2p1s0f1` (`enP2p1s0f1np1`, domain `0002`).
 

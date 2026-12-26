@@ -37,7 +37,7 @@ extern "C" {
 #define S16_GB10_VRM_PACE_HOLD_C           81.5f
 #define S16_GB10_VRM_COOLDOWN_RESUME_C     79.5f
 #define S16_GB10_VRM_HARD_TRIP_C           85.5f
-#define S16_GB10_UMA_SAFE_FLOOR_BYTES      (6ULL << 30) /* >= 4.5-8.0 GiB MemAvailable floor */
+#define S16_GB10_UMA_SAFE_FLOOR_BYTES      (8ULL << 30) /* minimum MemAvailable after allocation */
 #define S16_SPARK00_FREE_ROOT_GUARD_BYTES  (16ULL << 30)/* spark-00 ~24.4 GiB root disk guard */
 
 /* ============================================================================
@@ -138,7 +138,7 @@ extern "C" {
 #define S16_K31_MOE_RENORM_EPS             1e-20f
 #define S16_K31_MXFP4_GROUP_SIZE           32u
 
-/* Companion DSpark Draft Model (Inferact/Kimi-K3.1-Pro-DSpark, 65 BF16 Tensors) */
+/* Companion DSpark Draft Model (Inferact/Kimi-K3.1-Pro-DSpark, 62 BF16 Tensors) */
 #define S16_DSPARK_NUM_TAPS                5u     /* 0-indexed target layers [76, 80, 84, 88, 92] */
 #define S16_DSPARK_FUSION_IN_DIM           35840u /* 5 * 7168 */
 #define S16_DSPARK_NUM_LAYERS              5u

@@ -6,6 +6,7 @@ FRONT_HEADERS := \
     $(PUBLIC_HEADERS) \
     front/include/s16_sha256.hpp \
     front/include/s16_json.hpp \
+    front/include/s16_unicode_classes.inc \
     front/include/s16_tiktoken.hpp \
     front/include/s16_image.hpp \
     front/include/s16_xtml.hpp \
@@ -54,10 +55,7 @@ s16-serve: $(BUILD_DIR)/s16-serve
 run-test-xtml-tokenizer: $(BUILD_DIR)/test_xtml_tokenizer
 	./$(BUILD_DIR)/test_xtml_tokenizer
 
-run-test-http-e2e: $(BUILD_DIR)/s16-serve $(BUILD_DIR)/test_http_e2e
-	@if [ -n "$(CPU_SRCS)" ] && [ ! -f "$(BUILD_DIR)/libs16_cpu.$(SHLIB_EXT)" ]; then \
-		$(MAKE) lib-cpu; \
-	fi
+run-test-http-e2e: $(BUILD_DIR)/s16-serve $(BUILD_DIR)/test_http_e2e $(if $(CPU_SRCS),lib-cpu)
 	./$(BUILD_DIR)/test_http_e2e
 
 # Sanitizer targets (instrumented front + instrumented libs16_cpu shared lib when CPU_SRCS present)

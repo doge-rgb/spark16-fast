@@ -268,17 +268,17 @@ void test_kda_delta_log_tree_and_chunk_wy() {
             const size_t off = (static_cast<size_t>(u) * H_loc + h) * D;
             float q2 = 1e-6f, k2 = 1e-6f;
             for (uint32_t d = 0u; d < D; ++d) {
-                /* Round k, v, g through BF16 so compact BF16 delta-log commit is 0-ULP exact! */
+                /* Use full FP32 inputs so a lossy replay log fails the exact state check. */
                 q_hat[off + d]  = rand_uniform(rng, -1.0f, 1.0f);
                 k_hat[off + d]  = rand_uniform(rng, -1.0f, 1.0f);
-                v_conv[off + d] = s16::bf16_t::from_float(rand_uniform(rng, -1.0f, 1.0f)).to_float();
-                g_log[off + d]  = s16::bf16_t::from_float(rand_uniform(rng, -3.5f, -0.1f)).to_float();
+                v_conv[off + d] = rand_uniform(rng, -1.0f, 1.0f);
+                g_log[off + d]  = rand_uniform(rng, -3.5f, -0.1f);
                 q2 += q_hat[off + d] * q_hat[off + d];
                 k2 += k_hat[off + d] * k_hat[off + d];
             }
             for (uint32_t d = 0u; d < D; ++d) {
                 q_hat[off + d] /= std::sqrt(q2);
-                k_hat[off + d]  = s16::bf16_t::from_float(k_hat[off + d] / std::sqrt(k2)).to_float();
+                k_hat[off + d] /= std::sqrt(k2);
             }
             beta[u * H_loc + h] = rand_uniform(rng, 0.1f, 0.9f);
         }
@@ -522,6 +522,9 @@ void test_moe_lpt_4bucket_scheduler() {
             tap_emu.data(), h_emu.data(), h_fp8.data(), h_sf.data(),
             T, H, NB, cfg.rms_norm_eps);
         S16_CHECK(nvb_emu == 3u, "AttnResidual bank snapshot increments nvb AFTER mix");
+        for (auto p : p_emu) {
+            S16_CHECK(p == s16::bf16_t::from_bits(0u), "AttnResidual starts a fresh prefix after a snapshot");
+        }
 
         /* Router Top-K unbiased renorm + LPT sorter */
         const uint32_t E = cfg.num_experts;

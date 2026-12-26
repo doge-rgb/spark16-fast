@@ -94,6 +94,18 @@ inline T __shfl_xor_sync(uint32_t mask, T val, int lane_mask, int width = 32) no
     return val;
 }
 
+inline unsigned __ballot_sync(unsigned mask, int predicate) noexcept {
+    return predicate ? mask : 0u;
+}
+
+inline int __popc(unsigned x) noexcept { return std::popcount(x); }
+
+template <typename T>
+inline T __shfl_up_sync(unsigned mask, T val, unsigned delta, int width = 32) noexcept {
+    (void)mask; (void)delta; (void)width;
+    return val;
+}
+
 inline int __any_sync(uint32_t mask, int predicate) noexcept {
     (void)mask;
     return predicate;

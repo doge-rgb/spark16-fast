@@ -37,9 +37,11 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -174,9 +176,16 @@ inline void pair_add_f32_to_bf16_span(
     }
 }
 
+template <typename Out>
+inline Out final_round(float value) noexcept {
+    if constexpr (std::is_same_v<Out, bf16_t>) return bf16_t::from_float(value);
+    else return value;
+}
+
+template <typename Out>
 inline void reduce_16ranks_f32_canonical(
     const std::array<const float*, 16>& by_rank,
-    float* out_reduced,
+    Out* out_reduced,
     size_t n) noexcept
 {
 #if defined(__clang__)
@@ -189,13 +198,18 @@ inline void reduce_16ranks_f32_canonical(
         for (uint32_t r = 0u; r < 16u; ++r) {
             v[r] = vld1q_f32(by_rank[r] + i);
         }
-        vst1q_f32(out_reduced + i, neon_canonical_tree_sum_f32x4_16(v));
+        const auto sum = neon_canonical_tree_sum_f32x4_16(v);
+        if constexpr (std::is_same_v<Out, bf16_t>) {
+            vst1_u16(reinterpret_cast<uint16_t*>(out_reduced + i), neon_f32x4_to_bf16x4_rne(sum));
+        } else {
+            vst1q_f32(out_reduced + i, sum);
+        }
     }
 #endif
     for (; i < n; ++i) {
         float vals[16];
         for (uint32_t r = 0u; r < 16u; ++r) vals[r] = by_rank[r][i];
-        out_reduced[i] = canonical_tree_sum_f32_16(vals);
+        out_reduced[i] = final_round<Out>(canonical_tree_sum_f32_16(vals));
     }
 }
 
@@ -547,6 +561,9 @@ void K2K8BaseFabric::latch_fault(
     uint32_t expected = static_cast<uint32_t>(RingFaultStatus::kOk);
     /* Record detailed fields only for the first fault latched */
     if (__atomic_load_n(&ring_ctrl_->fault.status, __ATOMIC_ACQUIRE) == expected) {
+        std::fprintf(stderr, "[fabric] fault=%u peer=%u rail=%u seq=%llu vendor=%u\n",
+                     static_cast<unsigned>(status), fault_rank, static_cast<unsigned>(fault_rail),
+                     static_cast<unsigned long long>(fault_seq), vendor_err);
         __atomic_store_n(&ring_ctrl_->fault.fault_rank, fault_rank, __ATOMIC_RELAXED);
         __atomic_store_n(
             &ring_ctrl_->fault.fault_rail,
@@ -694,6 +711,35 @@ bool K2K8BaseFabric::wait_for_tx_slot_credit(uint32_t slot_idx, uint32_t dst_ran
         }
         s16_cpu_spin_pause();
     }
+    return true;
+}
+
+bool K2K8BaseFabric::wait_for_local_tx_slot(uint32_t slot_idx) noexcept {
+    // An unsignaled write may still be reading this local source after we
+    // received the opposite direction. The next destination can be different
+    // (notably in XOR phases), so retire every prior reader before staging.
+    for (uint32_t peer = 0u; peer < world_size_; ++peer) {
+        if (last_sent_slot_seq_[slot_idx][peer] != 0u) {
+            if (!wait_for_tx_slot_credit(slot_idx, peer)) return false;
+            last_sent_slot_seq_[slot_idx][peer] = 0u;
+        }
+    }
+    return true;
+}
+
+bool K2K8BaseFabric::reserve_xor_broadcast_source(size_t& local_tx_off) noexcept {
+    // No peer can write our own rank's RX stripe. Use it as a registered
+    // read-only source for the next seven sends, indexed by phase one's slot.
+    // Every use of that stripe maps each XOR peer to the same wire slot.
+    // Check all seven credits before writing it, including both rails' reads.
+    // Normal per-post RX credit checks remain in post_one_to_one_striped.
+    for (uint32_t phase = 1u; phase <= S16ClusterTopology::kK8XorPhases; ++phase) {
+        const uint32_t peer = topo_.k8_xor_phase_peer_rank(my_rank_, phase);
+        const uint32_t slot = GpuDirectRingControl::slot_index_for_seq(wire_op_seq_ + phase);
+        if (!wait_for_tx_slot_credit(slot, peer)) return false;
+    }
+    const uint32_t first = GpuDirectRingControl::slot_index_for_seq(wire_op_seq_ + 1u);
+    local_tx_off = layout_.rx_peer_offset(first, my_rank_);
     return true;
 }
 
@@ -1477,6 +1523,7 @@ bool K2K8BaseFabric::pair_local_ar2_f32_to_bf16(
 
         const uint64_t wseq = ++wire_op_seq_;
         const uint32_t slot = GpuDirectRingControl::slot_index_for_seq(wseq);
+        if (!wait_for_local_tx_slot(slot)) return false;
         const size_t tx_off = layout_.tx_slot_offset(slot);
         const size_t remote_rx_off = layout_.rx_peer_offset(slot, my_rank_);
         const size_t local_rx_off  = layout_.rx_peer_offset(slot, sib);
@@ -1534,6 +1581,7 @@ bool K2K8BaseFabric::pair_ag16(
         /* Fallback flat gather for non-16 simulated tests */
         const uint64_t wseq = ++wire_op_seq_;
         const uint32_t slot = GpuDirectRingControl::slot_index_for_seq(wseq);
+        if (!wait_for_local_tx_slot(slot)) return false;
         const size_t tx_off = layout_.tx_slot_offset(slot);
         if (shard_bytes > layout_.tx_per_slot_bytes || shard_bytes > layout_.rx_per_peer_bytes) {
             return false;
@@ -1578,6 +1626,7 @@ bool K2K8BaseFabric::pair_ag16(
         /* Hop 1: 1:1 Cross-Island Direct DAC exchange (`<= 288 B` uses BlueFlame inline!) */
         const uint64_t wseq1 = ++wire_op_seq_;
         const uint32_t slot1 = GpuDirectRingControl::slot_index_for_seq(wseq1);
+        if (!wait_for_local_tx_slot(slot1)) return false;
         const size_t tx1_off = layout_.tx_slot_offset(slot1);
         std::memcpy(slab_base_ + tx1_off, in_bytes + done, chunk);
         s16_host_osh_barrier();
@@ -1601,6 +1650,7 @@ bool K2K8BaseFabric::pair_ag16(
         if (!use_xor_pacing) {
             const uint64_t wseq2 = ++wire_op_seq_;
             const uint32_t slot2 = GpuDirectRingControl::slot_index_for_seq(wseq2);
+            if (!wait_for_local_tx_slot(slot2)) return false;
             const size_t tx2_off = layout_.tx_slot_offset(slot2);
             std::memcpy(slab_base_ + tx2_off, in_bytes + done, chunk);
             std::memcpy(slab_base_ + tx2_off + chunk, dp_chunk_ptr, chunk);
@@ -1653,10 +1703,9 @@ bool K2K8BaseFabric::pair_ag16(
             }
         } else {
             /* Hop 2b (>512 KiB): 7-Phase K_8 XOR Conflict-Free Pairwise Schedule */
-            if (scratch_bundle_u8_.size() < pair_bytes) {
-                scratch_bundle_u8_.resize(pair_bytes);
-            }
-            uint8_t* bundle = scratch_bundle_u8_.data();
+            size_t bundle_off = 0u;
+            if (!reserve_xor_broadcast_source(bundle_off)) return false;
+            uint8_t* bundle = slab_base_ + bundle_off;
             std::memcpy(bundle, in_bytes + done, chunk);
             std::memcpy(bundle + chunk, dp_chunk_ptr, chunk);
             if (!release_rx_slot_credit(slot1, dp, S16HcaRole::kDirectRail0, wseq1)) {
@@ -1668,17 +1717,12 @@ bool K2K8BaseFabric::pair_ag16(
                 const uint32_t peer = topo_.k8_xor_phase_peer_rank(my_rank_, phase);
                 const uint64_t wseq_p = ++wire_op_seq_;
                 const uint32_t slot_p = GpuDirectRingControl::slot_index_for_seq(wseq_p);
-                const size_t tx_p_off = layout_.tx_slot_offset(slot_p);
-
-                std::memcpy(slab_base_ + tx_p_off, bundle, pair_bytes);
-                s16_host_osh_barrier();
-
                 if (!post_one_to_one_striped(
                         slot_p,
                         wseq_p,
                         peer,
                         true,
-                        tx_p_off,
+                        bundle_off,
                         layout_.rx_peer_offset(slot_p, my_rank_),
                         pair_bytes)) {
                     return false;
@@ -1780,6 +1824,7 @@ bool K2K8BaseFabric::rs16_bf16(
         if (!use_xor) {
             const uint64_t wseq1 = ++wire_op_seq_;
             const uint32_t slot1 = GpuDirectRingControl::slot_index_for_seq(wseq1);
+            if (!wait_for_local_tx_slot(slot1)) return false;
             const size_t tx1_base = layout_.tx_slot_offset(slot1);
 
             for (uint8_t dst_pos = 0u; dst_pos < 8u; ++dst_pos) {
@@ -1841,6 +1886,7 @@ bool K2K8BaseFabric::rs16_bf16(
 
                 const uint64_t wseq_p = ++wire_op_seq_;
                 const uint32_t slot_p = GpuDirectRingControl::slot_index_for_seq(wseq_p);
+                if (!wait_for_local_tx_slot(slot_p)) return false;
                 const size_t tx_p_off = layout_.tx_slot_offset(slot_p);
 
                 std::memcpy(
@@ -1923,6 +1969,7 @@ bool K2K8BaseFabric::rs16_bf16(
         const size_t direct_bytes = 3u * chunk * sizeof(float);
         const uint64_t wseq2 = ++wire_op_seq_;
         const uint32_t slot2 = GpuDirectRingControl::slot_index_for_seq(wseq2);
+        if (!wait_for_local_tx_slot(slot2)) return false;
         const size_t tx2_off = layout_.tx_slot_offset(slot2);
 
         float* tx2_f32 = reinterpret_cast<float*>(slab_base_ + tx2_off);
@@ -1973,14 +2020,44 @@ bool K2K8BaseFabric::ar16_f32(
     size_t num_elems)
 {
     (void)seq;
+    return ar16_f32_impl(local_partial, out_reduced, num_elems);
+}
+
+bool K2K8BaseFabric::ar16_f32_to_bf16(
+    uint64_t seq,
+    const float* local_partial,
+    bf16_t* out_reduced,
+    size_t num_elems)
+{
+    (void)seq;
+    return ar16_f32_impl(local_partial, out_reduced, num_elems);
+}
+
+template <typename Out>
+bool K2K8BaseFabric::ar16_f32_impl(
+    const float* local_partial,
+    Out* out_reduced,
+    size_t num_elems)
+{
+    static_assert(std::is_same_v<Out, float> || std::is_same_v<Out, bf16_t>);
     if (!base_ready_.load(std::memory_order_acquire) || check_fault_latched()) return false;
     note_data_plane_collective_sync();
     if (num_elems == 0u) return true;
     if (!local_partial || !out_reduced) return false;
 
     if (world_size_ == 1u) {
-        if (out_reduced != local_partial) {
-            std::memcpy(out_reduced, local_partial, num_elems * sizeof(float));
+        if constexpr (std::is_same_v<Out, float>) {
+            if (out_reduced != local_partial) {
+                std::memcpy(out_reduced, local_partial, num_elems * sizeof(float));
+            }
+        } else {
+            // Byte stores keep forward compaction valid when both pointers
+            // refer to the same allocation with different element types.
+            auto* dst = reinterpret_cast<uint8_t*>(out_reduced);
+            for (size_t i = 0; i < num_elems; ++i) {
+                const bf16_t rounded = bf16_t::from_float(local_partial[i]);
+                std::memcpy(dst + i * sizeof(bf16_t), &rounded, sizeof(rounded));
+            }
         }
         return true;
     }
@@ -1990,6 +2067,7 @@ bool K2K8BaseFabric::ar16_f32(
         if (nbytes > layout_.tx_per_slot_bytes || nbytes > layout_.rx_per_peer_bytes) return false;
         const uint64_t wseq = ++wire_op_seq_;
         const uint32_t slot = GpuDirectRingControl::slot_index_for_seq(wseq);
+        if (!wait_for_local_tx_slot(slot)) return false;
         const size_t tx_off = layout_.tx_slot_offset(slot);
         std::memcpy(slab_base_ + tx_off, local_partial, nbytes);
         s16_host_osh_barrier();
@@ -2001,7 +2079,7 @@ bool K2K8BaseFabric::ar16_f32(
             }
         }
         std::vector<const float*> ptrs(world_size_, nullptr);
-        ptrs[my_rank_] = local_partial;
+        ptrs[my_rank_] = reinterpret_cast<const float*>(slab_base_ + tx_off);
         for (uint32_t p = 0u; p < world_size_; ++p) {
             if (p == my_rank_) continue;
             if (!wait_one_to_one_striped(slot, wseq, p, true, nbytes)) return false;
@@ -2010,7 +2088,7 @@ bool K2K8BaseFabric::ar16_f32(
         float vals[S16_MAX_WORLD_SIZE]{};
         for (size_t i = 0u; i < num_elems; ++i) {
             for (uint32_t p = 0u; p < world_size_; ++p) vals[p] = ptrs[p][i];
-            out_reduced[i] = canonical_tree_sum_f32_n(vals, world_size_);
+            out_reduced[i] = final_round<Out>(canonical_tree_sum_f32_n(vals, world_size_));
         }
         for (uint32_t p = 0u; p < world_size_; ++p) {
             if (p == my_rank_) continue;
@@ -2035,6 +2113,7 @@ bool K2K8BaseFabric::ar16_f32(
         /* Hop 1: Exchange full FP32 vector across 1:1 cross-island Direct DAC */
         const uint64_t wseq1 = ++wire_op_seq_;
         const uint32_t slot1 = GpuDirectRingControl::slot_index_for_seq(wseq1);
+        if (!wait_for_local_tx_slot(slot1)) return false;
         const size_t tx1_off = layout_.tx_slot_offset(slot1);
         std::memcpy(slab_base_ + tx1_off, local_partial, total_bytes);
         s16_host_osh_barrier();
@@ -2050,6 +2129,7 @@ bool K2K8BaseFabric::ar16_f32(
         /* Stage `[my_vec | dp_vec]` for Hop 2 Switch broadcast */
         const uint64_t wseq2 = ++wire_op_seq_;
         const uint32_t slot2 = GpuDirectRingControl::slot_index_for_seq(wseq2);
+        if (!wait_for_local_tx_slot(slot2)) return false;
         const size_t tx2_off = layout_.tx_slot_offset(slot2);
         const size_t pair_bytes = 2u * total_bytes;
 
@@ -2141,34 +2221,41 @@ bool K2K8BaseFabric::ar16_f32(
     }
     if (max_pass_elems == 0u) return false;
 
-    /* Snapshot input if out_reduced aliases local_partial across multi-pass execution */
-    std::vector<float> alias_copy;
-    const float* src_f32 = local_partial;
-    if (out_reduced == local_partial && num_elems > max_pass_elems) {
-        alias_copy.assign(local_partial, local_partial + num_elems);
-        src_f32 = alias_copy.data();
-    }
-
+    // Only completed sums may be narrowed. The size regime, pass boundaries,
+    // switch RS and direct-hop transfers are always determined in FP32.
+    constexpr auto combine = [] {
+        if constexpr (std::is_same_v<Out, bf16_t>) return combine_canonical_island_subtrees_to_bf16;
+        else return combine_canonical_island_subtrees_f32;
+    }();
+    // The first output write follows all input reads for this pass. When
+    // compacting in place its end never reaches the next pass's FP32 input.
     size_t pass_base = 0u;
     while (pass_base < num_elems) {
         const size_t pass_elems = std::min(max_pass_elems, num_elems - pass_base);
-        const float* pass_in = src_f32 + pass_base;
-        float* pass_out      = out_reduced + pass_base;
+        const float* pass_in = local_partial + pass_base;
+        Out* pass_out        = out_reduced + pass_base;
 
         size_t my_chunk_off = 0u, my_chunk_len = 0u;
         partition_8way_chunk(pass_elems, my_pos, my_chunk_off, my_chunk_len);
 
-        auto& island_chunks = scratch_island_a_f32_;
-        for (uint8_t p = 0u; p < 8u; ++p) {
-            if (island_chunks[p].size() < my_chunk_len) island_chunks[p].resize(my_chunk_len);
-        }
+        std::array<const float*, 8> island_chunks{};
+        island_chunks[my_pos] = pass_in + my_chunk_off;
 
         /* Hop 1: SWITCH_RS8 */
         if (!use_xor_schedule) {
             const uint64_t wseq1 = ++wire_op_seq_;
             const uint32_t slot1 = GpuDirectRingControl::slot_index_for_seq(wseq1);
+            if (!wait_for_local_tx_slot(slot1)) return false;
             const size_t tx1_off = layout_.tx_slot_offset(slot1);
-            std::memcpy(slab_base_ + tx1_off, pass_in, pass_elems * sizeof(float));
+            // The local shard never goes on the wire.
+            const size_t tail = my_chunk_off + my_chunk_len;
+            if (my_chunk_off > 0u) {
+                std::memcpy(slab_base_ + tx1_off, pass_in, my_chunk_off * sizeof(float));
+            }
+            if (tail < pass_elems) {
+                std::memcpy(slab_base_ + tx1_off + tail * sizeof(float), pass_in + tail,
+                            (pass_elems - tail) * sizeof(float));
+            }
             s16_host_osh_barrier();
 
             for (uint8_t dst_pos = 0u; dst_pos < 8u; ++dst_pos) {
@@ -2192,35 +2279,19 @@ bool K2K8BaseFabric::ar16_f32(
                 }
                 last_sent_slot_seq_[slot1][peer] = wseq1;
             }
-            /* Overlap local chunk copy with Hop-1 RDMA flight across switch */
-            if (my_chunk_len > 0u) {
-                std::memcpy(
-                    island_chunks[my_pos].data(),
-                    pass_in + my_chunk_off,
-                    my_chunk_len * sizeof(float));
-            }
             for (uint8_t src_pos = 0u; src_pos < 8u; ++src_pos) {
                 if (src_pos == my_pos) continue;
                 const uint32_t peer = topo_.rank_at(my_grp, src_pos);
                 const S16HcaRole expected_rail = topo_.select_switch_multi_peer_hca(peer, my_rank_);
                 if (!wait_for_peer_rx_flag(slot1, peer, expected_rail, wseq1)) return false;
                 note_peer_wire_seq(peer, wseq1);
-                if (my_chunk_len > 0u) {
-                    std::memcpy(
-                        island_chunks[src_pos].data(),
-                        slab_base_ + layout_.rx_peer_offset(slot1, peer),
-                        my_chunk_len * sizeof(float));
-                }
+                // Keep the RX view until the direct-hop subtrees are formed.
+                island_chunks[src_pos] = reinterpret_cast<const float*>(
+                    slab_base_ + layout_.rx_peer_offset(slot1, peer));
                 /* Hop 3 (wseq3 = wseq1 + 2) exchanges packets with all 7 switch peers before
                  * ar16_f32 returns, advancing max_observed_peer_seq_[peer] > wseq1 with 0 ACKs! */
             }
         } else {
-            if (my_chunk_len > 0u) {
-                std::memcpy(
-                    island_chunks[my_pos].data(),
-                    pass_in + my_chunk_off,
-                    my_chunk_len * sizeof(float));
-            }
             xor_7phase_ops_.fetch_add(1ULL, std::memory_order_relaxed);
             for (uint32_t phase = 1u; phase <= S16ClusterTopology::kK8XorPhases; ++phase) {
                 const uint32_t peer = topo_.k8_xor_phase_peer_rank(my_rank_, phase);
@@ -2230,6 +2301,7 @@ bool K2K8BaseFabric::ar16_f32(
 
                 const uint64_t wseq_p = ++wire_op_seq_;
                 const uint32_t slot_p = GpuDirectRingControl::slot_index_for_seq(wseq_p);
+                if (!wait_for_local_tx_slot(slot_p)) return false;
                 const size_t tx_p_off = layout_.tx_slot_offset(slot_p);
                 if (send_len > 0u) {
                     std::memcpy(
@@ -2254,10 +2326,12 @@ bool K2K8BaseFabric::ar16_f32(
                     return false;
                 }
                 if (my_chunk_len > 0u) {
-                    std::memcpy(
-                        island_chunks[peer_pos].data(),
-                        slab_base_ + layout_.rx_peer_offset(slot_p, peer),
-                        my_chunk_len * sizeof(float));
+                    // XOR returns the credit immediately, so retain this shard.
+                    auto& saved = scratch_island_a_f32_[peer_pos];
+                    if (saved.size() < my_chunk_len) saved.resize(my_chunk_len);
+                    std::memcpy(saved.data(), slab_base_ + layout_.rx_peer_offset(slot_p, peer),
+                                my_chunk_len * sizeof(float));
+                    island_chunks[peer_pos] = saved.data();
                 }
                 if (!release_rx_slot_credit(slot_p, peer, S16HcaRole::kSwitchRail0, wseq_p)) {
                     return false;
@@ -2266,40 +2340,33 @@ bool K2K8BaseFabric::ar16_f32(
         }
 
         /* Hop 2: DIRECT_AR2 across 8 parallel 200GbE cross-island DAC links */
-        for (size_t s = 0u; s < 3u; ++s) {
-            if (scratch_sub_f32_[s].size() < my_chunk_len) scratch_sub_f32_[s].resize(my_chunk_len);
-        }
-        auto& sub0 = scratch_sub_f32_[0];
-        auto& sub1 = scratch_sub_f32_[1];
-        auto& sub2 = scratch_sub_f32_[2];
-        if (my_chunk_len > 0u) {
-            if (my_grp == 0u) {
-                compute_island_a_canonical_subtrees(
-                    island_chunks[7].data(), island_chunks[6].data(),
-                    island_chunks[4].data(), island_chunks[5].data(),
-                    island_chunks[3].data(), island_chunks[2].data(),
-                    island_chunks[1].data(), island_chunks[0].data(),
-                    sub0.data(), sub1.data(), sub2.data(), my_chunk_len);
-            } else {
-                compute_island_b_canonical_subtrees(
-                    island_chunks[6].data(), island_chunks[7].data(),
-                    island_chunks[0].data(), island_chunks[1].data(),
-                    island_chunks[2].data(), island_chunks[3].data(),
-                    island_chunks[5].data(), island_chunks[4].data(),
-                    sub0.data(), sub1.data(), sub2.data(), my_chunk_len);
-            }
-        }
-
         const size_t direct_bytes = 3u * my_chunk_len * sizeof(float);
         const uint64_t wseq2 = ++wire_op_seq_;
         const uint32_t slot2 = GpuDirectRingControl::slot_index_for_seq(wseq2);
+        if (!wait_for_local_tx_slot(slot2)) return false;
         const size_t tx2_off = layout_.tx_slot_offset(slot2);
+        // Produce all three canonical subtrees directly in the registered TX slot.
+        float* sub0 = reinterpret_cast<float*>(slab_base_ + tx2_off);
+        float* sub1 = sub0 + my_chunk_len;
+        float* sub2 = sub1 + my_chunk_len;
         if (my_chunk_len > 0u) {
-            float* tx2_f32 = reinterpret_cast<float*>(slab_base_ + tx2_off);
-            std::memcpy(tx2_f32,                    sub0.data(), my_chunk_len * sizeof(float));
-            std::memcpy(tx2_f32 + my_chunk_len,     sub1.data(), my_chunk_len * sizeof(float));
-            std::memcpy(tx2_f32 + 2u * my_chunk_len,sub2.data(), my_chunk_len * sizeof(float));
+            if (my_grp == 0u) {
+                compute_island_a_canonical_subtrees(
+                    island_chunks[7], island_chunks[6],
+                    island_chunks[4], island_chunks[5],
+                    island_chunks[3], island_chunks[2],
+                    island_chunks[1], island_chunks[0],
+                    sub0, sub1, sub2, my_chunk_len);
+            } else {
+                compute_island_b_canonical_subtrees(
+                    island_chunks[6], island_chunks[7],
+                    island_chunks[0], island_chunks[1],
+                    island_chunks[2], island_chunks[3],
+                    island_chunks[5], island_chunks[4],
+                    sub0, sub1, sub2, my_chunk_len);
+            }
         }
+
         s16_host_osh_barrier();
 
         if (!post_one_to_one_striped(
@@ -2314,14 +2381,14 @@ bool K2K8BaseFabric::ar16_f32(
             const float* rx2_f32 =
                 reinterpret_cast<const float*>(slab_base_ + layout_.rx_peer_offset(slot2, dp));
             if (my_grp == 0u) {
-                combine_canonical_island_subtrees_f32(
-                    sub0.data(), sub1.data(), sub2.data(),
+                combine(
+                    sub0, sub1, sub2,
                     rx2_f32, rx2_f32 + my_chunk_len, rx2_f32 + 2u * my_chunk_len,
                     pass_out + my_chunk_off, my_chunk_len);
             } else {
-                combine_canonical_island_subtrees_f32(
+                combine(
                     rx2_f32, rx2_f32 + my_chunk_len, rx2_f32 + 2u * my_chunk_len,
-                    sub0.data(), sub1.data(), sub2.data(),
+                    sub0, sub1, sub2,
                     pass_out + my_chunk_off, my_chunk_len);
             }
         }
@@ -2333,12 +2400,13 @@ bool K2K8BaseFabric::ar16_f32(
         if (!use_xor_schedule) {
             const uint64_t wseq3 = ++wire_op_seq_;
             const uint32_t slot3 = GpuDirectRingControl::slot_index_for_seq(wseq3);
+            if (!wait_for_local_tx_slot(slot3)) return false;
             const size_t tx3_off = layout_.tx_slot_offset(slot3);
             if (my_chunk_len > 0u) {
                 std::memcpy(
                     slab_base_ + tx3_off,
                     pass_out + my_chunk_off,
-                    my_chunk_len * sizeof(float));
+                    my_chunk_len * sizeof(Out));
             }
             s16_host_osh_barrier();
 
@@ -2352,7 +2420,7 @@ bool K2K8BaseFabric::ar16_f32(
                         rail,
                         tx3_off,
                         layout_.rx_peer_offset(slot3, my_rank_),
-                        my_chunk_len * sizeof(float),
+                        my_chunk_len * sizeof(Out),
                         peer_rx_flag_slab_offset(slot3, my_rank_, rail),
                         wseq3,
                         true,
@@ -2373,13 +2441,19 @@ bool K2K8BaseFabric::ar16_f32(
                     std::memcpy(
                         pass_out + p_off,
                         slab_base_ + layout_.rx_peer_offset(slot3, peer),
-                        p_len * sizeof(float));
+                        p_len * sizeof(Out));
                 }
                 if (!release_rx_slot_credit(slot3, peer, expected_rail, wseq3)) {
                     return false;
                 }
             }
         } else {
+            size_t shard_off = 0u;
+            if (!reserve_xor_broadcast_source(shard_off)) return false;
+            if (my_chunk_len > 0u) {
+                std::memcpy(slab_base_ + shard_off, pass_out + my_chunk_off, my_chunk_len * sizeof(Out));
+            }
+            s16_host_osh_barrier();
             xor_7phase_ops_.fetch_add(1ULL, std::memory_order_relaxed);
             for (uint32_t phase = 1u; phase <= S16ClusterTopology::kK8XorPhases; ++phase) {
                 const uint32_t peer = topo_.k8_xor_phase_peer_rank(my_rank_, phase);
@@ -2389,34 +2463,25 @@ bool K2K8BaseFabric::ar16_f32(
 
                 const uint64_t wseq_p = ++wire_op_seq_;
                 const uint32_t slot_p = GpuDirectRingControl::slot_index_for_seq(wseq_p);
-                const size_t tx_p_off = layout_.tx_slot_offset(slot_p);
-                if (my_chunk_len > 0u) {
-                    std::memcpy(
-                        slab_base_ + tx_p_off,
-                        pass_out + my_chunk_off,
-                        my_chunk_len * sizeof(float));
-                }
-                s16_host_osh_barrier();
-
                 if (!post_one_to_one_striped(
                         slot_p,
                         wseq_p,
                         peer,
                         true,
-                        tx_p_off,
+                        shard_off,
                         layout_.rx_peer_offset(slot_p, my_rank_),
-                        my_chunk_len * sizeof(float))) {
+                        my_chunk_len * sizeof(Out))) {
                     return false;
                 }
                 if (!wait_one_to_one_striped(
-                        slot_p, wseq_p, peer, true, p_len * sizeof(float))) {
+                        slot_p, wseq_p, peer, true, p_len * sizeof(Out))) {
                     return false;
                 }
                 if (p_len > 0u) {
                     std::memcpy(
                         pass_out + p_off,
                         slab_base_ + layout_.rx_peer_offset(slot_p, peer),
-                        p_len * sizeof(float));
+                        p_len * sizeof(Out));
                 }
                 if (!release_rx_slot_credit(slot_p, peer, S16HcaRole::kSwitchRail0, wseq_p)) {
                     return false;
@@ -2471,6 +2536,7 @@ bool K2K8BaseFabric::ar16_bf16(
     {
         const uint64_t wseq1 = ++wire_op_seq_;
         const uint32_t slot1 = GpuDirectRingControl::slot_index_for_seq(wseq1);
+        if (!wait_for_local_tx_slot(slot1)) return false;
         const size_t tx1_off = layout_.tx_slot_offset(slot1);
         std::memcpy(slab_base_ + tx1_off, local_partial, total_bf16_bytes);
         s16_host_osh_barrier();
@@ -2491,6 +2557,7 @@ bool K2K8BaseFabric::ar16_bf16(
 
         const uint64_t wseq2 = ++wire_op_seq_;
         const uint32_t slot2 = GpuDirectRingControl::slot_index_for_seq(wseq2);
+        if (!wait_for_local_tx_slot(slot2)) return false;
         const size_t tx2_off = layout_.tx_slot_offset(slot2);
         const size_t pair_bytes = 2u * total_bf16_bytes;
 
@@ -2600,6 +2667,7 @@ bool K2K8BaseFabric::ar16_bf16(
         if (!use_xor_schedule) {
             const uint64_t wseq1 = ++wire_op_seq_;
             const uint32_t slot1 = GpuDirectRingControl::slot_index_for_seq(wseq1);
+            if (!wait_for_local_tx_slot(slot1)) return false;
             const size_t tx1_off = layout_.tx_slot_offset(slot1);
 
             /* Stage and immediately post each peer's 1/8th shard (skipping my_pos!) so
@@ -2673,6 +2741,7 @@ bool K2K8BaseFabric::ar16_bf16(
             uint32_t peer_cur = topo_.k8_xor_phase_peer_rank(my_rank_, 1u);
             size_t send_off_cur = 0u, send_len_cur = 0u;
             partition_8way_chunk(pass_elems, topo_.entry(peer_cur).island_pos, send_off_cur, send_len_cur);
+            if (!wait_for_local_tx_slot(slot_cur)) return false;
             if (send_len_cur > 0u) {
                 std::memcpy(
                     slab_base_ + layout_.tx_slot_offset(slot_cur),
@@ -2709,6 +2778,7 @@ bool K2K8BaseFabric::ar16_bf16(
                     peer_nxt = topo_.k8_xor_phase_peer_rank(my_rank_, phase + 1u);
                     partition_8way_chunk(
                         pass_elems, topo_.entry(peer_nxt).island_pos, send_off_nxt, send_len_nxt);
+                    if (!wait_for_local_tx_slot(slot_nxt)) return false;
                     if (send_len_nxt > 0u) {
                         std::memcpy(
                             slab_base_ + layout_.tx_slot_offset(slot_nxt),
@@ -2799,6 +2869,7 @@ bool K2K8BaseFabric::ar16_bf16(
         const size_t direct_bytes = 3u * my_chunk_len * sizeof(float);
         const uint64_t wseq2 = ++wire_op_seq_;
         const uint32_t slot2 = GpuDirectRingControl::slot_index_for_seq(wseq2);
+        if (!wait_for_local_tx_slot(slot2)) return false;
         const size_t tx2_off = layout_.tx_slot_offset(slot2);
         if (my_chunk_len > 0u) {
             float* tx2_f32 = reinterpret_cast<float*>(slab_base_ + tx2_off);
@@ -2839,6 +2910,7 @@ bool K2K8BaseFabric::ar16_bf16(
         if (!use_xor_schedule) {
             const uint64_t wseq3 = ++wire_op_seq_;
             const uint32_t slot3 = GpuDirectRingControl::slot_index_for_seq(wseq3);
+            if (!wait_for_local_tx_slot(slot3)) return false;
             const size_t tx3_off = layout_.tx_slot_offset(slot3);
             if (my_chunk_len > 0u) {
                 std::memcpy(
@@ -2910,6 +2982,7 @@ bool K2K8BaseFabric::ar16_bf16(
             uint64_t wseq_cur = ++wire_op_seq_;
             uint32_t slot_cur = GpuDirectRingControl::slot_index_for_seq(wseq_cur);
             uint32_t peer_cur = topo_.k8_xor_phase_peer_rank(my_rank_, 1u);
+            if (!wait_for_local_tx_slot(slot_cur)) return false;
             if (my_chunk_len > 0u) {
                 std::memcpy(
                     slab_base_ + layout_.tx_slot_offset(slot_cur),
@@ -2943,6 +3016,7 @@ bool K2K8BaseFabric::ar16_bf16(
                     slot_nxt = GpuDirectRingControl::slot_index_for_seq(wseq_nxt);
                     peer_nxt = topo_.k8_xor_phase_peer_rank(my_rank_, phase + 1u);
                     if (!slot_staged[slot_nxt]) {
+                        if (!wait_for_local_tx_slot(slot_nxt)) return false;
                         if (my_chunk_len > 0u) {
                             std::memcpy(
                                 slab_base_ + layout_.tx_slot_offset(slot_nxt),
@@ -3160,6 +3234,7 @@ bool K2K8BaseFabric::ep16_dispatch_mxfp8(
     }
     const uint64_t wseq1 = ++wire_op_seq_;
     const uint32_t slot1 = GpuDirectRingControl::slot_index_for_seq(wseq1);
+    if (!wait_for_local_tx_slot(slot1)) return false;
     const size_t tx1_off = layout_.tx_slot_offset(slot1);
     {
         SparsePacketWireHdr phdr{};
@@ -3209,6 +3284,7 @@ bool K2K8BaseFabric::ep16_dispatch_mxfp8(
         }
         const uint64_t wseq_p = ++wire_op_seq_;
         const uint32_t slot_p = GpuDirectRingControl::slot_index_for_seq(wseq_p);
+        if (!wait_for_local_tx_slot(slot_p)) return false;
         const size_t tx_p_off = layout_.tx_slot_offset(slot_p);
 
         SparsePacketWireHdr phdr{};
@@ -3427,6 +3503,7 @@ bool K2K8BaseFabric::ep16_combine_latent_f32(
         }
         const uint64_t wseq_p = ++wire_op_seq_;
         const uint32_t slot_p = GpuDirectRingControl::slot_index_for_seq(wseq_p);
+        if (!wait_for_local_tx_slot(slot_p)) return false;
         const size_t tx_p_off = layout_.tx_slot_offset(slot_p);
 
         SparsePacketWireHdr phdr{};
@@ -3480,6 +3557,7 @@ bool K2K8BaseFabric::ep16_combine_latent_f32(
     }
     const uint64_t wseq2 = ++wire_op_seq_;
     const uint32_t slot2 = GpuDirectRingControl::slot_index_for_seq(wseq2);
+    if (!wait_for_local_tx_slot(slot2)) return false;
     const size_t tx2_off = layout_.tx_slot_offset(slot2);
     {
         SparsePacketWireHdr phdr{};
@@ -3562,6 +3640,7 @@ bool K2K8BaseFabric::owner_cache_gather_queries(
         const uint32_t slot = GpuDirectRingControl::slot_index_for_seq(wseq);
 
         if (!is_owner) {
+            if (!wait_for_local_tx_slot(slot)) return false;
             const size_t tx_off = layout_.tx_slot_offset(slot);
             std::memcpy(slab_base_ + tx_off, src_bytes + done, chunk);
             s16_host_osh_barrier();
@@ -3648,6 +3727,7 @@ bool K2K8BaseFabric::owner_cache_scatter_outputs(
         const uint32_t slot = GpuDirectRingControl::slot_index_for_seq(wseq);
 
         if (is_owner) {
+            if (!wait_for_local_tx_slot(slot)) return false;
             const size_t tx_base = layout_.tx_slot_offset(slot);
             for (uint8_t dst_pos = 0u; dst_pos < 8u; ++dst_pos) {
                 if (dst_pos == my_pos) continue;

@@ -374,6 +374,12 @@ void test_python_safetensors_packer_interop() {
     S16_PACK_ASSERT(draft.draft_tokens.size() == 4u);
 
     /* 5. Load all 16 Python-generated EP=8 x MoE-TP=2 .s16p shards in C++ PackVmmLoader */
+    const std::string part16 = tdir + "/part16";
+    const std::string split = "python3 -B tests/make_part16_fixture.py '" + st_k31 + "' '" + part16 + "'";
+    S16_PACK_ASSERT(std::system(split.c_str()) == 0);
+    SafetensorsLoadOptions opts{};
+    opts.worker_threads = 2u;
+    opts.drop_page_cache = false;
     uint64_t ref_digest = 0ULL;
     for (uint32_t r = 0u; r < 16u; ++r) {
         char pbuf[512]{};
@@ -386,7 +392,57 @@ void test_python_safetensors_packer_interop() {
         S16_PACK_ASSERT(shard.header().rank == r);
         if (r == 0u) ref_digest = shard.header().layout_digest;
         else         S16_PACK_ASSERT(shard.header().layout_digest == ref_digest);
+
+        // Compare pre-sharded SafeTensors streaming with independent Python
+        // slicing of the unsharded checkpoint, including the padded A_log.
+        uint32_t ep = 16u, tp = 1u;
+        S16_PACK_ASSERT(probe_safetensors_pack_topology(part16.c_str(), cfg, r, 16u, ep, tp, &err));
+        S16_PACK_ASSERT(ep == 8u && tp == 2u);
+        PackVmmLoader live;
+        S16_PACK_ASSERT(load_safetensors_into_pack_loader(
+            part16.c_str(), nullptr, cfg, r, 16u, ep, tp, live, opts, &err) == S16_OK);
+        auto compare = [&](const std::string& name, bool scale = false) {
+            const auto* a = live.find_entry(name);
+            const auto* b = shard.find_entry(name);
+            S16_PACK_ASSERT(a && b);
+            if (scale) {
+                std::vector<ue8m0_t> lhs, rhs;
+                S16_PACK_ASSERT(live.decode_scales_row_major(*a, a->shape[0], a->shape[1], lhs));
+                S16_PACK_ASSERT(shard.decode_scales_row_major(*b, a->shape[0], a->shape[1], rhs));
+                S16_PACK_ASSERT(lhs.size() == rhs.size() && !lhs.empty());
+                S16_PACK_ASSERT(std::memcmp(lhs.data(), rhs.data(), lhs.size()) == 0);
+            } else {
+                S16_PACK_ASSERT(a->dtype == b->dtype && a->nbytes == b->nbytes);
+                S16_PACK_ASSERT(std::memcmp(live.tensor_ptr(*a), shard.tensor_ptr(*b), a->nbytes) == 0);
+            }
+        };
+        compare(k31_tensor_name(S16_PAT_LM_HEAD));
+        compare(k31_tensor_name(S16_PAT_KDA_A_LOG, 0));
+        // The streamed forget projection is replicated. Compare every rank
+        // with the full one-rank Python tensor, not its historical TP slice.
+        const auto fa_name = k31_tensor_name(S16_PAT_KDA_F_A_PROJ, 0);
+        const auto* fa = live.find_entry(fa_name);
+        S16_PACK_ASSERT(fa && (fa->flags & S16_TENSOR_FLAG_REPLICATED));
+        S16_PACK_ASSERT(fa->shape[0] == cfg.kda_forget_rank && fa->shape[1] == cfg.hidden_size);
+        S16_PACK_ASSERT(fa->nbytes == cfg.kda_forget_rank * cfg.hidden_size * sizeof(bf16_t));
+        S16_PACK_ASSERT(live.tensor_bf16(fa_name) && py_main.tensor_bf16(fa_name));
+        S16_PACK_ASSERT(std::memcmp(live.tensor_bf16(fa_name), py_main.tensor_bf16(fa_name), fa->nbytes) == 0);
+        compare(k31_tensor_name(S16_PAT_DENSE_MLP_DOWN_PROJ, 0));
+        compare(k31_tensor_name(S16_PAT_MOE_GATE_WEIGHT, 1));
+        compare(k31_tensor_name(S16_PAT_MOE_ROUTED_DOWN_PROJ, 1));
+        compare(k31_tensor_name(S16_PAT_MOE_ROUTED_UP_PROJ, 1));
+        compare(k31_tensor_name(S16_PAT_MOE_SHARED_DOWN_PROJ, 1));
+        for (int32_t e = (r / tp) * 2u; e < static_cast<int32_t>((r / tp + 1u) * 2u); ++e) {
+            compare(k31_stacked_w13_name(1, e, false));
+            compare(k31_stacked_w13_name(1, e, true), true);
+            compare(k31_tensor_name(S16_PAT_MOE_EXPERT_W2_PACKED, 1, e));
+            compare(k31_tensor_name(S16_PAT_MOE_EXPERT_W2_SCALE, 1, e), true);
+        }
     }
+    PackVmmLoader bad;
+    S16_PACK_ASSERT(load_safetensors_into_pack_loader(
+        (part16 + "/malformed").c_str(), nullptr, cfg, 0u, 16u, 8u, 2u, bad, opts, &err) == S16_ERR_PACK_CORRUPT);
+    S16_PACK_ASSERT(err.find("Incompatible MXFP4 expert shape") != std::string::npos);
 
     remove_dir_recursive(tdir);
 }

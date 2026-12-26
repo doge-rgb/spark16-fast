@@ -135,6 +135,48 @@ void kda_safe_gate_f32(
     }
 }
 
+// Independent linear oracle with the same precision boundary as the WY oracle.
+// Keep FP64 scratch within a chunk and round only the persisted state to FP32.
+// Otherwise a one-bit difference before the gated projection can change a top-k tie.
+static void kda_linear_prefill_ref(
+    const float* q_hat, const float* k_hat, const float* v_conv,
+    const float* g_log, const float* beta, const float* initial,
+    float* committed, float* out, uint32_t rows, uint32_t heads, uint32_t dim)
+{
+    const size_t stride = static_cast<size_t>(dim) * dim;
+    const double scale = 1.0 / std::sqrt(static_cast<double>(dim));
+    std::vector<double> state(stride), decay(dim);
+    for (uint32_t h = 0; h < heads; ++h) {
+        std::copy_n(initial + h * stride, stride, state.data());
+        for (uint32_t t = 0; t < rows; ++t) {
+            const size_t th = static_cast<size_t>(t) * heads + h;
+            const size_t off = th * dim;
+            for (uint32_t d = 0; d < dim; ++d) {
+                decay[d] = std::exp(static_cast<double>(g_log[off + d]));
+            }
+            for (uint32_t v = 0; v < dim; ++v) {
+                double* row = state.data() + static_cast<size_t>(v) * dim;
+                double pred = 0.0;
+                for (uint32_t d = 0; d < dim; ++d) {
+                    row[d] *= decay[d];
+                    pred += row[d] * k_hat[off + d];
+                }
+                const double delta = beta[th] * (v_conv[off + v] - pred);
+                double readout = 0.0;
+                for (uint32_t d = 0; d < dim; ++d) {
+                    row[d] += delta * k_hat[off + d];
+                    readout += row[d] * q_hat[off + d];
+                }
+                out[off + v] = static_cast<float>(scale * readout);
+            }
+            if ((t + 1u) % S16_K31_KDA_CHUNK_BT == 0u) {
+                for (double& x : state) x = static_cast<float>(x);
+            }
+        }
+        if (committed) std::copy_n(state.data(), stride, committed + h * stride);
+    }
+}
+
 void kda_recurrent_tree_forward_f32(
     const float* q_hat,
     const float* k_hat,
@@ -159,51 +201,19 @@ void kda_recurrent_tree_forward_f32(
     const size_t state_elems = static_cast<size_t>(head_dim) * head_dim;
     const float s_kda        = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
-    if (!parent_idx) {
-        /* Linear sequence optimization: O(D^2) rolling scratch without mutating committed_ssm */
-        std::vector<float> cur_s(state_elems);
-        for (uint32_t h = 0u; h < local_heads; ++h) {
-            std::memcpy(
-                cur_s.data(),
-                committed_ssm + static_cast<size_t>(h) * state_elems,
-                state_elems * sizeof(float));
-            for (uint32_t t = 0u; t < num_tree_nodes; ++t) {
-                const size_t th = static_cast<size_t>(t) * local_heads + h;
-                kda_apply_rank1_step_f32(
-                    cur_s.data(),
-                    cur_s.data(),
-                    k_hat + th * head_dim,
-                    v_conv + th * head_dim,
-                    g_log + th * head_dim,
-                    beta[th],
-                    head_dim);
-
-                const float* qt = q_hat + th * head_dim;
-                float* ot       = out_attn_f32 + th * head_dim;
-                for (uint32_t v = 0u; v < head_dim; ++v) {
-                    const float* s_row = cur_s.data() + static_cast<size_t>(v) * head_dim;
-                    float acc = 0.0f;
-                    for (uint32_t d = 0u; d < head_dim; ++d) {
-                        acc += s_row[d] * (s_kda * qt[d]);
-                    }
-                    ot[v] = acc;
-                }
-            }
-        }
-        return;
-    }
-
-    /* Branching topological parent-pointer tree: committed_ssm remains strictly untouched! */
-    std::vector<float> tree_states(static_cast<size_t>(num_tree_nodes) * state_elems, 0.0f);
+    // A linear FP32 scan needs a single rolling state. Trees retain each parent
+    // so siblings always start from the same state, without modifying committed_ssm.
+    const size_t scratch_rows = parent_idx ? num_tree_nodes : 1u;
+    std::vector<float> tree_states(scratch_rows * state_elems);
 
     for (uint32_t h = 0u; h < local_heads; ++h) {
         const float* base_s = committed_ssm + static_cast<size_t>(h) * state_elems;
         for (uint32_t i = 0u; i < num_tree_nodes; ++i) {
-            const int16_t p = parent_idx[i];
+            const int16_t p = parent_idx ? parent_idx[i] : (i == 0u ? -1 : 0);
             const float* prev_s =
                 (p < 0) ? base_s
                         : (tree_states.data() + static_cast<size_t>(p) * state_elems);
-            float* next_s = tree_states.data() + static_cast<size_t>(i) * state_elems;
+            float* next_s = tree_states.data() + (parent_idx ? i * state_elems : 0u);
 
             const size_t ih = static_cast<size_t>(i) * local_heads + h;
             kda_apply_rank1_step_f32(
@@ -547,6 +557,11 @@ void kda_layer_forward_ref(
     f32_to_bf16_vec(k_f32, k_raw_bf16);
     f32_to_bf16_vec(v_f32, v_raw_bf16);
 
+    // The gate kernels consume BF16 projections and evaluate the nonlinearities in FP32.
+    for (auto* proj : {&a_raw_f32, &b_raw_f32, &g_out_f32}) {
+        for (float& x : *proj) x = bf16_t::from_float(x).to_float();
+    }
+
     if (out_tree_raw_qkv) {
         /* Pack [T, 3, P] for per-head/per-channel Delta-Log conv_state replay */
         for (uint32_t t = 0u; t < num_tokens; ++t) {
@@ -607,6 +622,11 @@ void kda_layer_forward_ref(
             q_hat.data(), k_hat.data(), v_conv.data(), g_log.data(), beta.data(),
             inout_ssm_state, attn_raw.data(),
             num_tokens, Nh, D);
+    } else if (!tree_parent_idx && num_tokens > 1u) {
+        kda_linear_prefill_ref(
+            q_hat.data(), k_hat.data(), v_conv.data(), g_log.data(), beta.data(),
+            inout_ssm_state, commit_linear_state_inplace ? inout_ssm_state : nullptr,
+            attn_raw.data(), num_tokens, Nh, D);
     } else {
         kda_recurrent_tree_forward_f32(
             q_hat.data(), k_hat.data(), v_conv.data(), g_log.data(), beta.data(),
@@ -617,16 +637,9 @@ void kda_layer_forward_ref(
             const size_t state_sz = static_cast<size_t>(D) * D;
             for (uint32_t h = 0u; h < Nh; ++h) {
                 float* sh = inout_ssm_state + static_cast<size_t>(h) * state_sz;
-                for (uint32_t t = 0u; t < num_tokens; ++t) {
-                    const size_t th = static_cast<size_t>(t) * Nh + h;
-                    kda_apply_rank1_step_f32(
-                        sh, sh,
-                        k_hat.data() + th * D,
-                        v_conv.data() + th * D,
-                        g_log.data() + th * D,
-                        beta[th],
-                        D);
-                }
+                kda_apply_rank1_step_f32(
+                    sh, sh, k_hat.data() + h * D, v_conv.data() + h * D,
+                    g_log.data() + h * D, beta[h], D);
             }
         }
     }
@@ -655,7 +668,7 @@ void kda_layer_forward_ref(
     }
 
     std::vector<float> out_f32(static_cast<size_t>(num_tokens) * H);
-    gemm_bf16_f32(gated_bf16.data(), w.o_proj, out_f32.data(), num_tokens, H, P);
+    tp_output_projection_f32(gated_bf16.data(), w.o_proj, out_f32.data(), num_tokens, H, P, false);
     for (size_t i = 0u; i < out_f32.size(); ++i) {
         out_attn_bf16[i] = bf16_t::from_float(out_f32[i]);
     }
@@ -746,7 +759,7 @@ void dsa_indexer_nope_topk_ref(
     gemm_bf16_f32(c_q_normed, wq_b, q_idx_raw.data(), num_queries, Q_idx, R_q);
     gemm_bf16_f32(h_in, weights_proj, w_idx_raw.data(), num_queries, H_idx, H);
 
-    const float head_gate_scale = 1.0f / std::sqrt(static_cast<float>(D_idx));
+    const float head_gate_scale = 1.0f / std::sqrt(static_cast<float>(D_idx * H_idx));
     for (float& wv : w_idx_raw) {
         wv *= head_gate_scale;
     }
@@ -1021,7 +1034,7 @@ void sparse_mla_nope_forward_ref(
     }
 
     std::vector<float> out_f32(static_cast<size_t>(num_queries) * H);
-    gemm_bf16_f32(u_gated_bf16.data(), o_proj, out_f32.data(), num_queries, H, O_dim);
+    tp_output_projection_f32(u_gated_bf16.data(), o_proj, out_f32.data(), num_queries, H, O_dim, false);
     for (size_t i = 0u; i < out_f32.size(); ++i) {
         out_attn_bf16[i] = bf16_t::from_float(out_f32[i]);
     }
@@ -1110,6 +1123,26 @@ void moe_router_noaux_tc_ref(
     }
 }
 
+static std::vector<bf16_t> dense_situ_activation(
+    const bf16_t* h_in, const bf16_t* gate_proj, const bf16_t* up_proj,
+    uint32_t num_tokens, uint32_t hidden_size, uint32_t intermediate_size,
+    float situ_beta, float situ_linear_beta)
+{
+    const size_t ti = static_cast<size_t>(num_tokens) * intermediate_size;
+    std::vector<float> gate_f32(ti);
+    std::vector<float> up_f32(ti);
+    gemm_bf16_f32(h_in, gate_proj, gate_f32.data(), num_tokens, intermediate_size, hidden_size);
+    gemm_bf16_f32(h_in, up_proj, up_f32.data(), num_tokens, intermediate_size, hidden_size);
+
+    std::vector<bf16_t> gate_bf16(ti), up_bf16(ti), act_bf16(ti);
+    for (size_t i = 0u; i < ti; ++i) {
+        gate_bf16[i] = bf16_t::from_float(gate_f32[i]);
+        up_bf16[i]   = bf16_t::from_float(up_f32[i]);
+    }
+    situ_and_mul_bf16(gate_bf16.data(), up_bf16.data(), act_bf16.data(), ti, situ_beta, situ_linear_beta);
+    return act_bf16;
+}
+
 void dense_situ_mlp_forward_ref(
     const bf16_t* h_in,
     const bf16_t* gate_proj,
@@ -1125,21 +1158,11 @@ void dense_situ_mlp_forward_ref(
     if (!h_in || !gate_proj || !up_proj || !down_proj || !out_ffn_bf16 || num_tokens == 0u) {
         return;
     }
-    const size_t ti = static_cast<size_t>(num_tokens) * intermediate_size;
-    std::vector<float> gate_f32(ti);
-    std::vector<float> up_f32(ti);
-    gemm_bf16_f32(h_in, gate_proj, gate_f32.data(), num_tokens, intermediate_size, hidden_size);
-    gemm_bf16_f32(h_in, up_proj, up_f32.data(), num_tokens, intermediate_size, hidden_size);
-
-    std::vector<bf16_t> gate_bf16(ti), up_bf16(ti), act_bf16(ti);
-    for (size_t i = 0u; i < ti; ++i) {
-        gate_bf16[i] = bf16_t::from_float(gate_f32[i]);
-        up_bf16[i]   = bf16_t::from_float(up_f32[i]);
-    }
-    situ_and_mul_bf16(gate_bf16.data(), up_bf16.data(), act_bf16.data(), ti, situ_beta, situ_linear_beta);
-
+    const auto act_bf16 = dense_situ_activation(h_in, gate_proj, up_proj, num_tokens, hidden_size,
+                                                intermediate_size, situ_beta, situ_linear_beta);
     std::vector<float> out_f32(static_cast<size_t>(num_tokens) * hidden_size);
-    gemm_bf16_f32(act_bf16.data(), down_proj, out_f32.data(), num_tokens, hidden_size, intermediate_size);
+    tp_output_projection_f32(act_bf16.data(), down_proj, out_f32.data(),
+                             num_tokens, hidden_size, intermediate_size, false);
     for (size_t i = 0u; i < out_f32.size(); ++i) {
         out_ffn_bf16[i] = bf16_t::from_float(out_f32[i]);
     }
@@ -1240,21 +1263,15 @@ void latent_moe_forward_ref(
             num_tokens, H_lat, cfg.rms_norm_eps);
     }
 
-    std::vector<float> y_routed_f32(static_cast<size_t>(num_tokens) * H);
-    gemm_bf16_f32(z_norm_bf16.data(), routed_up_proj, y_routed_f32.data(), num_tokens, H, H_lat);
-
-    /* 5. Shared BF16 Experts (2 fused experts in 7168-D space) */
-    std::vector<bf16_t> y_shared_bf16(static_cast<size_t>(num_tokens) * H);
-    dense_situ_mlp_forward_ref(
-        h_in, shared_gate_proj, shared_up_proj, shared_down_proj,
-        y_shared_bf16.data(), num_tokens, H, I_sh,
-        cfg.situ_beta, cfg.situ_linear_beta);
-
-    /* 6. Combine routed + shared outputs */
-    for (size_t i = 0u; i < y_routed_f32.size(); ++i) {
-        const float yr = bf16_t::from_float(y_routed_f32[i]).to_float();
-        const float ys = y_shared_bf16[i].to_float();
-        out_ffn_bf16[i] = bf16_t::from_float(yr + ys);
+    /* 5. Accumulate the routed and shared projections in FP32 on each
+     * logical shard. Round once after their common TP reduction. */
+    const auto shared_act = dense_situ_activation(h_in, shared_gate_proj, shared_up_proj,
+                                                 num_tokens, H, I_sh, cfg.situ_beta, cfg.situ_linear_beta);
+    std::vector<float> y_f32(static_cast<size_t>(num_tokens) * H);
+    tp_output_projection_f32(z_norm_bf16.data(), routed_up_proj, y_f32.data(),
+                             num_tokens, H, H_lat, false, shared_act.data(), shared_down_proj, I_sh);
+    for (size_t i = 0u; i < y_f32.size(); ++i) {
+        out_ffn_bf16[i] = bf16_t::from_float(y_f32[i]);
     }
 }
 

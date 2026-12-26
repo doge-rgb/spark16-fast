@@ -1178,6 +1178,12 @@ public:
         float* out_reduced,
         size_t num_elems) override;
 
+    bool ar16_f32_to_bf16(
+        uint64_t seq,
+        const float* local_partial,
+        bf16_t* out_reduced,
+        size_t num_elems) override;
+
     bool ep16_dispatch_mxfp8(
         uint64_t seq,
         const Ep16DispatchTokenHeader* send_headers,
@@ -1213,6 +1219,9 @@ public:
         void* out_local_o_slice) override;
 
 protected:
+    template <typename Out>
+    bool ar16_f32_impl(const float* local_partial, Out* out_reduced, size_t num_elems);
+
     bool init_base_slab_state(
         const S16ClusterTopology& topo,
         uint32_t my_rank,
@@ -1292,6 +1301,8 @@ protected:
 
     void note_peer_wire_seq(uint32_t src_rank, uint64_t wseq) noexcept;
     bool wait_for_tx_slot_credit(uint32_t slot_idx, uint32_t dst_rank) noexcept;
+    bool wait_for_local_tx_slot(uint32_t slot_idx) noexcept;
+    bool reserve_xor_broadcast_source(size_t& local_tx_off) noexcept;
     bool release_rx_slot_credit(
         uint32_t slot_idx,
         uint32_t src_rank,
@@ -1345,7 +1356,6 @@ protected:
     std::array<std::vector<float>, 8> scratch_island_a_f32_{};
     std::array<std::vector<float>, 8> scratch_island_b_f32_{};
     std::array<std::vector<float>, 6> scratch_sub_f32_{};
-    std::vector<uint8_t>              scratch_bundle_u8_{};
 
     /* 1-Sided RDMA Control Ring state (protected against concurrent proxy relay on Rank 3) */
     std::mutex            ctrl_mu_;

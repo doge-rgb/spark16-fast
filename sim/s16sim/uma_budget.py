@@ -1,21 +1,21 @@
 """
-Exact per-node 128 GB UMA memory budget planner for `spark16-fast`.
+Per-node 128 GB UMA planning estimates for `spark16-fast`.
 
-Matches `include/s16_kv_state.hpp`, `include/s16_rdma.hpp`, and
-`docs/roofline-and-targets.md` §3.1:
+KDA byte counts follow the runtime layout. Weight sharding and workspace
+sizes are analytical estimates. Measure live MemAvailable before deployment.
   - Target weights (`1,454.068 GiB / 16` = `90.88 GiB`: `84.195 GiB` MXFP4 + `6.680 GiB` BF16/F32)
-  - 16-way sharded `DSpark` weights (`0.28 GiB`)
+  - 16-way sharded `DSpark` weights (`0.29 GiB`)
   - 3-slot `HOST_NUMA` Direct-MR RDMA slab + fixed `cudaMalloc` workspace (`~0.80 GiB`)
   - 8-way intra-switch `OwnerCache` KV pool (`5,200 B/tok/GPU` = `5.083 GiB` @ `1,049,600` tokens)
   - 69-layer KDA recurrent state (`26.785 MiB/slot` committed) + **Delta-Log Replay KDA**
-    (`~3.25 MiB/slot` rank-1 tree delta log) vs naive `W`-branch copies (`W * 25.875 MiB/slot` OOM!)
-  - BF16-compressed Radix KDA snapshots (`13.852 MiB/snapshot/node`)
+    (`955,512 B/row` rank-1 tree delta log) vs naive `W`-branch copies (`W * 25.875 MiB/slot` OOM!)
+  - Native FP32/BF16 Radix KDA snapshots (`26.785 MiB/snapshot/node`)
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from .hardware import GB10_NODE, KIMI_K31_MODEL, Gb10NodeSpec, KimiK31ModelSpec
 
@@ -48,11 +48,11 @@ class UmaBudgetConfig:
     max_slots: int = 64
     max_tree_nodes: int = 32
     kda_tree_mode: str = "delta_log"  # "delta_log" | "naive_branch_copies"
-    radix_kda_snapshots: int = 295    # 295 snapshots = 4.00 GiB (590 = 8.00 GiB)
-    compress_radix_kda_bf16: bool = True
+    radix_kda_snapshots: int = 64     # device pool limit
+    compress_radix_kda_bf16: bool = False
     dense_mxfp8_opt_in: bool = False
     clean_mem_available_gib: float = 117.89  # Worst-node clean boot MemAvailable (spark-01..03)
-    uma_safe_floor_gib: float = 5.25         # Within mandatory 4.5-8.0 GiB MemAvailable floor
+    uma_safe_floor_gib: float = 8.0
 
 
 @dataclass(frozen=True)
@@ -70,6 +70,7 @@ class UmaBudgetReport:
     kda_committed_mib_per_slot: float
     kda_tree_scratch_mib_per_slot: float
     kda_total_gib: float
+    dspark_state_gib: float
     radix_snapshot_mib_each: float
     radix_snapshots_gib: float
     total_resident_gib: float
@@ -83,7 +84,7 @@ def compute_uma_budget(
     node: Gb10NodeSpec = GB10_NODE,
     model: KimiK31ModelSpec = KIMI_K31_MODEL,
 ) -> UmaBudgetReport:
-    """Computes exact per-node UMA memory allocation and checks OS safety floor."""
+    """Estimates resident memory for a configuration and checks its projected floor."""
     if cfg.world_size <= 0 or cfg.max_slots <= 0 or cfg.max_tree_nodes <= 0:
         raise ValueError("world_size, max_slots, and max_tree_nodes must be positive")
     if cfg.kda_tree_mode not in ("delta_log", "naive_branch_copies"):
@@ -97,10 +98,8 @@ def compute_uma_budget(
         dense_bytes_per_node *= (1.03125 / 2.0)
     target_weights_gib = (routed_bytes_per_node + dense_bytes_per_node) / GIB
 
-    # Companion DSpark 4.38 GiB (4.70 GB) sharded 16-way (~0.274-0.280 GiB)
+    # Ideal partition of the 62-tensor checkpoint. Replicated scales and padding are extra.
     dspark_weights_gib = (model.dspark_checkpoint_bytes / cfg.world_size) / GIB
-    # Account for 256B tensor alignment / metadata slab rounding to match 0.28 GiB
-    dspark_weights_gib = max(dspark_weights_gib, 0.28 * (16.0 / cfg.world_size))
 
     # 3-slot HOST_NUMA Direct-MR ring (<= 128 MiB) + fixed cudaMalloc compute workspace = 0.80 GiB
     direct_slab_bytes = compute_direct_slab_bytes(cfg.world_size, max_collective_payload_bytes=2_097_152)
@@ -138,20 +137,11 @@ def compute_uma_budget(
     conv_bytes_bf16 = layer_heads * 3 * D * conv_hist * 2  # 953,856 B = 0.9097 MiB
     committed_slot_bytes = ssm_bytes_f32 + conv_bytes_bf16  # 28,085,760 B = 26.7847 MiB
 
-    # Per verify node delta tuple: (k_hat[128], v[128], g[128] BF16 + beta F32) + raw (q,k,v BF16)
-    delta_per_node = layer_heads * ((3 * D * 2) + 4) + layer_heads * (3 * D * 2)  # 637,560 B = 0.6080 MiB
-
+    # The device reserves one row per configured slot and verify node, including W=1.
+    # The recurrence uses FP32 k, v, g, beta. Raw conv inputs are BF16.
+    delta_per_node = layer_heads * ((3 * D + 1) * 4 + 3 * D * 2)
     if cfg.kda_tree_mode == "delta_log":
-        # Pooled per-step rank-1 tree delta log + kernel workspace (~3.25 MiB/slot ceiling at W<=32,
-        # exact delta log = W * 0.608 MiB capped/pooled across active verify rows; we reserve
-        # max(W * delta_per_node / 6, min(W, 5.34) * delta_per_node) -> ~3.25 MiB/slot at W=32)
-        # Note: even unpooled W=5..6 or pooled 2048-row delta log + scratch = ~3.25 MiB/slot!
-        pooled_verify_rows = max(2048, cfg.max_slots * min(cfg.max_tree_nodes, 8))
-        # At C=64..256 with W=8 verify nodes/slot (or C=1..64 with W=32), pooled log is <= 3.25 MiB/slot
-        effective_nodes_per_slot = min(cfg.max_tree_nodes, max(8, 2048 // max(cfg.max_slots, 1)))
-        tree_scratch_bytes_per_slot = int(effective_nodes_per_slot * delta_per_node * (3.25 / (8 * 0.6080246)))
-        if cfg.max_tree_nodes == 1:
-            tree_scratch_bytes_per_slot = 0
+        tree_scratch_bytes_per_slot = cfg.max_tree_nodes * delta_per_node
         total_kda_bytes = cfg.max_slots * (committed_slot_bytes + tree_scratch_bytes_per_slot)
     else:
         # Naive branch materialization: W copies of 25.875 MiB FP32 ssm_state per slot!
@@ -169,8 +159,19 @@ def compute_uma_budget(
     radix_snap_mib = snap_bytes_each / MIB
     radix_snapshots_gib = (cfg.radix_kda_snapshots * snap_bytes_each) / GIB
 
+    # 5. The draft stores one BF16 K/V ring per slot and prefix snapshot.
+    # Each slot also keeps the rank-local FC columns of up to 32 accepted rows.
+    dspark_state_gib = 0.0
+    if cfg.max_tree_nodes > 1:
+        positions = model.dspark_sliding_window + model.dspark_block_size
+        kv_dim = (model.dspark_num_kv_heads // cfg.world_size) * model.dspark_head_dim
+        ring_bytes = positions * 2 * kv_dim * 2 * model.dspark_num_layers
+        fc_cols = (len(model.dspark_tap_layers) * model.hidden_size) // cfg.world_size
+        pending_bytes = cfg.max_slots * model.dspark_max_tree_nodes * fc_cols * 2
+        dspark_state_gib = ((cfg.max_slots + cfg.radix_kda_snapshots) * ring_bytes + pending_bytes) / GIB
+
     total_resident_gib = (
-        static_subtotal_gib + owner_cache_kv_gib + kda_total_gib + radix_snapshots_gib
+        static_subtotal_gib + owner_cache_kv_gib + kda_total_gib + radix_snapshots_gib + dspark_state_gib
     )
     remaining_gib = cfg.clean_mem_available_gib - total_resident_gib
     fits = (remaining_gib >= cfg.uma_safe_floor_gib) and (total_resident_gib <= node.safe_envelope_max_gib)
@@ -203,6 +204,7 @@ def compute_uma_budget(
         kda_committed_mib_per_slot=kda_committed_mib,
         kda_tree_scratch_mib_per_slot=kda_scratch_mib,
         kda_total_gib=kda_total_gib,
+        dspark_state_gib=dspark_state_gib,
         radix_snapshot_mib_each=radix_snap_mib,
         radix_snapshots_gib=radix_snapshots_gib,
         total_resident_gib=total_resident_gib,
@@ -216,7 +218,7 @@ def compare_delta_log_vs_naive_sweep(
     slot_counts: Tuple[int, ...] = (1, 8, 16, 24, 32, 64, 128, 256),
     tree_width: int = 32,
     kv_pool_tokens: int = 1_049_600,
-    radix_snapshots: int = 295,
+    radix_snapshots: int = 64,
 ) -> List[Tuple[UmaBudgetReport, UmaBudgetReport]]:
     """Returns paired `(delta_log_report, naive_branch_report)` across `C = 1..256`."""
     pairs: List[Tuple[UmaBudgetReport, UmaBudgetReport]] = []

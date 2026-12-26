@@ -1,12 +1,21 @@
 # First-Principles Roofline & Target Decomposition (`spark16-fast`)
 
+## 2026-12-26 live measurements
+
+The qualification runs used CUDA 13.0.88 (`sm_121a`), drivers `580.196.07` on 15 nodes and `620.73.04` on `spark-15`, and a 2,200 MHz clock cap. The checkpoint identifiers below apply to every live row.
+
+### Initial deployment checks
+
+The first working OwnerCache deployment used 64 slots, a 262,144-token KV pool and a 2,048-row prefill limit. A bounded 128-token sweep over three requests per setting measured 10.04 tok/s at W=1 and 17.87 tok/s at W=4 with greedy sampling. At 8,192 input tokens the three-needle test passed both requests. Cold TTFT was 74.087 s and warm TTFT was 0.942 s with 8,064 tokens reused. These are short diagnostic runs before the sampler and reduction-order fixes.
+
+The 93-layer target executes one batched forward for a verify tree. Each layer has two output reductions. Short decode also uses 92 down-projection gathers, 92 latent reductions before routed normalization, 24 query gathers, 48 OwnerCache exchanges and an embedding reduction. That adds up to 443 model collectives. Drafting, sampling, long-context indexing and the prefill head have separate traffic. The 186 output reductions alone understate actual communication.
+
 ## Measurement Boundary, Baseline Anchoring & Default Precision Policy
 
 1. **Strict Separation of Measured vs. Inferred vs. Theoretical Target:**
    - **Target Model Checkpoint:** `Blackfrost-Research/Kimi-K3.1-Pro-DERISKED-v2` @ `85018f0b8b8724ae033e283a58e4562b7b6e2584` (`2,780,095,495,552` total params; `104,352,612,352` active GEMM params/tok = `208.71 GFLOPs/tok`; `1,561,217,377,280 B` = `1,454.068 GiB` across 96 SafeTensors shards).
-   - **Companion Draft Checkpoint:** `Inferact/Kimi-K3.1-Pro-DSpark` @ `50f5a10c9385fb9a225c534dda8f7a1f5ae87110` (`65` BF16 tensors, `4.70 GB` / `4.38 GiB`).
+   - **Companion Draft Checkpoint:** `Inferact/Kimi-K3.1-Pro-DSpark` @ `50f5a10c9385fb9a225c534dda8f7a1f5ae87110` (`62` BF16 tensors, `4.96 GB` / `4.62 GiB`).
    - **Baseline Container:** `lmsysorg/sglang:spark@sha256:7627fd3644f0fd606d3ca62fd294fe5f1501fa10ed3f33f3f6090264e4b10676`.
-   - **Current `spark16-fast` Live Cluster Benchmark Status:** **`not measured (cluster powered off for cooling)`**.
    - **Outcome Semantics:** `PASS`, `partial`, `failed`, `unsafe`, and `not measured` are distinct states and never conflated.
 2. **Primary Baseline Anchor (`R6v4` / `R6v5`, Newest Tested):**
    - All headline speedup multipliers in `spark16-fast` are anchored directly against the best measured 16-node SGLang profiles **`R6v4` / `R6v5`** (`2026-12-26`) and **`R6v2` / `R3`** (`2026-12-24..25`). Earlier `Config C` (`2026-12-17`) and 15-node `PP=15` (`2026-12-06`) results appear strictly as historical context rows.
@@ -62,20 +71,20 @@ Measured directly on `spark-00..spark-15` (Ubuntu 24.04 ARM64 `7.0.0-1027-nvidia
 
 ## 3. Per-Node UMA Memory Budget & Bytes-Read-Per-Step Physics
 
-### 3.1 Per-Node 128 GB UMA Allocation Budget (`110.0 – 113.4 GiB` Safe Envelope)
+### 3.1 Memory per node
 
-Clean boot on `7.0.0-1027-nvidia` provides **`117.89 – 118.62 GiB` `MemAvailable`**. Enforcing the mandatory **`>= 4.5 – 8.0 GiB` OS/UMA safety floor** yields a **`110.0 – 113.4 GiB / node`** ceiling:
+The allocator checks Linux `MemAvailable` against the requested bytes and an 8 GiB reserve. The rows below are estimates for capacity planning. Only the sampled minima in the live table measure available memory. The arithmetic partition of a checkpoint omits replicated tensors, transient workspaces, alignment and the runtime.
 
-| Per-Node Resident Pool (`TP=16` + 8-Way `OwnerCache`) | Exact Footprint / Node | Backing Allocator & Architectural Note |
-| :--- | ---: | :--- |
-| **Target Model Weights (`1,454.068 GiB / 16`)** | **`90.88 GiB`** | `cudaMalloc` slab (`84.19 GiB` MXFP4 routed + `6.68 GiB` BF16/FP32 dense & vision) |
-| **16-Way Sharded `DSpark` Weights (`4.38 GiB / 16`)** | **`0.28 GiB`** | `cudaMalloc` slab (5 Qwen3-SWA layers + `fc` + BF16 `VanillaMarkov(512)` + `confidence_head`) |
-| **`HOST_NUMA` Direct-MR RDMA Ring + Compute Scratch** | **`~0.80 GiB`** | `cuMemCreate(HOST_NUMA)` 3-slot Direct-MR ring (`<= 128 MiB`) + fixed `cudaMalloc` compute workspace |
-| **Static Subtotal (Weights + Drafter + RDMA/Scratch)** | **`~91.96 GiB`** | Leaves **`18.04 – 21.44 GiB / node`** inside the `110.0–113.4 GiB` safe ceiling |
-| **`1,049,600`-Token `OwnerCache` MLA + DSA KV Pool** | **`5.08 GiB`** | Elastic 2 MiB `cuMemCreate(DEVICE)` VMM (`5,200 B/tok/GPU` = `16,400` pages × `332,800 B`) |
-| **`C = 64..256` KDA Slots (Delta-Log Replay Tree Commit)** | **`1.88 – 7.52 GiB`** | `26.785 MiB/slot` committed (`25.875 MiB` FP32 `ssm_state` + `0.910 MiB` BF16 `conv_state`) + **`~3.25 MiB/slot` rank-1 tree delta log** *(avoids `32 × 25.875 = 828 MiB/slot` branch OOM!)* |
-| **BF16-Compressed Radix KDA Block Snapshots** | **`4.00 – 8.00 GiB`** | `13.85 MiB/snapshot/node` (`12.94 MiB` BF16 `ssm_state` + `0.91 MiB` `conv_state` -> `295..590` cached Radix checkpoints) |
-| **Peak Resident Total (`1.05M` KV + `C = 64..256` Slots)** | **`102.9 – 112.6 GiB`** | Preserves **`>= 5.3 – 15.0 GiB` `MemAvailable`** on every node with zero runtime NVMe spilling |
+| Allocation | GiB per node | Basis |
+| --- | ---: | --- |
+| Target | 90.88 | 1,454.068 GiB divided by 16 |
+| Draft | 0.29 | 4,959,959,810 bytes divided by 16 |
+| OwnerCache and DSA keys | 1.27 | 262,144 tokens at 5,200 bytes per token |
+| KDA state and replay | 2.585 | 64 slots at 26.785 MiB plus 16 rows at 955,512 bytes each per slot |
+| KDA snapshots | 1.674 | 64 snapshots of FP32 recurrent state and BF16 convolution history |
+| DSpark context | 0.322 | 64 active rings and 64 snapshot rings, plus pending fusion inputs |
+
+The 1,049,600-token pool in the roofline model would require 5.08 GiB for KV and DSA keys alone. The runtime grows activation buffers with the number of active rows. The simulated memory total cannot guarantee safe startup or the peak footprint of a long prefill.
 
 ### 3.2 Per-Node DRAM Bytes Read Per Target Forward Step (`@ 245 GB/s` Sustained UMA)
 
@@ -91,14 +100,14 @@ Clean boot on `7.0.0-1027-nvidia` provides **`117.89 – 118.62 GiB` `MemAvailab
 #### `T = 0` Cauchy-Schwarz `lm_head` Pruning Scope vs. Default `T = 1.0, top_p = 0.95` 16-Way Sharded `sm_121a` GPU Verification
 - **Scope of 2-Stage 4-Bit Cauchy-Schwarz `> 99%` Vocab Pruning:** Certified Q4 upper-bound pruning (`36.7 MB` Q4 + `< 1%` BF16 refinement, saving `109 MB/GPU` = `0.44 ms/step`) applies **strictly to `T == 0` (`kGreedy`) and narrow `top_k <= 64`**.
 - **Unpruned `lm_head` & Why Full-Vocab `PAIR_AG16` to Host CPU Is Forbidden at `T > 0`:** Under Kimi K3.1 Pro's default **`T = 1.0, top_p = 0.95`**, `lm_head` streams all **`10,240` local vocab rows** (`146.8 MB/GPU` BF16 $\to$ **`+0.60 ms/step`** @ `245 GB/s`, already included in `6.967 GB`). Naively AllGathering full-vocab logits to host CPU for verification (`256 × 16 × 163,840 = 6.71 × 10^8` FP32 logits = **`2.68 GB`** at `M = 4,096`, or `1.34 GB` at `M = 2,048`) plus host CPU softmax/`top_p` sorting would add **`> 300 ms/step`**.
-- **16-Way Vocab-Sharded `sm_121a` GPU Fused Verification (`+0.4 .. 1.8 ms/step` at `M <= 2,048`):** `spark16-fast` executes fused `root -> node` ancestor `presence_penalty`/`frequency_penalty` + per-node `</think>`-deferred grammar mask + `/T` + distributed `top_p` dual-pivot/histogram threshold (`64 B/row` `AR16` summary, or `8 B/row` `PAIR_AG16` unnormalized Gumbel-Max when `top_p = 1.0`) + Philox `kSharedGumbel`/Point-Mass Tree Verification **directly on `sm_121a`**, returning only **`32 B/slot` `TreeVerifyOutcome`** to host (`s16::cpu_ref::verify_speculative_tree_ref` is retained as the bit-accurate host CPU oracle).
+- **Vocabulary-parallel verification.** The 16 shards each hold 10,240 output rows. Greedy verification gathers target winners across the batch. Stochastic verification uses distributed radix selection over score and token ID for top-k and top-p. Older simulator costs predate this implementation and require separate calibration.
 
 ---
 
 ## 4. Analytical Decomposition across the Five Target Regimes
 
 > [!IMPORTANT]
-> Live cluster execution of `spark16-fast` is **`not measured (cluster powered off for cooling)`**. All targets below are derived strictly from the byte/FLOP tables above and anchored against **`R6v4` / `R6v5` / `R6v2` / `R3`**.
+> All targets below are derived strictly from the byte/FLOP tables above and anchored against **`R6v4` / `R6v5` / `R6v2` / `R3`**.
 
 ### Metric 1: `C = 1` Single-Stream Decode Floor & `Tree-DSpark` Ceiling (vs. `R3` `12.50` & `R6v4` `28.15 tok/s`)
 - **Lossless Non-Speculative (`M = 1`) Physical Ceiling:**

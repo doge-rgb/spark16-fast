@@ -221,7 +221,7 @@ void ShardedModelWeights::init_from_seed(
             const uint32_t P_loc = H_loc * D_kda;
             const uint32_t P_off = my_rank * P_loc;
             const uint32_t Rf    = cfg.kda_forget_rank;
-            const uint32_t Rf_loc= Rf / W;
+            const uint32_t Rf_loc = Rf / W;
 
             fill_mat(ly.attn_g_proj, S16_PAT_ATTN_G_PROJ, L, P_off, P_loc, 0u, H, sc_h);
             fill_mat(ly.attn_o_proj, S16_PAT_ATTN_O_PROJ, L, 0u, H, P_off, P_loc,
@@ -556,7 +556,9 @@ bool ShardedModelWeights::load_from_s16p_file(
             const uint32_t D_kda  = cfg.kda_head_dim;
             const uint32_t P_loc  = H_loc * D_kda;
             const uint32_t Rf     = cfg.kda_forget_rank;
-            const uint32_t Rf_loc = Rf / W;
+            const auto* fa = loader.find_entry(pack::k31_tensor_name(S16_PAT_KDA_F_A_PROJ, L));
+            const uint32_t Rf_loc = fa && fa->nbytes == static_cast<size_t>(Rf) * H * sizeof(bf16_t)
+                                        ? Rf : Rf / W;
             const uint32_t K_conv = cfg.kda_short_conv_kernel;
 
             if (!load_bf16_exact(loader, pack::k31_tensor_name(S16_PAT_ATTN_G_PROJ, L), static_cast<size_t>(P_loc) * H, ly.attn_g_proj) ||
@@ -942,8 +944,8 @@ void init_kv_kda_metadata_only_for_gpu(
     const uint32_t clamped_slots = std::clamp<uint32_t>(max_slots, 1u, S16_MAX_SLOTS);
     store.kda_delta_mgr.init(kda_geom, clamped_slots, std::max<uint32_t>(2048u, clamped_slots * 8u));
 
-    const uint32_t max_snaps = std::max<uint32_t>(64u, store.kv_vmm.max_pages());
-    store.kda_snap_pool.init(max_snaps, true);
+    const uint32_t max_snaps = KdaSnapshotPool::gpu_capacity(store.kv_vmm.max_pages());
+    store.kda_snap_pool.init(max_snaps, false);
     store.radix_cache.init(&store.kv_vmm, &store.kda_snap_pool, 0x533136ULL);
 
     store.mla_ord_to_owned_slot.fill(-1);
@@ -1253,6 +1255,10 @@ bool execute_distributed_forward(
     StepForwardResult& out_result,
     bool is_prefill_step)
 {
+#if defined(__clang__)
+    // Match the scalar MLA and MoE oracles at BF16 rounding boundaries.
+#pragma clang fp contract(off)
+#endif
     (void)topo;
     if (!rows || num_rows == 0u) return false;
 
@@ -1398,16 +1404,22 @@ bool execute_distributed_forward(
                 mix_scratch.data(), h_in.data(),
                 num_rows, H, NB, cfg.rms_norm_eps);
             if (prev_tap >= 0 && static_cast<uint32_t>(prev_tap) < cfg.dspark_num_taps) {
+                // A boundary has moved the folded prefix into the last bank slot.
+                auto prefix = [&](uint32_t row) {
+                    return cfg.writes_attn_res_bank_pre_attn(l)
+                        ? res_bank.data() + (static_cast<size_t>(row) * NB + nvb - 1u) * H
+                        : running_p.data() + static_cast<size_t>(row) * H;
+                };
                 for (uint32_t r = 0u; r < num_rows; ++r) {
                     std::memcpy(
                         out_result.dspark_row_taps.data() +
                             static_cast<size_t>(r) * tap_dim + static_cast<size_t>(prev_tap) * H,
-                        mix_scratch.data() + static_cast<size_t>(r) * H,
+                        prefix(r),
                         H * sizeof(bf16_t));
                 }
                 std::memcpy(
                     out_result.dspark_last_row_taps.data() + static_cast<size_t>(prev_tap) * H,
-                    mix_scratch.data() + static_cast<size_t>(num_rows - 1u) * H,
+                    prefix(num_rows - 1u),
                     H * sizeof(bf16_t));
             }
         }
@@ -1426,7 +1438,7 @@ bool execute_distributed_forward(
             const uint32_t D_kda = cfg.kda_head_dim;
             const uint32_t P_loc = H_loc * D_kda;
             const uint32_t Rf    = cfg.kda_forget_rank;
-            const uint32_t Rf_loc= Rf / W;
+            const uint32_t Rf_loc = ly.kda_f_a_proj.size() == static_cast<size_t>(Rf) * H ? Rf : Rf / W;
 
             std::vector<float> q_raw_f(static_cast<size_t>(num_rows) * P_loc);
             std::vector<float> k_raw_f(static_cast<size_t>(num_rows) * P_loc);
@@ -1446,7 +1458,7 @@ bool execute_distributed_forward(
             std::vector<bf16_t> fa_loc_bf16(fa_loc.size());
             for (size_t i = 0u; i < fa_loc.size(); ++i) fa_loc_bf16[i] = bf16_t::from_float(fa_loc[i]);
             std::vector<bf16_t> fa_full_bf16(static_cast<size_t>(num_rows) * Rf);
-            if (W > 1u) {
+            if (Rf_loc != Rf) {
                 /* Gather [W, num_rows, Rf_loc] and transpose to [num_rows, Rf] */
                 std::vector<bf16_t> gathered(static_cast<size_t>(W) * num_rows * Rf_loc);
                 ag_bytes(fa_loc_bf16.data(), fa_loc_bf16.size() * sizeof(bf16_t), gathered.data());
@@ -1464,6 +1476,11 @@ bool execute_distributed_forward(
 
             std::vector<float> a_raw_f(static_cast<size_t>(num_rows) * P_loc);
             cpu_ref::gemm_bf16_f32(fa_full_bf16.data(), ly.kda_f_b_proj.data(), a_raw_f.data(), num_rows, P_loc, Rf);
+
+            // Match the BF16 inputs to the device forget, beta, and output gates.
+            for (auto* proj : {&a_raw_f, &b_raw_f, &g_out_f}) {
+                for (float& x : *proj) x = bf16_t::from_float(x).to_float();
+            }
 
             std::vector<bf16_t> q_raw_b(q_raw_f.size()), k_raw_b(k_raw_f.size()), v_raw_b(v_raw_f.size());
             for (size_t i = 0u; i < q_raw_f.size(); ++i) {
@@ -1643,7 +1660,8 @@ bool execute_distributed_forward(
             }
 
             std::vector<float> o_partial(static_cast<size_t>(num_rows) * H, 0.0f);
-            cpu_ref::gemm_bf16_f32(o_gated_bf16.data(), ly.attn_o_proj.data(), o_partial.data(), num_rows, H, P_loc);
+            cpu_ref::tp_output_projection_f32(o_gated_bf16.data(), ly.attn_o_proj.data(), o_partial.data(),
+                                              num_rows, H, P_loc, W > 1u);
             ar_f32(o_partial);
             for (size_t i = 0u; i < o_partial.size(); ++i) {
                 sublayer_out[i] = bf16_t::from_float(o_partial[i]);
@@ -1736,7 +1754,7 @@ bool execute_distributed_forward(
             std::vector<float> w_idx_f(static_cast<size_t>(num_rows) * Hidx_loc);
             cpu_ref::gemm_bf16_f32(cq_norm.data(), ly.dsa_wq_b.data(), q_idx_f.data(), num_rows, Hidx_loc * Didx, Rq);
             cpu_ref::gemm_bf16_f32(h_in.data(), ly.dsa_weights_proj.data(), w_idx_f.data(), num_rows, Hidx_loc, H);
-            const float idx_gate_scale = 1.0f / std::sqrt(static_cast<float>(Didx));
+            const float idx_gate_scale = 1.0f / std::sqrt(static_cast<float>(Didx * cfg.dsa_index_num_heads));
 
             for (uint32_t r = 0u; r < num_rows; ++r) {
                 const uint32_t sl = static_cast<uint32_t>(rows[r].slot);
@@ -1889,9 +1907,10 @@ bool execute_distributed_forward(
                                 logits[si] = std::exp(logits[si] - max_l);
                                 denom += logits[si];
                             }
+                            const float inv_denom = 1.0f / denom;
                             std::fill(ctx_dst, ctx_dst + Rkv, 0.0f);
                             for (size_t si = 0u; si < sel.size(); ++si) {
-                                const float alpha = logits[si] / denom;
+                                const float alpha = logits[si] * inv_denom;
                                 const float* ck = sel_ckv.data() + si * Rkv;
                                 for (uint32_t c = 0u; c < Rkv; ++c) ctx_dst[c] += alpha * ck[c];
                             }
@@ -1942,7 +1961,8 @@ bool execute_distributed_forward(
             }
 
             std::vector<float> o_partial(static_cast<size_t>(num_rows) * H, 0.0f);
-            cpu_ref::gemm_bf16_f32(u_gated_b.data(), ly.attn_o_proj.data(), o_partial.data(), num_rows, H, O_loc);
+            cpu_ref::tp_output_projection_f32(u_gated_b.data(), ly.attn_o_proj.data(), o_partial.data(),
+                                              num_rows, H, O_loc, W > 1u);
             ar_f32(o_partial);
             for (size_t i = 0u; i < o_partial.size(); ++i) {
                 sublayer_out[i] = bf16_t::from_float(o_partial[i]);
@@ -1982,7 +2002,8 @@ bool execute_distributed_forward(
                                        cfg.situ_beta, cfg.situ_linear_beta);
 
             std::vector<float> down_partial(static_cast<size_t>(num_rows) * H, 0.0f);
-            cpu_ref::gemm_bf16_f32(act_b.data(), ly.dense_down_proj.data(), down_partial.data(), num_rows, H, I_loc);
+            cpu_ref::tp_output_projection_f32(act_b.data(), ly.dense_down_proj.data(), down_partial.data(),
+                                              num_rows, H, I_loc, W > 1u);
             ar_f32(down_partial);
             for (size_t i = 0u; i < down_partial.size(); ++i) {
                 sublayer_out[i] = bf16_t::from_float(down_partial[i]);
@@ -2247,12 +2268,6 @@ bool execute_distributed_forward(
                     z_norm_all_b.data() + static_cast<size_t>(r) * H_lat + Hlat_off,
                     Hlat_loc * sizeof(bf16_t));
             }
-            std::vector<float> y_routed_partial(static_cast<size_t>(num_rows) * H, 0.0f);
-            cpu_ref::gemm_bf16_f32(
-                z_norm_slice.data(), ly.moe_routed_up_proj.data(),
-                y_routed_partial.data(), num_rows, H, Hlat_loc);
-            ar_f32(y_routed_partial);
-
             /* TP-sharded 2 Shared BF16 Experts */
             std::vector<float> sh_g_f(static_cast<size_t>(num_rows) * Ish_loc);
             std::vector<float> sh_u_f(static_cast<size_t>(num_rows) * Ish_loc);
@@ -2265,14 +2280,13 @@ bool execute_distributed_forward(
             }
             cpu_ref::situ_and_mul_bf16(sh_g_b.data(), sh_u_b.data(), sh_act_b.data(), sh_act_b.size(),
                                        cfg.situ_beta, cfg.situ_linear_beta);
-            std::vector<float> y_sh_partial(static_cast<size_t>(num_rows) * H, 0.0f);
-            cpu_ref::gemm_bf16_f32(sh_act_b.data(), ly.moe_shared_down_proj.data(), y_sh_partial.data(), num_rows, H, Ish_loc);
-            ar_f32(y_sh_partial);
-
-            for (size_t i = 0u; i < sublayer_out.size(); ++i) {
-                const float yr = bf16_t::from_float(y_routed_partial[i]).to_float();
-                const float ys = bf16_t::from_float(y_sh_partial[i]).to_float();
-                sublayer_out[i] = bf16_t::from_float(yr + ys);
+            std::vector<float> y_partial(static_cast<size_t>(num_rows) * H);
+            cpu_ref::tp_output_projection_f32(
+                z_norm_slice.data(), ly.moe_routed_up_proj.data(), y_partial.data(),
+                num_rows, H, Hlat_loc, W > 1u, sh_act_b.data(), ly.moe_shared_down_proj.data(), Ish_loc);
+            ar_f32(y_partial);
+            for (size_t i = 0; i < sublayer_out.size(); ++i) {
+                sublayer_out[i] = bf16_t::from_float(y_partial[i]);
             }
         }
 
@@ -2300,12 +2314,12 @@ bool execute_distributed_forward(
             std::memcpy(
                 out_result.dspark_row_taps.data() +
                     static_cast<size_t>(r) * tap_dim + static_cast<size_t>(final_tap) * H,
-                mix_scratch.data() + static_cast<size_t>(r) * H,
+                running_p.data() + static_cast<size_t>(r) * H,
                 H * sizeof(bf16_t));
         }
         std::memcpy(
             out_result.dspark_last_row_taps.data() + static_cast<size_t>(final_tap) * H,
-            mix_scratch.data() + static_cast<size_t>(num_rows - 1u) * H,
+            running_p.data() + static_cast<size_t>(num_rows - 1u) * H,
             H * sizeof(bf16_t));
     }
 

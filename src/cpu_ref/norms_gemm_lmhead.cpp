@@ -1,4 +1,5 @@
 #include "s16_pack_loader.hpp"
+#include "s16_rdma.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -185,7 +186,8 @@ void attn_residual_init_l0_bf16(
         return;
     }
     const size_t row_bytes = static_cast<size_t>(hidden_size) * sizeof(bf16_t);
-    std::memcpy(out_running_prefix_p, x_embed, static_cast<size_t>(num_tokens) * row_bytes);
+    // The embedding lives in slot zero. The first block starts with an empty prefix.
+    std::fill_n(out_running_prefix_p, static_cast<size_t>(num_tokens) * hidden_size, bf16_t::from_bits(0u));
 
     /* Write slot 0 of bank [T, max_blocks, H] */
     for (uint32_t t = 0u; t < num_tokens; ++t) {
@@ -304,8 +306,9 @@ void attn_residual_aggregate_bf16(
         for (uint32_t t = 0u; t < num_tokens; ++t) {
             bf16_t* dst =
                 inout_bank + (static_cast<size_t>(t) * max_blocks + nvb) * hidden_size;
-            const bf16_t* src = inout_running_prefix_p + static_cast<size_t>(t) * hidden_size;
+            bf16_t* src = inout_running_prefix_p + static_cast<size_t>(t) * hidden_size;
             std::memcpy(dst, src, row_bytes);
+            std::fill_n(src, hidden_size, bf16_t::from_bits(0u));
         }
         inout_nvb = nvb + 1u;
     }
@@ -346,6 +349,43 @@ void gemm_bf16_f32(
                 acc += a_f32[k] * bn[k].to_float();
             }
             cm[n] = acc;
+        }
+    }
+}
+
+void tp_output_projection_f32(
+    const bf16_t* a, const bf16_t* weight, float* out,
+    uint32_t rows, uint32_t cols, uint32_t width, bool local_shard,
+    const bf16_t* shared_a, const bf16_t* shared_weight, uint32_t shared_width) noexcept
+{
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    if (!out || !rows || !cols) return;
+    if (!a || !weight || !width || (shared_width && (!shared_a || !shared_weight))) {
+        std::fill_n(out, static_cast<size_t>(rows) * cols, 0.0f);
+        return;
+    }
+    // An unpartitioned left fold and an AR16 tree can round to opposite
+    // sides of a BF16 midpoint. Use the same K slices for both CPU paths.
+    const uint32_t parts = !local_shard && width % 16u == 0u && shared_width % 16u == 0u ? 16u : 1u;
+    const uint32_t k = width / parts, sk = shared_width / parts;
+    auto dot = [](const bf16_t* x, const bf16_t* w, uint32_t n) {
+        float acc = 0.0f;
+        for (uint32_t j = 0; j < n; ++j) acc += x[j].to_float() * w[j].to_float();
+        return acc;
+    };
+    for (size_t m = 0; m < rows; ++m) {
+        for (size_t n = 0; n < cols; ++n) {
+            float partial[16];
+            for (uint32_t r = 0; r < parts; ++r) {
+                partial[r] = dot(a + m * width + r * k, weight + n * width + r * k, k);
+                if (sk) {
+                    partial[r] += dot(shared_a + m * shared_width + r * sk,
+                                      shared_weight + n * shared_width + r * sk, sk);
+                }
+            }
+            out[m * cols + n] = parts == 16u ? canonical_tree_sum_f32_16(partial) : partial[0];
         }
     }
 }

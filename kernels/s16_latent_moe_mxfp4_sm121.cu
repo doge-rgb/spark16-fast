@@ -2,6 +2,17 @@
 
 #if S16_CUDA_DEVICE_COMPILATION
 
+#if defined(__CUDACC__) && __has_include(<cublas_v2.h>)
+#define S16_HAS_CUBLAS_HEADERS 1
+#include <cublas_v2.h>
+#include <dlfcn.h>
+#include <cstdlib>
+#include <mutex>
+#include <unordered_map>
+#else
+#define S16_HAS_CUBLAS_HEADERS 0
+#endif
+
 namespace s16::kernels {
 
 static_assert(sizeof(MoeRouterCsr1CtaSmem)        <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
@@ -214,8 +225,11 @@ __global__ void s16_moe_router_topk16_csr_1cta_kernel(
     }
 }
 
-/* Multi-CTA Parallel Router Scorer (1 CTA per token row for M > 8, e.g. M = 24, 128, 2048) */
+/* One CTA per token. In the model runner all rows are projected together
+ * by the merged down+gate GEMM. The independent launcher can supply the
+ * unprojected hidden rows when no merged projection is available. */
 __global__ void s16_moe_router_topk16_score_multi_cta_kernel(
+    const float* __restrict__ router_logits,
     const bf16_t* __restrict__ h_in,
     const bf16_t* __restrict__ gate_weight,
     const float* __restrict__ e_score_corr_bias,
@@ -228,73 +242,90 @@ __global__ void s16_moe_router_topk16_score_multi_cta_kernel(
     float routed_scaling_factor)
 {
     __shared__ MoeRouterScoreMultiCtaSmem smem;
-    static_assert(sizeof(MoeRouterScoreMultiCtaSmem) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
+    __shared__ float warp_scores[8];
+    __shared__ uint32_t warp_ids[8];
+    __shared__ uint16_t ordered[S16_K31_NUM_EXPERTS_PER_TOKEN];
 
     const uint32_t m = blockIdx.x;
     if (m >= num_tokens) return;
 
-    const uint32_t tid       = threadIdx.x; /* 256 threads = 8 warps */
-    const uint32_t warp_id   = tid >> 5u;
-    const uint32_t lane      = tid & 31u;
-    const uint32_t num_warps = blockDim.x >> 5u;
-    const bf16_t* x_row      = h_in + static_cast<size_t>(m) * hidden_size;
-
-    for (uint32_t e = warp_id; e < num_experts; e += num_warps) {
-        const bf16_t* w_row = gate_weight + static_cast<size_t>(e) * hidden_size;
-        const float acc = dev_router_warp_dot_row(x_row, w_row, hidden_size, lane);
-        if (lane == 0u) {
-            const float p = 1.0f / (1.0f + expf(-acc));
-            smem.probs[e]         = p;
-            smem.biased_scores[e] = p + ((e_score_corr_bias != nullptr) ? e_score_corr_bias[e] : 0.0f);
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t eff_k = min(top_k, S16_K31_NUM_EXPERTS_PER_TOKEN);
+    if (router_logits) {
+        const float* row = router_logits + static_cast<size_t>(m) * num_experts;
+        for (uint32_t e = tid; e < num_experts; e += blockDim.x) {
+            const float p = 1.0f / (1.0f + expf(-row[e]));
+            smem.probs[e] = p;
+            // Reserve -infinity for selected IDs, even for nonfinite input.
+            smem.biased_scores[e] = fmaxf(-3.402823466e38f, p + (e_score_corr_bias ? e_score_corr_bias[e] : 0.0f));
+        }
+    } else {
+        const bf16_t* x = h_in + static_cast<size_t>(m) * hidden_size;
+        for (uint32_t e = warp; e < num_experts; e += 8u) {
+            const bf16_t* w = gate_weight + static_cast<size_t>(e) * hidden_size;
+            const float acc = dev_router_warp_dot_row(x, w, hidden_size, lane);
+            if (lane == 0u) {
+                const float p = 1.0f / (1.0f + expf(-acc));
+                smem.probs[e] = p;
+                smem.biased_scores[e] = fmaxf(-3.402823466e38f, p + (e_score_corr_bias ? e_score_corr_bias[e] : 0.0f));
+            }
         }
     }
     __syncthreads();
 
-    if (tid == 0u) {
-        uint16_t* chosen_ids = smem.chosen_ids;
-        const uint32_t eff_k = min(top_k, S16_K31_NUM_EXPERTS_PER_TOKEN);
-
-        for (uint32_t sel = 0u; sel < eff_k; ++sel) {
-            float best_s    = -INFINITY;
-            uint32_t best_e = 0u;
-            for (uint32_t e = 0u; e < num_experts; ++e) {
-                const float s = smem.biased_scores[e];
-                if (s > best_s) {
-                    best_s = s;
-                    best_e = e;
-                }
+    for (uint32_t k = 0u; k < eff_k; ++k) {
+        float best = -INFINITY;
+        uint32_t id = 0xFFFFFFFFu;
+        auto consider = [&](float v, uint32_t e) {
+            if (v > best || (v == best && e < id)) {
+                best = v;
+                id = e;
             }
-            chosen_ids[sel] = static_cast<uint16_t>(best_e);
-            smem.biased_scores[best_e] = -INFINITY;
+        };
+        for (uint32_t e = tid; e < num_experts; e += blockDim.x)
+            consider(smem.biased_scores[e], e);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            consider(__shfl_xor_sync(0xFFFFFFFFu, best, off), __shfl_xor_sync(0xFFFFFFFFu, id, off));
+        if (lane == 0u) {
+            warp_scores[warp] = best;
+            warp_ids[warp] = id;
         }
-
-        for (uint32_t i = 1u; i < eff_k; ++i) {
-            const uint16_t key = chosen_ids[i];
-            int j = static_cast<int>(i) - 1;
-            while (j >= 0 && chosen_ids[j] > key) {
-                chosen_ids[j + 1] = chosen_ids[j];
-                --j;
+        __syncthreads();
+        if (warp == 0u) {
+            best = lane < 8u ? warp_scores[lane] : -INFINITY;
+            id = lane < 8u ? warp_ids[lane] : 0xFFFFFFFFu;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1)
+                consider(__shfl_xor_sync(0xFFFFFFFFu, best, off), __shfl_xor_sync(0xFFFFFFFFu, id, off));
+            if (lane == 0u) {
+                smem.chosen_ids[k] = static_cast<uint16_t>(id);
+                smem.biased_scores[id] = -INFINITY;
             }
-            chosen_ids[j + 1] = key;
         }
+        __syncthreads();
+    }
 
-        float unbiased_sum = S16_K31_MOE_RENORM_EPS;
-        for (uint32_t k = 0u; k < eff_k; ++k) {
-            unbiased_sum += smem.probs[chosen_ids[k]];
-        }
-        const float inv_sum = routed_scaling_factor / unbiased_sum;
-
-        uint16_t* dst_ids = out_topk_ids + static_cast<size_t>(m) * top_k;
-        float* dst_w      = out_topk_weights + static_cast<size_t>(m) * top_k;
-        for (uint32_t k = 0u; k < eff_k; ++k) {
-            const uint16_t gid = chosen_ids[k];
-            dst_ids[k] = gid;
-            dst_w[k]   = smem.probs[gid] * inv_sum;
-        }
+    // Unique IDs let the first 16 threads sort the winners by counting.
+    if (tid < eff_k) {
+        const uint16_t id = smem.chosen_ids[tid];
+        uint32_t pos = 0u;
+        for (uint32_t k = 0u; k < eff_k; ++k) pos += smem.chosen_ids[k] < id;
+        ordered[pos] = id;
+    }
+    __syncthreads();
+    if (tid < eff_k) {
+        float sum = S16_K31_MOE_RENORM_EPS;
+        for (uint32_t k = 0u; k < eff_k; ++k) sum += smem.probs[ordered[k]];
+        const size_t dst = static_cast<size_t>(m) * top_k + tid;
+        out_topk_ids[dst] = ordered[tid];
+        out_topk_weights[dst] = smem.probs[ordered[tid]] * (routed_scaling_factor / sum);
     }
 }
 
-/* 1-CTA Deterministic CSR + 4-Bucket LPT Builder from pre-scored [M, top_k] arrays */
+/* Parallel CSR + deterministic 4-bucket LPT builder from pre-scored [M, top_k] arrays */
 __global__ void s16_moe_router_build_csr_lpt_1cta_kernel(
     const uint16_t* __restrict__ topk_ids,
     const float* __restrict__ topk_weights,
@@ -361,21 +392,20 @@ __global__ void s16_moe_router_build_csr_lpt_1cta_kernel(
             }
         }
         *out_num_active_exps = active_total;
+    }
+    __syncthreads();
 
-        for (uint32_t m = 0u; m < num_tokens; ++m) {
-            const uint16_t* ids = topk_ids + static_cast<size_t>(m) * top_k;
-            const float* ws     = topk_weights + static_cast<size_t>(m) * top_k;
-            for (uint32_t k = 0u; k < eff_k; ++k) {
-                const uint16_t gid = ids[k];
-                if (gid >= local_expert_begin && gid < (local_expert_begin + num_local_experts)) {
-                    const uint32_t lid = gid - local_expert_begin;
-                    const uint32_t dst = smem.expert_cursors[lid]++;
-                    out_expert_rows[dst]     = static_cast<int32_t>(m);
-                    out_expert_kslots[dst]   = static_cast<int32_t>(k);
-                    out_expert_rweights[dst] = ws[k];
-                }
-            }
-        }
+    // CSR order within each expert is free. W2 writes to the original
+    // (token, top-k slot), so the FP32 combine still sums in ascending ID order.
+    for (size_t idx = tid; idx < total_pairs; idx += blockDim.x) {
+        const uint32_t k = static_cast<uint32_t>(idx % top_k);
+        if (k >= eff_k) continue;
+        const uint32_t lid = static_cast<uint32_t>(topk_ids[idx]) - local_expert_begin;
+        if (lid >= num_local_experts) continue;
+        const uint32_t dst = atomicAdd(&smem.expert_cursors[lid], 1u);
+        out_expert_rows[dst] = static_cast<int32_t>(idx / top_k);
+        out_expert_kslots[dst] = static_cast<int32_t>(k);
+        out_expert_rweights[dst] = topk_weights[idx];
     }
 }
 
@@ -1176,7 +1206,7 @@ __global__ void s16_gemm_bf16_narrow_m_subtile_kernel(
     }
 }
 
-/* 5B. Direct-Register-B + M_TILE=32 SMEM-A Tensor-Core BF16 Kernel (M = 9..32 & Narrow-N Prefill)
+/* 5B. Direct-Register-B + M_TILE=32 SMEM-A Tensor-Core BF16 Kernel (M = 1..32 & Narrow-N Prefill)
  *     Reads W strictly ONCE at M <= 32 (grid.y = 1!), full 128B cacheline per weight row! */
 template <typename OutT, uint32_t N_WARPS, uint32_t SK_WARPS, bool USE_GRID_SPLITK>
 __global__ void s16_gemm_bf16_tc_regb_m32_kernel(
@@ -2199,6 +2229,51 @@ __global__ void s16_gemm_bf16_tc_f32_kernel(
  * 6. Host-Callable CUDA Launch Wrappers (100% Backward-Compatible Signatures!)
  * ============================================================================ */
 
+static cudaError_t launch_parallel_router(
+    const float* d_router_logits,
+    const bf16_t* d_h_in,
+    const bf16_t* d_gate_weight,
+    const float* d_e_score_corr_bias,
+    uint16_t* d_out_topk_ids,
+    float* d_out_topk_weights,
+    int32_t* d_out_expert_offsets,
+    int32_t* d_out_expert_rows,
+    int32_t* d_out_expert_kslots,
+    float* d_out_expert_rweights,
+    uint16_t* d_out_lpt_active_exps,
+    uint32_t* d_out_num_active_exps,
+    uint32_t num_tokens,
+    uint32_t hidden_size,
+    uint32_t num_experts,
+    uint32_t top_k,
+    uint32_t local_expert_begin,
+    uint32_t num_local_experts,
+    float routed_scaling_factor,
+    cudaStream_t stream)
+{
+    if (num_experts > S16_K31_NUM_EXPERTS || top_k == 0u ||
+        top_k > num_experts || top_k > S16_K31_NUM_EXPERTS_PER_TOKEN ||
+        local_expert_begin > num_experts || num_local_experts > num_experts - local_expert_begin ||
+        (!d_router_logits && (!d_h_in || !d_gate_weight))) {
+        return cudaErrorInvalidValue;
+    }
+    S16_LAUNCH_KERNEL(
+        s16_moe_router_topk16_score_multi_cta_kernel, num_tokens, 256u, 0u, stream,
+        d_router_logits, d_h_in, d_gate_weight, d_e_score_corr_bias,
+        d_out_topk_ids, d_out_topk_weights,
+        num_tokens, hidden_size, num_experts, top_k, routed_scaling_factor);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return err;
+
+    S16_LAUNCH_KERNEL(
+        s16_moe_router_build_csr_lpt_1cta_kernel, 1u, 256u, 0u, stream,
+        d_out_topk_ids, d_out_topk_weights,
+        d_out_expert_offsets, d_out_expert_rows, d_out_expert_kslots, d_out_expert_rweights,
+        d_out_lpt_active_exps, d_out_num_active_exps,
+        num_tokens, top_k, local_expert_begin, num_local_experts);
+    return cudaGetLastError();
+}
+
 cudaError_t launch_moe_router_topk16_lpt_csr(
     const bf16_t* d_h_in,
     const bf16_t* d_gate_weight,
@@ -2233,22 +2308,42 @@ cudaError_t launch_moe_router_topk16_lpt_csr(
         return cudaGetLastError();
     }
 
-    /* Multi-CTA parallel scoring across all 48 GB10 SMs for M > 8 (e.g. M = 24, 128, 2048) */
-    S16_LAUNCH_KERNEL(
-        s16_moe_router_topk16_score_multi_cta_kernel, num_tokens, 256u, 0u, stream,
-        d_h_in, d_gate_weight, d_e_score_corr_bias,
-        d_out_topk_ids, d_out_topk_weights,
-        num_tokens, hidden_size, num_experts, top_k, routed_scaling_factor);
-    cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) return err;
-
-    S16_LAUNCH_KERNEL(
-        s16_moe_router_build_csr_lpt_1cta_kernel, 1u, 256u, 0u, stream,
+    return launch_parallel_router(
+        nullptr, d_h_in, d_gate_weight, d_e_score_corr_bias,
         d_out_topk_ids, d_out_topk_weights,
         d_out_expert_offsets, d_out_expert_rows, d_out_expert_kslots, d_out_expert_rweights,
         d_out_lpt_active_exps, d_out_num_active_exps,
-        num_tokens, top_k, local_expert_begin, num_local_experts);
-    return cudaGetLastError();
+        num_tokens, hidden_size, num_experts, top_k,
+        local_expert_begin, num_local_experts, routed_scaling_factor, stream);
+}
+
+cudaError_t launch_moe_router_topk16_from_logits_lpt_csr(
+    const float* d_router_logits,
+    const float* d_e_score_corr_bias,
+    uint16_t* d_out_topk_ids,
+    float* d_out_topk_weights,
+    int32_t* d_out_expert_offsets,
+    int32_t* d_out_expert_rows,
+    int32_t* d_out_expert_kslots,
+    float* d_out_expert_rweights,
+    uint16_t* d_out_lpt_active_exps,
+    uint32_t* d_out_num_active_exps,
+    uint32_t num_tokens,
+    uint32_t num_experts,
+    uint32_t top_k,
+    uint32_t local_expert_begin,
+    uint32_t num_local_experts,
+    float routed_scaling_factor,
+    cudaStream_t stream)
+{
+    if (num_tokens == 0u || num_experts == 0u) return cudaSuccess;
+    return launch_parallel_router(
+        d_router_logits, nullptr, nullptr, d_e_score_corr_bias,
+        d_out_topk_ids, d_out_topk_weights,
+        d_out_expert_offsets, d_out_expert_rows, d_out_expert_kslots, d_out_expert_rweights,
+        d_out_lpt_active_exps, d_out_num_active_exps,
+        num_tokens, 0u, num_experts, top_k,
+        local_expert_begin, num_local_experts, routed_scaling_factor, stream);
 }
 
 cudaError_t launch_moe_lpt144_mxfp8_mxfp4_grouped(
@@ -2339,8 +2434,110 @@ cudaError_t launch_moe_post_combine_rmsnorm3584(
     return cudaGetLastError();
 }
 
+/* Keep the shared library loadable on runtime-only installations without
+ * cuBLAS. Each non-default stream gets its own immutable handle, including
+ * a separate handle for the shared experts. No rebinding or handle creation
+ * happens in the forward pass. */
+#if S16_HAS_CUBLAS_HEADERS
+namespace {
+struct BlasApi {
+    using GemmEx = cublasStatus_t (*)(cublasHandle_t, cublasOperation_t, cublasOperation_t,
+                                      int, int, int, const void*, const void*, cudaDataType_t, int,
+                                      const void*, cudaDataType_t, int, const void*, void*,
+                                      cudaDataType_t, int, cublasComputeType_t, cublasGemmAlgo_t);
+    decltype(&cublasCreate_v2) create = nullptr;
+    decltype(&cublasDestroy_v2) destroy = nullptr;
+    decltype(&cublasSetStream_v2) set_stream = nullptr;
+    GemmEx gemm = nullptr;
+
+    BlasApi() {
+        if (std::getenv("S16_DISABLE_CUBLAS")) return;
+        void* lib = dlopen("libcublas.so.13", RTLD_NOW | RTLD_LOCAL);
+        if (!lib) return;
+        create = reinterpret_cast<decltype(create)>(dlsym(lib, "cublasCreate_v2"));
+        destroy = reinterpret_cast<decltype(destroy)>(dlsym(lib, "cublasDestroy_v2"));
+        set_stream = reinterpret_cast<decltype(set_stream)>(dlsym(lib, "cublasSetStream_v2"));
+        gemm = reinterpret_cast<GemmEx>(dlsym(lib, "cublasGemmEx"));
+    }
+};
+
+struct BlasHandle {
+    int device;
+    cublasHandle_t handle;
+};
+struct BlasStreams {
+    BlasApi api;
+    std::mutex mutex;
+    std::unordered_map<cudaStream_t, BlasHandle> handles;
+};
+BlasStreams& blas_streams() {
+    static BlasStreams state;
+    return state;
+}
+
+template <typename OutT>
+bool try_blas_gemm(const bf16_t* a, const bf16_t* w, OutT* out,
+                   uint32_t M, uint32_t N, uint32_t K, cudaStream_t stream) {
+    if (!stream) return false;
+    auto& state = blas_streams();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    const auto it = state.handles.find(stream);
+    if (it == state.handles.end()) return false;
+    int device = -1;
+    if (cudaGetDevice(&device) != cudaSuccess || it->second.device != device) return false;
+    constexpr auto out_type = sizeof(OutT) == sizeof(float) ? CUDA_R_32F : CUDA_R_16BF;
+    constexpr float alpha = 1.0f, beta = 0.0f;
+    // Row-major C[M,N] = A[M,K] W[N,K]^T, interpreted as column-major C^T.
+    return state.api.gemm(it->second.handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K,
+                          &alpha, w, CUDA_R_16BF, K, a, CUDA_R_16BF, K,
+                          &beta, out, out_type, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT)
+           == CUBLAS_STATUS_SUCCESS;
+}
+} // namespace
+#endif
+
+bool register_blas_stream(cudaStream_t stream) {
+#if S16_HAS_CUBLAS_HEADERS
+    auto& state = blas_streams();
+    const auto& api = state.api;
+    if (!stream || !api.create || !api.destroy || !api.set_stream || !api.gemm) return false;
+    int device = -1;
+    if (cudaGetDevice(&device) != cudaSuccess) return false;
+    std::lock_guard<std::mutex> lock(state.mutex);
+    const auto [it, fresh] = state.handles.try_emplace(stream, BlasHandle{device, nullptr});
+    if (!fresh) return it->second.device == device;
+    auto& h = it->second.handle;
+    if (api.create(&h) == CUBLAS_STATUS_SUCCESS) {
+        if (api.set_stream(h, stream) == CUBLAS_STATUS_SUCCESS) return true;
+        (void)api.destroy(h);
+    }
+    state.handles.erase(it);
+#else
+    (void)stream;
+#endif
+    return false;
+}
+
+void unregister_blas_stream(cudaStream_t stream) noexcept {
+#if S16_HAS_CUBLAS_HEADERS
+    auto& state = blas_streams();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    const auto it = state.handles.find(stream);
+    if (it == state.handles.end()) return;
+    int prior = -1;
+    if (cudaGetDevice(&prior) == cudaSuccess) {
+        if (prior != it->second.device) (void)cudaSetDevice(it->second.device);
+        (void)state.api.destroy(it->second.handle);
+        if (prior != it->second.device) (void)cudaSetDevice(prior);
+    }
+    state.handles.erase(it);
+#else
+    (void)stream;
+#endif
+}
+
 /* Shared helper for dispatching aligned narrow-M / wave-balanced BF16 GEMM (bf16_t or float output) */
-template <typename OutT, bool ALLOW_GRID_SPLITK>
+template <typename OutT>
 static inline cudaError_t dispatch_bf16_aligned_fast(
     const bf16_t* d_a_bf16,
     const bf16_t* d_w_bf16,
@@ -2350,7 +2547,10 @@ static inline cudaError_t dispatch_bf16_aligned_fast(
     uint32_t K,
     cudaStream_t stream)
 {
-    if (M <= 8u) {
+    // Non-Tensor-Core tails use the narrow vector kernel. For all production
+    // K dimensions, use one fixed CTA reduction across M=1..32. Changing
+    // the summation order at W=1 can change routed IDs and greedy samples.
+    if ((K & 31u) && M <= 8u) {
         if (M == 1u) {
             if (N <= 256u) {
                 S16_LAUNCH_KERNEL((s16_gemm_bf16_narrow_m_subtile_kernel<OutT, 1u, 8u, 8u>), N, 256u, 0u, stream, d_a_bf16, d_w_bf16, d_out, M, N, K);
@@ -2378,23 +2578,6 @@ static inline cudaError_t dispatch_bf16_aligned_fast(
     }
 
     if (M <= 32u) {
-        if constexpr (ALLOW_GRID_SPLITK) {
-            if (N < 1536u && K >= 1024u) {
-                /* Keep total CTAs (n_tiles8 * split_k) <= 192 (4 CTAs/SM * 48 SMs = 1 single wave!):
-                 *   N=224 (28 tiles) * 6 = 168 CTAs (1 wave!)
-                 *   N=384 (48 tiles) * 4 = 192 CTAs (1 exact wave!)
-                 *   N=768 (96 tiles) * 2 = 192 CTAs (1 exact wave!) */
-                const uint32_t n_tiles8 = (N + 7u) / 8u;
-                const uint32_t split_k  = (n_tiles8 <= 32u) ? 6u : (n_tiles8 <= 48u) ? 4u : (n_tiles8 <= 96u) ? 2u : 1u;
-                if (split_k > 1u) {
-                    cudaError_t err = cudaMemsetAsync(d_out, 0, static_cast<size_t>(M) * N * sizeof(OutT), stream);
-                    if (err != cudaSuccess) return err;
-                    const dim3 grid(n_tiles8, 1u, split_k);
-                    S16_LAUNCH_KERNEL((s16_gemm_bf16_tc_regb_m32_kernel<OutT, 1u, 4u, true>), grid, 128u, 0u, stream, d_a_bf16, d_w_bf16, d_out, M, N, K);
-                    return cudaGetLastError();
-                }
-            }
-        }
         if (N <= 1536u) {
             /* N=1536 -> 192 CTAs (1.00 exact wave of 48 SMs, ZERO cudaMemsetAsync, ZERO atomicAdd!) */
             const dim3 grid((N + 7u) / 8u, 1u, 1u);
@@ -2410,6 +2593,9 @@ static inline cudaError_t dispatch_bf16_aligned_fast(
     }
 
     /* Large M > 32 (e.g. M = 128, 2048 prefill) */
+#if S16_HAS_CUBLAS_HEADERS
+    if (try_blas_gemm(d_a_bf16, d_w_bf16, d_out, M, N, K, stream)) return cudaSuccess;
+#endif
     if (N < 1024u) {
         const dim3 grid((N + 15u) / 16u, (M + 31u) / 32u, 1u);
         S16_LAUNCH_KERNEL((s16_gemm_bf16_tc_regb_m32_kernel<OutT, 2u, 2u, false>), grid, 128u, 0u, stream, d_a_bf16, d_w_bf16, d_out, M, N, K);
@@ -2444,7 +2630,7 @@ cudaError_t launch_dense_gemm_bf16_or_mxfp8_wormhole(
 
     if (!use_mxfp8 && !wormhole_active && (K & 7u) == 0u &&
         ((reinterpret_cast<uintptr_t>(d_a_bf16) | reinterpret_cast<uintptr_t>(d_w_bf16)) & 15ULL) == 0ULL) {
-        return dispatch_bf16_aligned_fast<bf16_t, false>(d_a_bf16, d_w_bf16, d_out_bf16, M, N, K, stream);
+        return dispatch_bf16_aligned_fast<bf16_t>(d_a_bf16, d_w_bf16, d_out_bf16, M, N, K, stream);
     }
 
     const uint32_t n_tiles = (N + 31u) / 32u;
@@ -2553,7 +2739,7 @@ cudaError_t launch_gemm_bf16_sm121_f32(
 
     if ((K & 7u) == 0u &&
         ((reinterpret_cast<uintptr_t>(d_a_bf16) | reinterpret_cast<uintptr_t>(d_w_bf16)) & 15ULL) == 0ULL) {
-        return dispatch_bf16_aligned_fast<float, true>(d_a_bf16, d_w_bf16, d_out_f32, M, N, K, stream);
+        return dispatch_bf16_aligned_fast<float>(d_a_bf16, d_w_bf16, d_out_f32, M, N, K, stream);
     }
 
     const dim3 grid((N + 31u) / 32u, (M + 31u) / 32u, 1u);

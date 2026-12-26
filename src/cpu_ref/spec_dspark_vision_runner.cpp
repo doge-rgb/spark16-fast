@@ -631,16 +631,11 @@ void dspark_draft_block_ref(
         const float* base_row = base_logits.data() + static_cast<size_t>(s) * V;
         const bf16_t* m1_prev = dspark_w.markov_w1 + static_cast<size_t>(prev_tok) * MR;
 
-        if (s == 0u) {
-            /* sample_from_anchor = true: step 0 uses base_logits[0] directly */
-            std::memcpy(step_logits.data(), base_row, V * sizeof(float));
-            out_draft.step0_logits = step_logits;
-        } else {
-            gemm_bf16_f32(m1_prev, dspark_w.markov_w2, markov_bias.data(), 1u, V, MR);
-            for (uint32_t v = 0u; v < V; ++v) {
-                step_logits[v] = base_row[v] + markov_bias[v];
-            }
+        gemm_bf16_f32(m1_prev, dspark_w.markov_w2, markov_bias.data(), 1u, V, MR);
+        for (uint32_t v = 0u; v < V; ++v) {
+            step_logits[v] = base_row[v] + markov_bias[v];
         }
+        if (s == 0u) out_draft.step0_logits = step_logits;
 
         const int32_t next_tok = argmax_f32_row(step_logits.data(), V);
         const float max_l      = step_logits[static_cast<size_t>(next_tok)];
@@ -1293,8 +1288,15 @@ void CpuRefModelRunner::reset_state(uint32_t max_seq_cap) {
     kda_ssm_.assign(cfg_.num_kda_layers, std::vector<float>(ssm_elems, 0.0f));
     kda_conv_hist_.assign(cfg_.num_kda_layers, std::vector<bf16_t>(conv_elems, bf16_t{0u}));
 
-    mla_kv_.assign(cfg_.num_mla_layers, std::vector<MlaFp8TokenEntry>(max_seq_cap_));
-    dsa_index_k_.assign(cfg_.num_mla_layers, std::vector<DsaIndexKTokenEntry>(max_seq_cap_));
+    // Construct each layer in place, without copying a full temporary KV table.
+    mla_kv_.resize(cfg_.num_mla_layers);
+    dsa_index_k_.resize(cfg_.num_mla_layers);
+    for (uint32_t l = 0; l < cfg_.num_mla_layers; ++l) {
+        mla_kv_[l].clear();
+        mla_kv_[l].resize(max_seq_cap_);
+        dsa_index_k_[l].clear();
+        dsa_index_k_[l].resize(max_seq_cap_);
+    }
 
     last_step_tokens_ = 0u;
     last_logits_.clear();
@@ -1385,12 +1387,13 @@ bool CpuRefModelRunner::forward_tokens(
             probe_attnres_m_[l] = mix_m;
             probe_nvb_[l]       = nvb;
 
-            /* DSpark tap for layer (l - 1): uses layer l's self_attention_res_{norm,proj} mixture! */
+            /* Speculators exports tap the folded layer output, before mixing. */
             const int32_t tap_idx = cfg_.dspark_tap_index(l - 1u);
             if (tap_idx >= 0 && static_cast<uint32_t>(tap_idx) < cfg_.dspark_num_taps) {
                 std::memcpy(
                     latest_taps_5xH_.data() + static_cast<size_t>(tap_idx) * H,
-                    mix_m.data() + static_cast<size_t>(num_tokens - 1u) * H,
+                    write_snap ? bank.data() + (static_cast<size_t>(num_tokens - 1u) * NB + nvb - 1u) * H
+                               : prefix_p.data() + static_cast<size_t>(num_tokens - 1u) * H,
                     H * sizeof(bf16_t));
             }
         }
@@ -1470,12 +1473,12 @@ bool CpuRefModelRunner::forward_tokens(
     probe_attnres_m_[cfg_.num_hidden_layers] = mix_m;
     probe_nvb_[cfg_.num_hidden_layers]       = nvb;
 
-    /* Final DSpark tap (e.g. L92 = num_hidden_layers - 1) uses output_attn_res mixture! */
+    /* The final layer also contributes its prefix before output aggregation. */
     const int32_t final_tap = cfg_.dspark_tap_index(cfg_.num_hidden_layers - 1u);
     if (final_tap >= 0 && static_cast<uint32_t>(final_tap) < cfg_.dspark_num_taps) {
         std::memcpy(
             latest_taps_5xH_.data() + static_cast<size_t>(final_tap) * H,
-            mix_m.data() + static_cast<size_t>(num_tokens - 1u) * H,
+            prefix_p.data() + static_cast<size_t>(num_tokens - 1u) * H,
             H * sizeof(bf16_t));
     }
 
@@ -1567,7 +1570,8 @@ bool CpuRefModelRunner::forward_and_verify_tree(
                 for (uint16_t i = 0u; i < W; ++i) {
                     std::memcpy(
                         all_taps_W.data() + (static_cast<size_t>(i) * cfg_.dspark_num_taps + static_cast<size_t>(tap_idx)) * H,
-                        mix_m.data() + static_cast<size_t>(i) * H,
+                        write_snap ? bank.data() + (static_cast<size_t>(i) * NB + nvb - 1u) * H
+                                   : prefix_p.data() + static_cast<size_t>(i) * H,
                         H * sizeof(bf16_t));
                 }
             }
@@ -1666,7 +1670,7 @@ bool CpuRefModelRunner::forward_and_verify_tree(
         for (uint16_t i = 0u; i < W; ++i) {
             std::memcpy(
                 all_taps_W.data() + (static_cast<size_t>(i) * cfg_.dspark_num_taps + static_cast<size_t>(final_tap)) * H,
-                mix_m.data() + static_cast<size_t>(i) * H,
+                prefix_p.data() + static_cast<size_t>(i) * H,
                 H * sizeof(bf16_t));
         }
     }

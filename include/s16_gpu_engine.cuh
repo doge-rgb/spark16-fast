@@ -37,6 +37,7 @@ struct GpuVerifyTreeSamplingMeta {
     float    presence_penalty  = 0.0f;
     float    frequency_penalty = 0.0f;
     uint32_t has_grammar       = 0u;
+    uint8_t  return_logprobs   = 0u;
     /* Sparse non-zero committed generated token counts `(tok_id, count)` when penalties != 0 */
     std::vector<std::pair<int32_t, uint32_t>> sparse_gen_counts;
     /* Per-node `EngineDeferredGrammarState` flags & global bitmasks `[num_nodes * ceil(V/32)]` */
@@ -89,7 +90,7 @@ struct GpuBackendVtable {
 
     void (*destroy_runner)(GpuRunnerHandle* runner) noexcept = nullptr;
 
-    /* Slot lifecycle, page-table COW sync, 69-CTA Delta-Log commit, Radix KDA snapshots, Vision */
+    /* Slot lifecycle, page-table COW sync, 69-layer Delta-Log commit, Radix KDA snapshots, Vision */
     void (*reset_slot)(GpuRunnerHandle* runner, uint32_t slot) = nullptr;
 
     bool (*sync_slot_pages_and_cow)(
@@ -154,11 +155,9 @@ struct GpuBackendVtable {
     bool (*run_dspark_draft_gpu)(
         GpuRunnerHandle* runner,
         uint64_t& inout_rdma_seq,
-        int32_t anchor_token_id,
-        int32_t anchor_pos,
-        const bf16_t* tap_mixtures_5xH,
-        uint32_t max_depth,
-        std::vector<DraftCandidateBranch>& out_branches) = nullptr;
+        const WireDsparkDraft* drafts,
+        uint32_t num_drafts,
+        std::vector<DraftCandidateBranch>* branches) = nullptr;
 
     /* Reads GPU KDA SSM state (`token_pos == -2` for verify leaf or committed slot state) for probes */
     bool (*read_kda_ssm_probe)(

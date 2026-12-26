@@ -102,19 +102,13 @@ std::string canonicalize_tool_args_for_hash(const XtmlToolCall& tc) {
     return std::string(trim_ascii(tc.arguments_json));
 }
 
-/* Normalizes OpenAI `{type:"function", function:{...}}` array to Kimi `[fn_spec, ...]` */
-JsonValue unwrap_tools_for_declare(const JsonValue& tools) {
+/* Keep the original OpenAI envelope in the sorted declaration. */
+JsonValue normalize_tools_for_declare(const JsonValue& tools) {
     if (!tools.is_array()) return tools;
     JsonValue::Array out;
     out.reserve(tools.size());
     for (const auto& item : tools.as_array()) {
         if (item.is_object()) {
-            const JsonValue* fn = item.find("function");
-            const JsonValue* tp = item.find("type");
-            if (fn && fn->is_object() && (!tp || tp->as_string() == "function")) {
-                out.push_back(*fn);
-                continue;
-            }
             /* Anthropic `{name, description, input_schema}` -> `{name, description, parameters}` */
             const JsonValue* in_schema = item.find("input_schema");
             if (in_schema && !item.contains("parameters")) {
@@ -441,7 +435,9 @@ bool encode_xtml_prompt(
     const VisionPatchConfig vcfg = VisionPatchConfig::from_model_vocab(sp.vocab_size);
 
     bool thinking = opts.thinking;
-    const std::string effort = normalize_thinking_effort(opts.thinking_effort, thinking);
+    const std::string effort = normalize_thinking_effort(
+        (thinking && opts.thinking_effort.empty() && sp.vocab_size == S16_K31_VOCAB_SIZE)
+            ? "max" : opts.thinking_effort, thinking);
     out_prompt.effective_thinking = thinking;
     out_prompt.normalized_effort  = effort;
 
@@ -461,15 +457,14 @@ bool encode_xtml_prompt(
     auto open_tag = [&](std::string_view tag,
                         std::initializer_list<std::pair<std::string_view, std::string>> attrs = {}) {
         push_special(sp.xtml_open, "<|open|>");
-        std::string hdr(tag);
+        // Attributes are separate BPE segments in the checkpoint renderer.
+        push_ordinary(tag);
         for (const auto& kv : attrs) {
-            hdr.push_back(' ');
-            hdr.append(kv.first);
-            hdr.append("=\"");
-            hdr.append(escape_xtml_attr(kv.second));
-            hdr.push_back('"');
+            push_ordinary(" " + std::string(kv.first));
+            push_ordinary("=\"");
+            push_ordinary(escape_xtml_attr(kv.second));
+            push_ordinary("\"");
         }
-        push_ordinary(hdr);
         push_special(sp.xtml_sep, "<|sep|>");
     };
 
@@ -491,7 +486,7 @@ bool encode_xtml_prompt(
     };
 
     auto emit_tool_declare = [&](const JsonValue& tools_val, bool dynamic) {
-        const JsonValue unwrapped = unwrap_tools_for_declare(tools_val);
+        const JsonValue unwrapped = normalize_tools_for_declare(tools_val);
         const std::string json_str = unwrapped.dump_sorted_compact();
         std::string body;
         if (dynamic) {

@@ -8,8 +8,7 @@ static_assert(sizeof(AttnResFusedSmem) <= 101376, "GB10 sm_121a 99 KiB SMEM limi
 
 /* ============================================================================
  * 1. L0 Pre-Attention AttnResidual Initialization + RMSNorm + Dynamic MXFP8
- *    - Initializes running prefix p = x_embed
- *    - Snapshots bank[:, 0, :] = x_embed (nvb: 0 -> 1)
+ *    - Snapshots bank[:, 0, :] = x_embed and starts the new block with p = 0
  *    - Computes h_attn0 = RMSNorm(x_embed, input_ln_weight, eps)
  *    - Optional block-32 dynamic MXFP8 quant + SfAtom32x4 scale write + PDL
  * ============================================================================ */
@@ -46,7 +45,7 @@ __global__ void s16_attn_res_init_l0_kernel(
     float local_sq = 0.0f;
     for (uint32_t col = tid; col < hidden_size; col += blockDim.x) {
         const bf16_t xb = x_embed[row_off + col];
-        out_running_p[row_off + col] = xb;
+        out_running_p[row_off + col] = max_blocks ? bf16_t::from_bits(0u) : xb;
         if (max_blocks > 0u) {
             out_bank[bank0_off + col] = xb;
         }
@@ -128,9 +127,9 @@ __global__ void s16_attn_res_init_l0_kernel(
  * CRITICAL KIMI K3.1 PRO INVARIANT:
  *   1. Fold p <- bf16(p + y_prev).
  *   2. Score & softmax-mix over R = current_nvb + 1 candidates [B[:, 0..nvb-1], p] FIRST.
- *   3. Optionally capture un-normed mixture m_t into DSpark tap buffer ([76,80,84,88,92]).
+ *   3. Capture the folded prefix for DSpark and the un-normalized mixture for probes.
  *   4. ONLY AFTER mixing, if write_bank_snapshot_after == true, write un-mixed p
- *      into B[:, current_nvb, :] so p is NEVER double-counted!
+ *      into B[:, current_nvb, :] and clear p for the next block.
  *   5. Apply sublayer RMSNorm(m_t, out_ln_weight) + dynamic block-32 MXFP8 quant.
  * ============================================================================ */
 
@@ -144,7 +143,8 @@ __global__ void s16_attn_res_fused_aggregate_kernel(
     const bf16_t* __restrict__ res_norm_weight,
     const bf16_t* __restrict__ res_proj_weight,
     const bf16_t* __restrict__ out_ln_weight,
-    bf16_t* __restrict__ out_dspark_tap,
+    bf16_t* __restrict__ out_mixture,
+    bf16_t* __restrict__ out_prefix,
     bf16_t* __restrict__ out_normed_bf16,
     fp8_e4m3_t* __restrict__ out_normed_fp8,
     ue8m0_t* __restrict__ out_normed_scales_rm,
@@ -265,8 +265,9 @@ __global__ void s16_attn_res_fused_aggregate_kernel(
             mix += smem.alpha[r] * vr;
         }
         const bf16_t m_bf16 = bf16_t::from_float(mix);
-        if (out_dspark_tap != nullptr) {
-            out_dspark_tap[row_off + col] = m_bf16;
+        if (out_prefix != nullptr) out_prefix[row_off + col] = p_cur;
+        if (out_mixture != nullptr) {
+            out_mixture[row_off + col] = m_bf16;
         }
         /* Temporarily stage m_bf16 in out_normed_bf16 before scaling by out_ln_weight * inv_rms */
         out_normed_bf16[row_off + col] = m_bf16;
@@ -274,6 +275,8 @@ __global__ void s16_attn_res_fused_aggregate_kernel(
         /* Snapshot un-mixed p_cur into bank[:, nvb, :] STRICTLY AFTER reading bank[:, 0..nvb-1]! */
         if (write_bank_snapshot_after && nvb < max_blocks) {
             inout_bank[bank_row + static_cast<size_t>(nvb) * hidden_size + col] = p_cur;
+            // The first FFN in the new block reads the attention output alone as its head.
+            inout_running_p[row_off + col] = bf16_t::from_bits(0u);
         }
 
         const float mf = m_bf16.to_float();
@@ -410,7 +413,7 @@ cudaError_t launch_attn_res_fused_aggregate(
     const bf16_t* d_res_norm_weight,
     const bf16_t* d_res_proj_weight,
     const bf16_t* d_out_ln_weight,
-    bf16_t* d_out_dspark_tap,
+    bf16_t* d_out_mixture,
     bf16_t* d_out_normed_bf16,
     fp8_e4m3_t* d_out_normed_fp8,
     ue8m0_t* d_out_normed_scales_rm,
@@ -420,7 +423,8 @@ cudaError_t launch_attn_res_fused_aggregate(
     uint32_t max_blocks,
     float eps,
     bool enable_pdl,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    bf16_t* d_out_prefix)
 {
     if (num_tokens == 0u || hidden_size == 0u) return cudaSuccess;
     const dim3 grid(num_tokens, 1u, 1u);
@@ -443,7 +447,7 @@ cudaError_t launch_attn_res_fused_aggregate(
             d_prev_sublayer_out, d_inout_running_p, d_inout_bank,
             current_nvb, write_bank_snapshot_after,
             d_res_norm_weight, d_res_proj_weight, d_out_ln_weight,
-            d_out_dspark_tap, d_out_normed_bf16, d_out_normed_fp8,
+            d_out_mixture, d_out_prefix, d_out_normed_bf16, d_out_normed_fp8,
             d_out_normed_scales_rm, d_out_normed_sfatom,
             num_tokens, hidden_size, max_blocks, eps);
     }
@@ -452,7 +456,7 @@ cudaError_t launch_attn_res_fused_aggregate(
         d_prev_sublayer_out, d_inout_running_p, d_inout_bank,
         current_nvb, write_bank_snapshot_after,
         d_res_norm_weight, d_res_proj_weight, d_out_ln_weight,
-        d_out_dspark_tap, d_out_normed_bf16, d_out_normed_fp8,
+        d_out_mixture, d_out_prefix, d_out_normed_bf16, d_out_normed_fp8,
         d_out_normed_scales_rm, d_out_normed_sfatom,
         num_tokens, hidden_size, max_blocks, eps);
     return cudaGetLastError();

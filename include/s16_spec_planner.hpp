@@ -1,6 +1,7 @@
 #ifndef S16_SPEC_PLANNER_HPP_
 #define S16_SPEC_PLANNER_HPP_
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -285,7 +286,7 @@ private:
  * 4. 16-Way Sharded Companion DSpark Weights & Multi-Source Tree Builder
  *
  * Implements Inferact/Kimi-K3.1-Pro-DSpark:
- *   - Concatenates 5 AttnResidual tap mixtures (`[76, 80, 84, 88, 92]` -> `[5*H]`)
+ *   - Concatenates 5 AttnResidual prefixes (`[76, 80, 84, 88, 92]` -> `[5*H]`)
  *   - 16-way column-sharded `fc [H, 5*H / W]` + AR16 + `hidden_norm`
  *   - 5 Qwen3-SWA-2048 GQA layers (`block_size = 7`: `[anchor, 6 x MASK(pad_id)]`,
  *     `q_norm`, `k_norm`, RoPE `theta = 10000`, target context KV + draft QKV)
@@ -326,6 +327,69 @@ struct DraftCandidateBranch {
     std::vector<float>   confidences;
 };
 
+struct DsparkTransition {
+    uint32_t row;
+    int32_t previous;
+};
+
+struct DsparkCandidates {
+    int32_t first, second;
+    float p0, p1, confidence;
+};
+
+// Each evaluation processes just the active main and alternate branches
+// at the same depth. The underlying draft hidden rows are slot-major.
+template <typename Evaluate>
+bool dspark_batch_rollout(const WireDsparkDraft* drafts, uint32_t count,
+                          std::vector<DraftCandidateBranch>* branches, Evaluate&& evaluate)
+{
+    if (!drafts || !branches || !count || count > S16_MAX_SLOTS) return false;
+    uint32_t max_depth = 0u;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!drafts[i].depth || drafts[i].depth > S16_DSPARK_BLOCK_SIZE) return false;
+        max_depth = std::max(max_depth, drafts[i].depth);
+        branches[i].clear();
+        branches[i].resize(drafts[i].depth > 1u ? 3u : 2u);
+    }
+    std::vector<DsparkTransition> active;
+    active.reserve(2u * count);
+    std::vector<DsparkCandidates> scores(2u * count);
+    auto append = [](DraftCandidateBranch& b, int32_t token, float prob, float conf) {
+        b.tokens.push_back(token);
+        b.probs.push_back(prob);
+        b.confidences.push_back(conf);
+    };
+    for (uint32_t step = 0; step < max_depth; ++step) {
+        active.clear();
+        uint32_t offset = 0u;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (step < drafts[i].depth) {
+                const auto& b = branches[i];
+                active.push_back({offset + step, step ? b[0].tokens.back() : drafts[i].anchor_token});
+                if (step > 0u && step < 3u) active.push_back({offset + step, b[1].tokens.back()});
+            }
+            offset += drafts[i].depth;
+        }
+        if (!evaluate(active.data(), static_cast<uint32_t>(active.size()), scores.data())) return false;
+        uint32_t t = 0u;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (step >= drafts[i].depth) continue;
+            auto& b = branches[i];
+            const auto& cur = scores[t++];
+            append(b[0], cur.first, cur.p0, cur.confidence);
+            if (step == 0u) {
+                append(b[1], cur.second, cur.p1, cur.confidence * 0.65f);
+                if (b.size() > 2u) append(b[2], cur.first, cur.p0, cur.confidence);
+            } else if (step < 3u) {
+                if (step == 1u) append(b[2], cur.second, cur.p1, cur.confidence * 0.70f);
+                const auto& alt = scores[t++];
+                append(b[1], alt.first, alt.p0, alt.confidence * 0.65f);
+            }
+        }
+    }
+    return true;
+}
+
 class S16Fabric;
 
 class DSparkTreePlanner {
@@ -342,6 +406,7 @@ public:
     static void run_dspark_sharded_rollout(
         const S16ModelConfig& cfg,
         const DSparkWeightShard& shard,
+        const bf16_t* embed_vocab_shard,   /* [V / W, H] shared with target model */
         const bf16_t* lm_head_vocab_shard, /* [V / W, H] shared with target model! */
         uint32_t rank,
         uint32_t world_size,
@@ -349,7 +414,7 @@ public:
         uint64_t& inout_rdma_seq,
         int32_t anchor_token_id,
         int32_t anchor_pos,
-        const bf16_t* tap_mixtures_5xH,    /* [5 * H] concatenated AttnResidual mixtures */
+        const bf16_t* tap_prefixes_5xH,    /* [5 * H] concatenated AttnResidual prefixes */
         uint32_t max_depth,
         std::vector<DraftCandidateBranch>& out_branches);
 
@@ -796,6 +861,8 @@ struct s16_engine_s {
     s16::engine::EngineVocabTable          vocab_table;
     s16::TreeCostV2                        tree_cost;
     s16::ThermalPaceState                  thermal_state{};
+    s16_status_t                           thermal_status = S16_OK;
+    uint32_t                               decode_steps_since_thermal = 0u;
     uint64_t                               pace_deadline_us = 0ULL;
 
     std::vector<s16::engine::RequestSlotState>      slots;
@@ -806,11 +873,14 @@ struct s16_engine_s {
     bool                                   record_probes    = false;
 
     s16_metrics_t                          metrics{};
+    uint64_t                               verified_slot_steps_total = 0;
+    uint64_t                               decode_tokens_total = 0;
 };
 
 namespace s16::engine {
 
 s16_status_t cluster_init_and_handshake(s16_engine_s* eng, std::string* out_err = nullptr);
+s16_status_t cluster_wait_thermal_ready(s16_engine_s* eng);
 void         cluster_shutdown(s16_engine_s* eng) noexcept;
 
 bool cluster_bcast_reset_slot(s16_engine_s* eng, uint32_t slot);
@@ -818,7 +888,8 @@ bool cluster_bcast_park_radix(s16_engine_s* eng, uint32_t slot, uint64_t salt, c
 bool cluster_bcast_resume_radix(s16_engine_s* eng, uint32_t slot, uint64_t salt, const int32_t* toks, uint32_t prompt_len, uint32_t& out_matched_tokens);
 bool cluster_bcast_vision_encode(s16_engine_s* eng, uint32_t slot, const s16_image_ref_t* imgs, uint32_t num_imgs);
 bool cluster_bcast_prefill_step(s16_engine_s* eng, uint32_t slot, int32_t start_pos, const int32_t* toks, uint32_t count, bool sp16_ep16, bool need_logits);
-bool cluster_bcast_dspark_draft(s16_engine_s* eng, uint32_t slot, int32_t anchor_pos, int32_t anchor_tok, uint32_t max_depth, std::vector<DraftCandidateBranch>& out_branches);
+bool cluster_bcast_dspark_draft(s16_engine_s* eng, const WireDsparkDraft* drafts, uint32_t count,
+                                 std::vector<DraftCandidateBranch>* branches);
 bool cluster_bcast_tree_verify(s16_engine_s* eng, const WireTreeCmd* trees, uint32_t num_trees, bool need_full_logits);
 bool cluster_flush_pending_truncates(s16_engine_s* eng);
 bool cluster_worker_step_once(s16_engine_s* eng);

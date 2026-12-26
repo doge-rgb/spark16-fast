@@ -5,7 +5,6 @@
 namespace s16::kernels {
 
 static_assert(sizeof(KdaConvGateSmem)   <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
-static_assert(sizeof(KdaTreeVerifySmem) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
 static_assert(sizeof(KdaChunkWySmem)    <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
 
 /* ============================================================================
@@ -27,16 +26,17 @@ __device__ __forceinline__ float eval_tree_conv4_silu(
     const bf16_t* __restrict__ base_hist, /* [3, proj_dim] history steps -3, -2, -1 */
     uint32_t node_idx,
     uint32_t ch,
-    uint32_t proj_dim)
+    uint32_t proj_dim,
+    const WireRowMeta* __restrict__ rows)
 {
     /* Gather the 4 causal ancestor inputs [x_{t-3}, x_{t-2}, x_{t-1}, x_t] */
     float x_win[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     x_win[3] = x_raw[static_cast<size_t>(node_idx) * proj_dim + ch].to_float();
 
-    if (parent != nullptr) {
+    if (rows != nullptr || parent != nullptr) {
         int32_t cur = static_cast<int32_t>(node_idx);
         for (int step_back = 1; step_back <= 3; ++step_back) {
-            const int32_t p = static_cast<int32_t>(parent[cur]);
+            const int32_t p = rows ? rows[cur].parent_row : static_cast<int32_t>(parent[cur]);
             if (p >= 0) {
                 x_win[3 - step_back] = x_raw[static_cast<size_t>(p) * proj_dim + ch].to_float();
                 cur = p;
@@ -94,7 +94,8 @@ __global__ void s16_kda_fused_conv_silu_l2_gate_kernel(
     uint32_t local_heads,
     uint32_t head_dim,
     float l2_eps,
-    float gate_lower_bound)
+    float gate_lower_bound,
+    const WireRowMeta* __restrict__ rows)
 {
     __shared__ KdaConvGateSmem smem;
     static_assert(sizeof(KdaConvGateSmem) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
@@ -113,6 +114,9 @@ __global__ void s16_kda_fused_conv_silu_l2_gate_kernel(
     const uint32_t ch = h * head_dim + tid;
     const size_t out_off = (static_cast<size_t>(node) * local_heads + h) * head_dim;
 
+    if (base_conv_hist && rows) {
+        base_conv_hist += static_cast<size_t>(rows[node].slot) * 9u * proj_dim;
+    }
     const bf16_t* q_hist = (base_conv_hist != nullptr) ? (base_conv_hist + 0u * 3u * proj_dim) : nullptr;
     const bf16_t* k_hist = (base_conv_hist != nullptr) ? (base_conv_hist + 1u * 3u * proj_dim) : nullptr;
     const bf16_t* v_hist = (base_conv_hist != nullptr) ? (base_conv_hist + 2u * 3u * proj_dim) : nullptr;
@@ -122,11 +126,11 @@ __global__ void s16_kda_fused_conv_silu_l2_gate_kernel(
     float v_val = 0.0f;
     if (tid < head_dim) {
         q_val = eval_tree_conv4_silu(q_raw, parent_idx, q_conv_w + static_cast<size_t>(ch) * 4u,
-                                     q_hist, node, ch, proj_dim);
+                                     q_hist, node, ch, proj_dim, rows);
         k_val = eval_tree_conv4_silu(k_raw, parent_idx, k_conv_w + static_cast<size_t>(ch) * 4u,
-                                     k_hist, node, ch, proj_dim);
+                                     k_hist, node, ch, proj_dim, rows);
         v_val = eval_tree_conv4_silu(v_raw, parent_idx, v_conv_w + static_cast<size_t>(ch) * 4u,
-                                     v_hist, node, ch, proj_dim);
+                                     v_hist, node, ch, proj_dim, rows);
         out_v_conv[out_off + tid] = v_val;
 
         /* kda_safe_gate: g = -5.0 * sigmoid(exp(A_log[h]) * (a_raw[h, d] + dt_bias[h, d])) */
@@ -169,39 +173,82 @@ __global__ void s16_kda_fused_conv_silu_l2_gate_kernel(
 }
 
 /* ============================================================================
- * 2. Persistent Warp-Tiled FP32 [128, 128] Delta-Log Replay Tree-Verify Kernel
- *
- *   - Quantized to multiples of 48 SMs ({48, 96, 144, 192} persistent CTAs).
- *   - Loads `committed_ssm` [D, D] FP32 from DRAM (never mutating DRAM `committed_ssm`!)
- *     into bank-conflict-free XOR-swizzled SMEM `sm_S[v][d ^ (v & 31)]`.
- *   - Traverses arbitrary branching W<=32 `parent_idx` trees with 0-ULP exactness
- *     and ZERO W * 25.875 MiB DRAM branch state allocation!
- *   - Emits attention output `o_t` AND compact `(k_hat, v, g, beta)` delta log.
+ * 2. Tree verification. Each warp owns one contiguous value row of the
+ *    recurrent matrix. Four FP32 registers per lane cover a full 128-D row.
+ *    A fork replays the parent's path from the original registers. A chain
+ *    continues from the previous state without any reload.
  * ============================================================================ */
 
-__device__ __forceinline__ uint32_t kda_swz_col(uint32_t v_row, uint32_t d_col) {
-    return d_col ^ (v_row & 31u);
+__device__ __forceinline__ int32_t kda_parent(
+    const WireRowMeta* rows, const int16_t* parents,
+    uint32_t first, uint32_t node)
+{
+    if (!rows) return static_cast<int32_t>(parents[first + node]);
+    const int32_t global_parent = rows[first + node].parent_row;
+    return global_parent < 0 ? -1 : global_parent - static_cast<int32_t>(first);
 }
 
-__device__ __forceinline__ void kda_smem_rank1_step(
-    KdaTreeVerifySmem& smem,
-    uint32_t v_row,
-    uint32_t node_idx,
-    float beta_val,
-    uint32_t head_dim)
+// Use identical reduction order during verification and replay. The warp
+// owns the complete state row and all lanes participate, even for dim < 128.
+__device__ __forceinline__ void kda_warp_step(
+    float (&state)[4], const float* k, const float* g, float v, float beta,
+    uint32_t dim, uint32_t lane)
 {
-    if (v_row >= head_dim) return;
+    float key[4];
     float pred = 0.0f;
-    for (uint32_t d = 0u; d < head_dim; ++d) {
-        const uint32_t sc = kda_swz_col(v_row, d);
-        const float st = smem.sm_S[v_row][sc] * smem.sm_expg_cur[d];
-        smem.sm_S[v_row][sc] = st;
-        pred += st * smem.sm_k_hat[node_idx][d];
+    #pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const uint32_t d = lane + i * 32u;
+        key[i] = 0.0f;
+        if (d < dim) {
+            key[i] = k[d];
+            state[i] *= expf(g[d]);
+            pred += state[i] * key[i];
+        }
     }
-    const float delta_v = beta_val * (smem.sm_v_cur[v_row] - pred);
-    for (uint32_t d = 0u; d < head_dim; ++d) {
-        const uint32_t sc = kda_swz_col(v_row, d);
-        smem.sm_S[v_row][sc] += delta_v * smem.sm_k_hat[node_idx][d];
+    const float delta = beta * (v - sm121::warp_sum_f32(pred));
+    #pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) state[i] += delta * key[i];
+}
+
+// A warp keeps one 128-column row resident across the entire prompt chunk.
+// The query/key/value projections and four-tap conv have already run for all rows.
+__global__ void s16_kda_linear_prefill_kernel(
+    const float* __restrict__ q, const float* __restrict__ k,
+    const float* __restrict__ v, const float* __restrict__ g,
+    const float* __restrict__ beta, float* __restrict__ ssm,
+    float* __restrict__ output, uint32_t rows, uint32_t heads, uint32_t dim)
+{
+    const uint32_t h = blockIdx.y;
+    const uint32_t value = (blockIdx.x * blockDim.x + threadIdx.x) >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    if (value >= dim) return;
+    float* state_row = ssm + (static_cast<size_t>(h) * dim + value) * dim;
+    const float scale = rsqrtf(static_cast<float>(dim));
+    float state[4];
+    #pragma unroll
+    for (uint32_t i = 0; i < 4u; ++i) {
+        const uint32_t d = lane + i * 32u;
+        state[i] = d < dim ? state_row[d] : 0.0f;
+    }
+    #pragma unroll 2
+    for (uint32_t t = 0u; t < rows; ++t) {
+        const size_t th = static_cast<size_t>(t) * heads + h;
+        const size_t off = th * dim;
+        kda_warp_step(state, k + off, g + off, v[off + value], beta[th], dim, lane);
+        float dot = 0.0f;
+        #pragma unroll
+        for (uint32_t i = 0; i < 4u; ++i) {
+            const uint32_t d = lane + i * 32u;
+            if (d < dim) dot += state[i] * (q[off + d] * scale);
+        }
+        dot = sm121::warp_sum_f32(dot);
+        if (lane == 0u) output[off + value] = dot;
+    }
+    #pragma unroll
+    for (uint32_t i = 0; i < 4u; ++i) {
+        const uint32_t d = lane + i * 32u;
+        if (d < dim) state_row[d] = state[i];
     }
 }
 
@@ -214,235 +261,142 @@ __global__ void s16_kda_delta_log_tree_verify_kernel(
     const int16_t* __restrict__ parent_idx,
     const float* __restrict__ committed_ssm,
     float* __restrict__ out_attn_f32,
-    bf16_t* __restrict__ out_delta_k_bf16,
-    bf16_t* __restrict__ out_delta_v_bf16,
-    bf16_t* __restrict__ out_delta_g_bf16,
+    float*  __restrict__ out_delta_k_f32,
+    float*  __restrict__ out_delta_v_f32,
+    float*  __restrict__ out_delta_g_f32,
     float* __restrict__ out_delta_beta_f32,
     uint32_t num_active_slots,
     uint32_t num_tree_nodes,
     uint32_t local_heads,
-    uint32_t head_dim)
+    uint32_t head_dim,
+    const KdaVerifySpan* __restrict__ spans,
+    const WireRowMeta* __restrict__ rows)
 {
-    S16_EXTERN_SHARED_BYTES(raw_smem);
-    static_assert(sizeof(KdaTreeVerifySmem) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
-    KdaTreeVerifySmem& smem = *reinterpret_cast<KdaTreeVerifySmem*>(raw_smem);
+    const uint32_t batch = blockIdx.z;
+    const uint32_t h = blockIdx.y;
+    const uint32_t v = (blockIdx.x * blockDim.x + threadIdx.x) >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    if (batch >= num_active_slots || h >= local_heads || v >= head_dim) return;
+    const KdaVerifySpan span = spans ? spans[batch] :
+        KdaVerifySpan{batch, batch * num_tree_nodes, num_tree_nodes};
+    const size_t sbase = ((static_cast<size_t>(span.slot) * local_heads + h) * head_dim + v) * head_dim;
+    const float scale = rsqrtf(static_cast<float>(head_dim));
+    float initial[4], state[4];
+    #pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const uint32_t d = lane + 32u * i;
+        state[i] = initial[i] = d < head_dim ? committed_ssm[sbase + d] : 0.0f;
+    }
 
-    const uint32_t tid        = threadIdx.x; /* 0..127: 1 thread per row v of S[D, D] */
-    const uint32_t total_jobs = num_active_slots * local_heads;
-    const float s_kda         = rsqrtf(static_cast<float>(head_dim));
-    const uint64_t pol_last   = sm121::l2_policy_evict_last();
-    (void)pol_last;
-
-    /* Persistent work loop across all (slot, local_head) pairs */
-    for (uint32_t job = blockIdx.x; job < total_jobs; job += gridDim.x) {
-        const uint32_t slot = job / local_heads;
-        const uint32_t h    = job - slot * local_heads;
-
-        const float* ssm_base =
-            committed_ssm + (static_cast<size_t>(slot) * local_heads + h) * head_dim * head_dim;
-        const int16_t* slot_parents = parent_idx + static_cast<size_t>(slot) * num_tree_nodes;
-
-        /* Preload W<=32 tree metadata & k_hat into SMEM + emit compact delta log */
-        for (uint32_t u = 0u; u < num_tree_nodes && u < S16_DSPARK_MAX_TREE_NODES; ++u) {
-            const size_t row_idx = static_cast<size_t>(slot) * num_tree_nodes + u;
-            const size_t vec_off = (row_idx * local_heads + h) * head_dim;
-            const size_t sc_off  = row_idx * local_heads + h;
-
-            if (tid < head_dim) {
-                const float kh = k_hat[vec_off + tid];
-                const float vv = v_conv[vec_off + tid];
-                const float gl = g_log[vec_off + tid];
-                smem.sm_k_hat[u][tid] = kh;
-
-                if (out_delta_k_bf16 != nullptr) out_delta_k_bf16[vec_off + tid] = bf16_t::from_float(kh);
-                if (out_delta_v_bf16 != nullptr) out_delta_v_bf16[vec_off + tid] = bf16_t::from_float(vv);
-                if (out_delta_g_bf16 != nullptr) out_delta_g_bf16[vec_off + tid] = bf16_t::from_float(gl);
-            }
-            if (tid == 0u) {
-                const float bv = beta[sc_off];
-                smem.sm_beta[u]   = bv;
-                smem.sm_parent[u] = slot_parents[u];
-                if (out_delta_beta_f32 != nullptr) out_delta_beta_f32[sc_off] = bv;
+    for (uint32_t u = 0u; u < span.count; ++u) {
+        const int32_t parent = kda_parent(rows, parent_idx, span.first, u);
+        uint32_t path = 1u << u;
+        uint32_t start = u;
+        if (parent != static_cast<int32_t>(u) - 1) {
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) state[i] = initial[i];
+            // Topological numbering makes the set bits a root-to-leaf path.
+            for (int32_t p = parent; p >= 0; p = kda_parent(rows, parent_idx, span.first, p)) {
+                path |= 1u << p;
+                start = static_cast<uint32_t>(p);
             }
         }
-        __syncthreads();
-
-        int32_t current_state_node = -2; /* -2 = uninitialized, -1 = committed_ssm, >=0 = node u */
-
-        for (uint32_t u = 0u; u < num_tree_nodes && u < S16_DSPARK_MAX_TREE_NODES; ++u) {
-            const int16_t p = smem.sm_parent[u];
-
-            /* Fast path: linear chain continuation (p == current_state_node) needs ZERO state reload! */
-            if (static_cast<int32_t>(p) != current_state_node) {
-                /* Branching jump: reload L2-pinned committed_ssm and replay ancestor path root..p */
-                if (tid < head_dim) {
-                    const float* s_row = ssm_base + static_cast<size_t>(tid) * head_dim;
-                    for (uint32_t d = 0u; d < head_dim; ++d) {
-                        smem.sm_S[tid][kda_swz_col(tid, d)] = s_row[d];
-                    }
-                }
-                __syncthreads();
-
-                if (p >= 0) {
-                    if (tid == 0u) {
-                        uint32_t alen = 0u;
-                        int16_t cur = p;
-                        while (cur >= 0 && alen < S16_DSPARK_MAX_TREE_NODES) {
-                            smem.sm_anc_path[alen++] = static_cast<uint16_t>(cur);
-                            cur = smem.sm_parent[cur];
-                        }
-                        smem.sm_anc_len = alen;
-                    }
-                    __syncthreads();
-                    const uint32_t anc_len = smem.sm_anc_len;
-                    for (uint32_t idx = anc_len; idx > 0u; --idx) {
-                        const uint32_t anc = smem.sm_anc_path[idx - 1u];
-                        const size_t anc_off =
-                            ((static_cast<size_t>(slot) * num_tree_nodes + anc) * local_heads + h) * head_dim;
-                        if (tid < head_dim) {
-                            smem.sm_v_cur[tid]    = v_conv[anc_off + tid];
-                            smem.sm_expg_cur[tid] = expf(g_log[anc_off + tid]);
-                        }
-                        __syncthreads();
-                        kda_smem_rank1_step(smem, tid, anc, smem.sm_beta[anc], head_dim);
-                        __syncthreads();
-                    }
+        for (uint32_t node = start; node <= u; ++node) {
+            if ((path & (1u << node)) == 0u) continue;
+            const size_t th = static_cast<size_t>(span.first + node) * local_heads + h;
+            const size_t off = th * head_dim;
+            const float b = beta[th];
+            kda_warp_step(state, k_hat + off, g_log + off, v_conv[off + v], b, head_dim, lane);
+            if (node != u) continue;
+            if (v == 0u) {
+                for (uint32_t d = lane; d < head_dim; d += 32u) {
+                    if (out_delta_k_f32) out_delta_k_f32[off + d] = k_hat[off + d];
+                    if (out_delta_v_f32) out_delta_v_f32[off + d] = v_conv[off + d];
+                    if (out_delta_g_f32) out_delta_g_f32[off + d] = g_log[off + d];
                 }
             }
-
-            /* Apply current node u's rank-1 step and emit linear-attention readout o_u */
-            const size_t u_off =
-                ((static_cast<size_t>(slot) * num_tree_nodes + u) * local_heads + h) * head_dim;
-            if (tid < head_dim) {
-                smem.sm_q_cur[tid]    = q_hat[u_off + tid] * s_kda;
-                smem.sm_v_cur[tid]    = v_conv[u_off + tid];
-                smem.sm_expg_cur[tid] = expf(g_log[u_off + tid]);
+            float result = 0.0f;
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                const uint32_t d = lane + i * 32u;
+                if (d < head_dim) result += state[i] * (q_hat[off + d] * scale);
             }
-            __syncthreads();
-
-            kda_smem_rank1_step(smem, tid, u, smem.sm_beta[u], head_dim);
-            __syncthreads();
-
-            if (tid < head_dim) {
-                float o_v = 0.0f;
-                for (uint32_t d = 0u; d < head_dim; ++d) {
-                    o_v += smem.sm_S[tid][kda_swz_col(tid, d)] * smem.sm_q_cur[d];
-                }
-                out_attn_f32[u_off + tid] = o_v;
+            result = sm121::warp_sum_f32(result);
+            if (lane == 0u) {
+                out_attn_f32[off + v] = result;
+                if (v == 0u && out_delta_beta_f32) out_delta_beta_f32[th] = b;
             }
-            current_state_node = static_cast<int32_t>(u);
-            __syncthreads();
         }
     }
 }
 
 /* ============================================================================
- * 3. 69-CTA Accepted-Path Delta-Log Commit Kernel (< 0.2 ms for all 69 layers!)
- *    Replays ONLY the tau (1 <= tau <= 32) accepted root-to-leaf path nodes
- *    onto `committed_ssm` [D, D] FP32 and shifts 3-token `committed_conv` BF16!
+ * 3. Accepted-path replay. Read and write each SSM row once per commit.
+ *    The optional probe output uses the same math without mutating the slot.
  * ============================================================================ */
 
-__global__ void s16_kda_delta_log_commit_69cta_kernel(
-    float* __restrict__ inout_committed_ssm,
-    bf16_t* __restrict__ inout_committed_conv,
-    const bf16_t* __restrict__ delta_k_bf16,
-    const bf16_t* __restrict__ delta_v_bf16,
-    const bf16_t* __restrict__ delta_g_bf16,
-    const float* __restrict__ delta_beta_f32,
-    const bf16_t* __restrict__ raw_qkv_bf16,
-    const int32_t* __restrict__ commit_slots,
-    const uint32_t* __restrict__ base_rows,
-    const uint16_t* __restrict__ accepted_paths,
-    const uint32_t* __restrict__ accepted_taus,
-    uint32_t num_kda_layers,
+__global__ void s16_kda_delta_log_commit_kernel(
+    float* __restrict__ committed_ssm,
+    bf16_t* __restrict__ committed_conv,
+    const float* __restrict__ delta_k,
+    const float* __restrict__ delta_v,
+    const float* __restrict__ delta_g,
+    const float* __restrict__ delta_beta,
+    const bf16_t* __restrict__ raw_qkv,
+    KdaCommit commit,
     uint32_t max_slots,
     uint32_t pool_rows,
-    uint32_t num_commits,
     uint32_t local_heads,
-    uint32_t head_dim)
+    uint32_t head_dim,
+    float* __restrict__ probe_state)
 {
-    __shared__ float sm_k[S16_K31_KDA_HEAD_DIM];
-    __shared__ float sm_v[S16_K31_KDA_HEAD_DIM];
-    __shared__ float sm_expg[S16_K31_KDA_HEAD_DIM];
-
-    const uint32_t kda_ord    = blockIdx.x; /* 0..68 (69 KDA layers!) */
-    const uint32_t commit_idx = blockIdx.y;
-    if (kda_ord >= num_kda_layers || commit_idx >= num_commits) return;
-
-    const int32_t slot = commit_slots[commit_idx];
-    if (slot < 0 || static_cast<uint32_t>(slot) >= max_slots) return;
-
-    const uint32_t base_row = base_rows[commit_idx];
-    const uint32_t tau = min(accepted_taus[commit_idx], S16_DSPARK_MAX_TREE_NODES);
-    if (tau == 0u) return;
-
-    const uint16_t* path = accepted_paths + static_cast<size_t>(commit_idx) * S16_DSPARK_MAX_TREE_NODES;
-    const uint32_t tid = threadIdx.x; /* 0..127 */
-    const uint32_t proj_dim = local_heads * head_dim;
-
-    for (uint32_t h = 0u; h < local_heads; ++h) {
-        float* ssm = inout_committed_ssm +
-                     (((static_cast<size_t>(kda_ord) * max_slots + static_cast<size_t>(slot)) *
-                       local_heads + h) * head_dim * head_dim);
-
-        for (uint32_t step = 0u; step < tau; ++step) {
-            const uint32_t node = path[step];
-            const size_t pool_row = static_cast<size_t>(base_row) + node;
-            if (pool_row >= pool_rows) break;
-
-            const size_t vec_off =
-                ((static_cast<size_t>(kda_ord) * pool_rows + pool_row) * local_heads + h) * head_dim;
-            const size_t sc_off =
-                (static_cast<size_t>(kda_ord) * pool_rows + pool_row) * local_heads + h;
-
-            if (tid < head_dim) {
-                sm_k[tid]    = delta_k_bf16[vec_off + tid].to_float();
-                sm_v[tid]    = delta_v_bf16[vec_off + tid].to_float();
-                sm_expg[tid] = expf(delta_g_bf16[vec_off + tid].to_float());
-            }
-            const float beta_val = delta_beta_f32[sc_off];
-            __syncthreads();
-
-            if (tid < head_dim) {
-                float* s_row = ssm + static_cast<size_t>(tid) * head_dim;
-                float pred = 0.0f;
-                for (uint32_t d = 0u; d < head_dim; ++d) {
-                    const float st = s_row[d] * sm_expg[d];
-                    s_row[d] = st;
-                    pred += st * sm_k[d];
-                }
-                const float delta_v = beta_val * (sm_v[tid] - pred);
-                for (uint32_t d = 0u; d < head_dim; ++d) {
-                    s_row[d] += delta_v * sm_k[d];
-                }
-            }
-            __syncthreads();
+    const uint32_t layer = blockIdx.y;
+    const uint32_t h = blockIdx.z;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const size_t slot = static_cast<size_t>(layer) * max_slots + commit.slot;
+    const size_t src_base = (slot * local_heads + h) * head_dim * head_dim;
+    const size_t dst_base = probe_state ?
+        (static_cast<size_t>(layer) * local_heads + h) * head_dim * head_dim : src_base;
+    float* dst = probe_state ? probe_state : committed_ssm;
+    const size_t first = static_cast<size_t>(layer) * pool_rows + commit.first;
+    for (uint32_t v = blockIdx.x * 4u + (tid >> 5u); v < head_dim; v += gridDim.x * 4u) {
+        float state[4];
+        #pragma unroll
+        for (uint32_t i = 0; i < 4u; ++i) {
+            const uint32_t d = lane + i * 32u;
+            state[i] = d < head_dim ? committed_ssm[src_base + v * head_dim + d] : 0.0f;
+        }
+        for (uint32_t mask = commit.path_mask, n = 0; mask; mask >>= 1u, ++n) {
+            if (!(mask & 1u)) continue;
+            const size_t th = (first + n) * local_heads + h;
+            const size_t off = th * head_dim;
+            kda_warp_step(state, delta_k + off, delta_g + off, delta_v[off + v],
+                          delta_beta[th], head_dim, lane);
+        }
+        #pragma unroll
+        for (uint32_t i = 0; i < 4u; ++i) {
+            const uint32_t d = lane + i * 32u;
+            if (d < head_dim) dst[dst_base + v * head_dim + d] = state[i];
         }
     }
+    if (probe_state || blockIdx.x != 0u || !committed_conv || !raw_qkv || tid >= head_dim) return;
 
-    /* Update rolling 3-token causal conv1d history [3 (q,k,v), 3 (hist), proj_dim] */
-    if (inout_committed_conv != nullptr && raw_qkv_bf16 != nullptr) {
-        bf16_t* conv_slot =
-            inout_committed_conv +
-            (static_cast<size_t>(kda_ord) * max_slots + static_cast<size_t>(slot)) * 9u * proj_dim;
-        for (uint32_t step = 0u; step < tau; ++step) {
-            const size_t pool_row = static_cast<size_t>(base_row) + path[step];
-            if (pool_row >= pool_rows) break;
-            const bf16_t* raw_row =
-                raw_qkv_bf16 + (static_cast<size_t>(kda_ord) * pool_rows + pool_row) * 3u * proj_dim;
-            for (uint32_t qkv = 0u; qkv < 3u; ++qkv) {
-                bf16_t* hist_ch = conv_slot + static_cast<size_t>(qkv) * 3u * proj_dim;
-                for (uint32_t c = tid; c < proj_dim; c += blockDim.x) {
-                    const bf16_t h1 = hist_ch[1u * proj_dim + c];
-                    const bf16_t h2 = hist_ch[2u * proj_dim + c];
-                    const bf16_t xn = raw_row[static_cast<size_t>(qkv) * proj_dim + c];
-                    hist_ch[0u * proj_dim + c] = h1;
-                    hist_ch[1u * proj_dim + c] = h2;
-                    hist_ch[2u * proj_dim + c] = xn;
-                }
-            }
-            __syncthreads();
+    const uint32_t proj_dim = local_heads * head_dim;
+    const uint32_t col = h * head_dim + tid;
+    #pragma unroll
+    for (uint32_t kind = 0u; kind < 3u; ++kind) {
+        bf16_t* hist = committed_conv + (slot * 9u + kind * 3u) * proj_dim + col;
+        bf16_t x0 = hist[0], x1 = hist[proj_dim], x2 = hist[2u * proj_dim];
+        for (uint32_t mask = commit.path_mask, n = 0; mask; mask >>= 1u, ++n) {
+            if (!(mask & 1u)) continue;
+            x0 = x1;
+            x1 = x2;
+            x2 = raw_qkv[((first + n) * 3u + kind) * proj_dim + col];
         }
+        hist[0] = x0;
+        hist[proj_dim] = x1;
+        hist[2u * proj_dim] = x2;
     }
 }
 
@@ -715,7 +669,8 @@ cudaError_t launch_kda_fused_conv_silu_l2_gate(
     uint32_t head_dim,
     float l2_eps,
     float gate_lower_bound,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    const WireRowMeta* d_rows)
 {
     if (num_nodes == 0u || local_heads == 0u || head_dim == 0u) return cudaSuccess;
     const dim3 grid(local_heads, num_nodes, 1u);
@@ -726,7 +681,7 @@ cudaError_t launch_kda_fused_conv_silu_l2_gate(
         d_q_conv_w, d_k_conv_w, d_v_conv_w, d_base_conv_hist,
         d_a_raw_bf16, d_a_log_f32, d_dt_bias_f32, d_b_raw_bf16,
         d_out_q_hat, d_out_k_hat, d_out_v_conv, d_out_g_log, d_out_beta,
-        num_nodes, local_heads, head_dim, l2_eps, gate_lower_bound);
+        num_nodes, local_heads, head_dim, l2_eps, gate_lower_bound, d_rows);
     return cudaGetLastError();
 }
 
@@ -739,60 +694,83 @@ cudaError_t launch_kda_delta_log_tree_verify(
     const int16_t* d_parent_idx,
     const float* d_committed_ssm,
     float* d_out_attn_f32,
-    bf16_t* d_out_delta_k_bf16,
-    bf16_t* d_out_delta_v_bf16,
-    bf16_t* d_out_delta_g_bf16,
+    float*  d_out_delta_k_f32,
+    float*  d_out_delta_v_f32,
+    float*  d_out_delta_g_f32,
     float* d_out_delta_beta_f32,
     uint32_t num_active_slots,
     uint32_t num_tree_nodes,
     uint32_t local_heads,
     uint32_t head_dim,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    const KdaVerifySpan* d_spans,
+    const WireRowMeta* d_rows)
 {
     if (num_active_slots == 0u || num_tree_nodes == 0u || local_heads == 0u) return cudaSuccess;
-    (void)cudaFuncSetAttribute(
-        s16_kda_delta_log_tree_verify_kernel,
-        cudaFuncAttributeMaxDynamicSharedMemorySize,
-        static_cast<int>(sizeof(KdaTreeVerifySmem)));
-
-    const uint32_t ctas = sm121::quantize_persistent_grid_48(num_active_slots * local_heads);
+    if (head_dim == 0u || head_dim > S16_K31_KDA_HEAD_DIM ||
+        (!d_spans && num_tree_nodes > S16_DSPARK_MAX_TREE_NODES) ||
+        (!d_rows && !d_parent_idx)) return cudaErrorInvalidValue;
+    const dim3 grid((head_dim + 3u) / 4u, local_heads, num_active_slots);
     S16_LAUNCH_KERNEL(
-        s16_kda_delta_log_tree_verify_kernel, ctas, 128u, sizeof(KdaTreeVerifySmem), stream,
+        s16_kda_delta_log_tree_verify_kernel, grid, 128u, 0u, stream,
         d_q_hat, d_k_hat, d_v_conv, d_g_log, d_beta, d_parent_idx,
         d_committed_ssm, d_out_attn_f32,
-        d_out_delta_k_bf16, d_out_delta_v_bf16, d_out_delta_g_bf16, d_out_delta_beta_f32,
-        num_active_slots, num_tree_nodes, local_heads, head_dim);
+        d_out_delta_k_f32, d_out_delta_v_f32, d_out_delta_g_f32, d_out_delta_beta_f32,
+        num_active_slots, num_tree_nodes, local_heads, head_dim, d_spans, d_rows);
     return cudaGetLastError();
 }
 
-cudaError_t launch_kda_delta_log_commit_69cta(
+cudaError_t launch_kda_delta_log_commit(
     float* d_inout_committed_ssm,
     bf16_t* d_inout_committed_conv,
-    const bf16_t* d_delta_k_bf16,
-    const bf16_t* d_delta_v_bf16,
-    const bf16_t* d_delta_g_bf16,
+    const float* d_delta_k_f32,
+    const float* d_delta_v_f32,
+    const float* d_delta_g_f32,
     const float* d_delta_beta_f32,
     const bf16_t* d_raw_qkv_bf16,
-    const int32_t* d_commit_slots,
-    const uint32_t* d_base_rows,
-    const uint16_t* d_accepted_paths,
-    const uint32_t* d_accepted_taus,
+    KdaCommit commit,
     uint32_t num_kda_layers,
     uint32_t max_slots,
     uint32_t pool_rows,
-    uint32_t num_commits,
+    uint32_t local_heads,
+    uint32_t head_dim,
+    cudaStream_t stream,
+    float* d_probe_state)
+{
+    if (num_kda_layers == 0u || !commit.path_mask) return cudaSuccess;
+    if (commit.slot >= max_slots || commit.first >= pool_rows || !local_heads ||
+        !head_dim || head_dim > S16_K31_KDA_HEAD_DIM) return cudaErrorInvalidValue;
+    const uint32_t remaining = pool_rows - commit.first;
+    if (remaining < 32u && (commit.path_mask >> remaining)) return cudaErrorInvalidValue;
+    const dim3 grid((head_dim + 15u) / 16u, num_kda_layers, local_heads);
+    S16_LAUNCH_KERNEL(
+        s16_kda_delta_log_commit_kernel, grid, 128u, 0u, stream,
+        d_inout_committed_ssm, d_inout_committed_conv,
+        d_delta_k_f32, d_delta_v_f32, d_delta_g_f32, d_delta_beta_f32, d_raw_qkv_bf16,
+        commit, max_slots, pool_rows, local_heads, head_dim, d_probe_state);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_kda_linear_prefill(
+    const float* d_q_hat,
+    const float* d_k_hat,
+    const float* d_v_conv,
+    const float* d_g_log,
+    const float* d_beta,
+    float* d_inout_ssm_state,
+    float* d_out_attn_f32,
+    uint32_t num_tokens,
     uint32_t local_heads,
     uint32_t head_dim,
     cudaStream_t stream)
 {
-    if (num_kda_layers == 0u || num_commits == 0u) return cudaSuccess;
-    const dim3 grid(num_kda_layers, num_commits, 1u); /* 69 CTAs/commit */
+    if (!num_tokens || !local_heads) return cudaSuccess;
+    if (!head_dim || head_dim > S16_K31_KDA_HEAD_DIM) return cudaErrorInvalidValue;
+    const dim3 grid((head_dim + 3u) / 4u, local_heads, 1u);
     S16_LAUNCH_KERNEL(
-        s16_kda_delta_log_commit_69cta_kernel, grid, 128u, 0u, stream,
-        d_inout_committed_ssm, d_inout_committed_conv,
-        d_delta_k_bf16, d_delta_v_bf16, d_delta_g_bf16, d_delta_beta_f32, d_raw_qkv_bf16,
-        d_commit_slots, d_base_rows, d_accepted_paths, d_accepted_taus,
-        num_kda_layers, max_slots, pool_rows, num_commits, local_heads, head_dim);
+        s16_kda_linear_prefill_kernel, grid, 128u, 0u, stream,
+        d_q_hat, d_k_hat, d_v_conv, d_g_log, d_beta, d_inout_ssm_state,
+        d_out_attn_f32, num_tokens, local_heads, head_dim);
     return cudaGetLastError();
 }
 

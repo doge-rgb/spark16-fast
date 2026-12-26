@@ -1091,7 +1091,7 @@ bool build_safetensors_pack_plan(
 
                 /* Place [q_proj; k_proj; v_proj; attn_g_proj; b_proj; f_a_proj] back-to-back in
                  * the 256B-aligned slab so GpuModelRunner fuses all 6 KDA input projections into
-                 * a single [3086, 7168] Tensor-Core GEMM with zero extra weight memory!
+                 * one GEMM. Replicating the narrow f_a eliminates one gather per KDA layer.
                  * CRITICAL: In K3.1 Pro DERISKED-v2, `self_attn.A_log` is F32 [128] with 96 real
                  * heads in [0:96] and 0.0 padding in [96:128]! Slice [R * H_loc : (R+1) * H_loc]! */
                 if (!plan_bf16_tp_row(lookup_main_tensor(main_index, nm_qp), nm_qp, S16_SEC_ATTN_KDA, L, P_all, H) ||
@@ -1099,7 +1099,8 @@ bool build_safetensors_pack_plan(
                     !plan_bf16_tp_row(lookup_main_tensor(main_index, nm_vp), nm_vp, S16_SEC_ATTN_KDA, L, P_all, H) ||
                     !plan_bf16_tp_row(lookup_main_tensor(main_index, nm_gp), nm_gp, S16_SEC_ATTN_KDA, L, P_all, H) ||
                     !plan_bf16_tp_row(lookup_main_tensor(main_index, nm_bp), nm_bp, S16_SEC_ATTN_KDA, L, H_all, H) ||
-                    !plan_bf16_tp_row(lookup_main_tensor(main_index, nm_fa), nm_fa, S16_SEC_ATTN_KDA, L, Rf, H) ||
+                    !plan_bf16_repl(lookup_main_tensor(main_index, nm_fa), nm_fa, S16_SEC_ATTN_KDA, L,
+                                    static_cast<uint64_t>(Rf) * H, 2u, Rf, H) ||
                     !plan_bf16_tp_row(lookup_main_tensor(main_index, nm_fb), nm_fb, S16_SEC_ATTN_KDA, L, P_all, Rf) ||
                     !plan_bf16_tp_col(lookup_main_tensor(main_index, nm_op), nm_op, S16_SEC_ATTN_KDA, L, H, P_all) ||
                     !plan_f32_slice(lookup_main_tensor(main_index, nm_qc), nm_qc, S16_SEC_ATTN_KDA, L,
@@ -1260,11 +1261,20 @@ bool build_safetensors_pack_plan(
                             }
                             return false;
                         }
-                        if (es.w1p->shape[0] == I_exp_loc && es.w1p->shape[1] == (H_lat / 2u) &&
-                            es.w2p->shape[0] == H_lat && es.w2p->shape[1] == (I_exp_loc / 2u)) {
+                        // Validate all six matrices before deriving read strides. An
+                        // incorrectly sliced companion scale can have the same byte
+                        // count and still map every 32-element block to the wrong row.
+                        auto matches = [](const StTensorRecord* rec, uint32_t rows, uint32_t cols) {
+                            return rec->ndim == 2u && rec->shape[0] == rows && rec->shape[1] == cols;
+                        };
+                        auto matches_width = [&](uint32_t width) {
+                            return matches(es.w1p, width, H_lat / 2u) && matches(es.w1s, width, H_lat / 32u) &&
+                                   matches(es.w3p, width, H_lat / 2u) && matches(es.w3s, width, H_lat / 32u) &&
+                                   matches(es.w2p, H_lat, width / 2u) && matches(es.w2s, H_lat, width / 32u);
+                        };
+                        if (matches_width(I_exp_loc)) {
                             es.presharded = true;
-                        } else if (es.w1p->shape[0] == I_moe && es.w1p->shape[1] == (H_lat / 2u) &&
-                                   es.w2p->shape[0] == H_lat && es.w2p->shape[1] == (I_moe / 2u)) {
+                        } else if (matches_width(I_moe)) {
                             es.presharded = false;
                         } else {
                             if (out_err) {

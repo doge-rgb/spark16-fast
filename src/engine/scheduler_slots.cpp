@@ -152,6 +152,14 @@ inline void park_slot_into_radix_if_eligible(s16_engine_s* eng, RequestSlotState
     /* Ensure any pending Delta-Log KDA commit is flushed before snapshotting KDA state! */
     (void)cluster_flush_pending_truncates(eng);
     const uint32_t committed_len = eng->kv_kda.slot_seq_lens[sl.slot_idx];
+    // The final accepted rows have no subsequent draft to consume their taps.
+    // GPU snapshot capture would reject that pending DSpark suffix. Avoid
+    // evicting a valid prefill checkpoint to allocate an unusable snapshot.
+    if (committed_len > sl.prompt_len && eng->model_cfg.has_dspark &&
+        (eng->init_cfg.init_flags & S16_INIT_FLAG_DSPARK) &&
+        eng->init_cfg.max_tree_nodes > 1u && gpu_engine::lookup_engine_gpu_runner(eng)) {
+        return;
+    }
     const uint32_t full_blocks   = std::min<uint32_t>(
         committed_len / kKvPageTokens,
         static_cast<uint32_t>(sl.tokens.size() / kKvPageTokens));
@@ -501,8 +509,9 @@ s16_status_t scheduler_submit_request(
     sl.tokens.assign(token_ids, token_ids + num_tokens);
     sl.submit_opts_req_id = opts->request_id;
     sl.cache_salt_hash    = opts->cache_salt_hash;
-    sl.rng_seed           = (opts->seed != 0ULL) ? opts->seed : (opts->request_id ^ 0x533136ULL);
-    sl.max_new_tokens     = opts->max_new_tokens;
+    sl.rng_seed           = (opts->seed != 0ULL || (opts->req_flags & S16_REQ_FLAG_SEED_SET))
+                            ? opts->seed : (opts->request_id ^ 0x533136ULL);
+    sl.max_new_tokens     = std::min(opts->max_new_tokens, eng->init_cfg.max_model_len - num_tokens);
     sl.temperature        = opts->temperature;
     sl.top_p              = (opts->top_p > 0.0f && opts->top_p <= 1.0f) ? opts->top_p : 1.0f;
     sl.top_k              = (opts->top_k == 0) ? -1 : opts->top_k;
@@ -625,10 +634,12 @@ s16_status_t scheduler_driver_step(
     /* Worker ranks (1..15) execute one polled lockstep command from the wired RDMA control ring */
     if (eng->is_worker) {
         const bool alive = cluster_worker_step_once(eng);
-        return (alive || eng->shutdown_done.load()) ? S16_OK : S16_ERR_RDMA_FAULT;
+        if (eng->shutdown_done.load()) return S16_ERR_NOT_FOUND;
+        return alive ? S16_OK : S16_ERR_RDMA_FAULT;
     }
 
     const auto t_step_start = std::chrono::steady_clock::now();
+    if (const auto st = cluster_wait_thermal_ready(eng); st != S16_OK) return st;
     uint32_t emitted = 0u;
 
     auto emit_tok = [&](RequestSlotState& sl, int32_t tok_id, int32_t pos, float lp,
@@ -682,6 +693,15 @@ s16_status_t scheduler_driver_step(
             chunk = (chunk / eng->init_cfg.world_size) * eng->init_cfg.world_size;
         }
 
+        // Keep a page-aligned checkpoint near the end of long prompts. A
+        // follow-up can replace a short instruction without replaying the
+        // entire final chunk or reusing a page containing a changed token.
+        constexpr uint32_t tail = 2u * kKvPageTokens;
+        if (!(sl.req_flags & S16_REQ_FLAG_NO_PREFIX_CACHE) &&
+            sl.prompt_len >= 2048u && chunk >= 4u * kKvPageTokens &&
+            rem - chunk < tail && sl.prefill_cursor % kKvPageTokens == 0u) {
+            chunk = ((rem - tail) / kKvPageTokens) * kKvPageTokens;
+        }
         const bool is_final_chunk = (sl.prefill_cursor + chunk == sl.prompt_len);
         const bool use_sp16 =
             (eng->init_cfg.world_size > 1u) &&
@@ -812,7 +832,7 @@ s16_status_t scheduler_driver_step(
     /* Phase B: Active Decode + Multi-Source Speculative Tree Verification (`Tree-DSpark + SAM + PLD`) */
     std::vector<uint32_t> active_decode_slots;
     for (auto& sl : eng->slots) {
-        if (sl.lifecycle == SlotLifecycle::kDecoding && emitted < max_out) {
+        if (sl.lifecycle == SlotLifecycle::kDecoding && active_decode_slots.size() < max_out) {
             active_decode_slots.push_back(sl.slot_idx);
         }
     }
@@ -826,11 +846,11 @@ s16_status_t scheduler_driver_step(
     std::vector<WireTreeCmd> verify_trees;
     verify_trees.reserve(num_active);
 
+    auto* gpu_runner = gpu_engine::lookup_engine_gpu_runner(eng);
+    std::vector<WireDsparkDraft> drafts;
+    std::vector<uint32_t> tree_caps;
     for (uint32_t s_idx : active_decode_slots) {
-        auto& sl = eng->slots[s_idx];
-        const int32_t anchor_tok = sl.tokens.back();
-        const int32_t anchor_pos = static_cast<int32_t>(sl.tokens.size() - 1u);
-
+        const auto& sl = eng->slots[s_idx];
         const bool want_spec =
             ((eng->init_cfg.init_flags & S16_INIT_FLAG_DSPARK) != 0u ||
              (sl.req_flags & S16_REQ_FLAG_SPEC_TREE) != 0u) &&
@@ -842,19 +862,35 @@ s16_status_t scheduler_driver_step(
                 : eng->init_cfg.max_tree_nodes;
         const uint32_t rem_gen =
             (sl.max_new_tokens > sl.generated_tokens) ? (sl.max_new_tokens - sl.generated_tokens) : 1u;
-        const uint32_t tree_cap = want_spec ? std::clamp<uint32_t>( std::min<uint32_t>(req_cap, rem_gen), 1u, kMaxWireTreeNodes) : 1u;
+        // A short caller buffer must never consume an unreported token from another slot.
+        const uint32_t out_budget = max_out / num_active;
+        const uint32_t tree_cap = want_spec
+            ? std::clamp(std::min({req_cap, rem_gen, out_budget}), 1u, kMaxWireTreeNodes)
+            : 1u;
 
+        tree_caps.push_back(tree_cap);
+        if (tree_cap > 1u && (eng->init_cfg.init_flags & S16_INIT_FLAG_DSPARK) &&
+            eng->model_cfg.has_dspark &&
+            (gpu_runner || sl.last_dspark_taps.size() == eng->model_cfg.dspark_fusion_in_dim())) {
+            drafts.push_back({s_idx, static_cast<int32_t>(sl.tokens.size() - 1u), sl.tokens.back(),
+                              std::min(eng->model_cfg.dspark_block_size, tree_cap - 1u)});
+        }
+    }
+    std::vector<std::vector<DraftCandidateBranch>> draft_branches(drafts.size());
+    if (!cluster_bcast_dspark_draft(eng, drafts.data(), static_cast<uint32_t>(drafts.size()),
+                                    draft_branches.data())) return S16_ERR_RDMA_FAULT;
+
+    uint32_t draft_idx = 0u;
+    for (uint32_t i = 0u; i < num_active; ++i) {
+        const uint32_t s_idx = active_decode_slots[i];
+        auto& sl = eng->slots[s_idx];
+        const int32_t anchor_tok = sl.tokens.back();
+        const int32_t anchor_pos = static_cast<int32_t>(sl.tokens.size() - 1u);
+        const uint32_t tree_cap = tree_caps[i];
         std::vector<DraftCandidateBranch> candidates;
         if (tree_cap > 1u) {
-            /* Lane 1: 16-way sharded 5-layer Qwen3-SWA DSpark + BF16 VanillaMarkov + confidence_head */
-            if ((eng->init_cfg.init_flags & S16_INIT_FLAG_DSPARK) != 0u &&
-                eng->model_cfg.has_dspark &&
-                sl.last_dspark_taps.size() == eng->model_cfg.dspark_fusion_in_dim()) {
-                (void)cluster_bcast_dspark_draft(
-                    eng, s_idx, anchor_pos, anchor_tok,
-                    std::min<uint32_t>(eng->model_cfg.dspark_block_size, tree_cap - 1u),
-                    candidates);
-            }
+            if (draft_idx < drafts.size() && drafts[draft_idx].slot == s_idx)
+                candidates = std::move(draft_branches[draft_idx++]);
 
             /* Lane 2: Online Baker Parameterized Suffix Automaton (`SkeletonSamIndex`, 0 RoCE bytes!) */
             int32_t sam_toks[8]{};
@@ -894,6 +930,11 @@ s16_status_t scheduler_driver_step(
                                : ((sl.verify_mode == static_cast<uint8_t>(SpecVerifyMode::kGreedy))
                                       ? SpecVerifyMode::kSharedGumbel
                                       : static_cast<SpecVerifyMode>(sl.verify_mode));
+        // Shared Gumbel already keys the counter by absolute prefix position
+        // (base_pos + depth). Varying its seed with the number of previous
+        // tree launches makes the same seeded request depend on the batch.
+        ++sl.step_counter;
+        const uint64_t stream_id = (vmode == SpecVerifyMode::kSharedGumbel) ? 1ULL : sl.step_counter;
         WireTreeCmd tcmd = DSparkTreePlanner::assemble_speculative_tree(
             static_cast<int32_t>(s_idx),
             anchor_pos,
@@ -904,7 +945,7 @@ s16_status_t scheduler_driver_step(
             sl.temperature,
             sl.top_p,
             sl.rng_seed,
-            ++sl.step_counter,
+            stream_id,
             sl.has_grammar && sl.grammar_armed,
             eng->tree_cost,
             candidates);
@@ -914,7 +955,6 @@ s16_status_t scheduler_driver_step(
 
     /* Execute single-pass target tree verification across all 16 ranks (piggybacking prior CoalescedTruncates!) */
     const uint32_t V = eng->model_cfg.vocab_size;
-    auto* gpu_runner = gpu_engine::lookup_engine_gpu_runner(eng);
     std::vector<gpu_engine::GpuVerifyTreeSamplingMeta> gpu_metas;
     std::vector<gpu_engine::GpuVerifiedTreeResult>     gpu_outcomes(verify_trees.size());
     bool used_sharded_gpu_verify = false;
@@ -926,6 +966,7 @@ s16_status_t scheduler_driver_step(
             const auto& tr = verify_trees[t];
             const auto& sl = eng->slots[static_cast<size_t>(tr.slot)];
             auto& mt       = gpu_metas[t];
+            mt.return_logprobs   = (sl.req_flags & S16_REQ_FLAG_RETURN_LOGPROBS) != 0;
             mt.top_k             = sl.top_k;
             mt.presence_penalty  = sl.presence_penalty;
             mt.frequency_penalty = sl.frequency_penalty;
@@ -1069,9 +1110,6 @@ s16_status_t scheduler_driver_step(
         uint16_t path_indices[kMaxWireTreeNodes]{};
         const uint32_t tau = tr.extract_root_to_leaf_path(accepted_leaf_idx, path_indices);
 
-        eng->metrics.accepted_tokens_total += (tau > 0u ? (tau - 1u) : 0u);
-        eng->tree_cost.observe_step(total_verify_rows, std::max<uint32_t>(1u, tau), step_ms / static_cast<float>(num_active));
-
         /* Collect the newly accepted tokens: path_indices[1 .. tau-1] + bonus_token_id */
         std::vector<int32_t> new_toks;
         std::vector<uint16_t> logit_src_nodes;
@@ -1087,6 +1125,7 @@ s16_status_t scheduler_driver_step(
         uint32_t accepted_mask = 0u;
         uint16_t effective_leaf = 0u;
         bool slot_finished = false;
+        const uint32_t slot_begin = emitted;
 
         for (size_t i = 0u; i < new_toks.size(); ++i) {
             /* Node path_indices[i] was evaluated in the target pass and produced new_toks[i]! */
@@ -1119,6 +1158,7 @@ s16_status_t scheduler_driver_step(
             if (!hit_stop && hit_len) fin_flag = S16_TOK_FLAG_FINISHED_LENGTH;
 
             const uint32_t spec_flag = (i + 1u < new_toks.size()) ? S16_TOK_FLAG_SPEC_ACCEPTED : 0u;
+            if (spec_flag) ++eng->metrics.accepted_tokens_total;
             emit_tok(sl, emit_t, emit_pos, lp, tr.num_nodes,
                      static_cast<uint16_t>(new_toks.size()), spec_flag | fin_flag);
 
@@ -1126,6 +1166,10 @@ s16_status_t scheduler_driver_step(
                 if (hit_stop || hit_len) slot_finished = true;
                 break;
             }
+        }
+        if (emitted - slot_begin < new_toks.size()) {
+            for (uint32_t i = slot_begin; i < emitted; ++i)
+                out_tokens[i].accepted_in_step = static_cast<uint16_t>(emitted - slot_begin);
         }
 
         /* Capture DSpark 5-layer AttnResidual taps from the exact accepted effective_leaf row! */
@@ -1166,6 +1210,12 @@ s16_status_t scheduler_driver_step(
         }
     }
 
+    // Bucket durations describe one physical batch. Train the renewal
+    // rate once on the total output that survived each slot's stop rules.
+    eng->tree_cost.observe_step(total_verify_rows, emitted, step_ms);
+    // Acceptance is measured per verified slot, excluding prefill outputs.
+    eng->verified_slot_steps_total += num_active;
+    eng->decode_tokens_total += emitted;
     scheduler_refresh_metrics(eng);
     *out_count = emitted;
     return S16_OK;
@@ -1211,10 +1261,10 @@ void scheduler_refresh_metrics(s16_engine_s* eng) noexcept {
         eng->metrics.rdma_bytes_tx_total = eng->fabric->total_tx_bytes();
         eng->metrics.rdma_bytes_rx_total = eng->fabric->total_rx_bytes();
     }
-    if (eng->metrics.steps_total > 0ULL) {
+    if (eng->verified_slot_steps_total > 0ULL) {
         eng->metrics.mean_accept_len =
-            static_cast<float>(eng->metrics.emitted_tokens_total) /
-            static_cast<float>(eng->metrics.steps_total);
+            static_cast<float>(eng->decode_tokens_total) /
+            static_cast<float>(eng->verified_slot_steps_total);
     }
 }
 

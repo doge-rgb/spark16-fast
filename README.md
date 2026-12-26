@@ -1,14 +1,17 @@
 # `spark16-fast` — Native 16-Spark `sm_121a` CUDA & $K_2 \square K_8$ RoCEv2 Engine for Kimi K3.1 Pro
 
-`spark16-fast` is a zero-bloat, bare-metal C++20, NVIDIA GB10 Blackwell (`sm_121a`) CUDA/PTX 9.1–9.2, and 4-HCA ConnectX-7 lockless `libibverbs` distributed inference engine engineered specifically for **`Blackfrost-Research/Kimi-K3.1-Pro-DERISKED-v2`** (`2.780T` total / `104.35B` active parameters) and its official speculative drafter **`Inferact/Kimi-K3.1-Pro-DSpark`** across a **16-node NVIDIA DGX Spark (`spark-00 .. spark-15`)** cluster (`2,048 GiB` aggregate LPDDR5x UMA, `3.92 TB/s` sustained memory bandwidth, `3.424 PFLOPS` native `MXFP8 × MXFP4`, and `3.2 Tb/s` bidirectional $K_2 \square K_8$ RoCEv2 bisection).
+`spark16-fast` runs the 93-layer Kimi K3.1 Pro model across 16 GB10 systems (`spark-00` through `spark-15`) using C++20, CUDA and ConnectX-7 RoCEv2. It loads the target as eight expert partitions with two tensor-parallel halves each. It can verify speculative trees from DSpark, a suffix automaton and prompt lookup.
 
-> [!IMPORTANT]
-> **Measurement Boundary, Hindcast Calibration & Component Verification Status:**
-> - **Live 16-Spark Cluster Benchmark Status:** **`not measured (cluster powered off for cooling)`**.
-> - **Simulator Output Classification:** All `spark16-fast` throughput, step-time, and thermal figures are **`model prediction (hindcast-checked vs SGLang R3/R6v4; uncalibrated end-to-end on spark16-fast)`**, computed via [`sim/s16sim/`](sim/s16sim/cli.py) (`python3 -m sim.s16sim.cli hindcast` reproduces measured SGLang `R3` `79.96 ms`, `R6v4` `126.33 ms`, and `R6v2` `16.50 TB` RDMA / `660.87 tok/s` within `< 4.5%`).
-> - **Component Verification Split While Cluster Is Powered Off:**
->   - `include/`, `src/cpu_ref/`, `src/pack/`, `pack/`, `src/rdma/` (`SimulatedK2K8Fabric`), `src/engine/`, `front/` (`s16-serve`), `sim/`, `scripts/`: **`host-compiled & unit/E2E tested on ARM64`** (including ASan/UBSan/TSan and live 16-rank simulated HTTP/SSE E2E).
->   - `kernels/*.cu`, `src/cuda_runtime/*.cu` (`sm_121a` CUDA/PTX), and `#ifdef S16_HAS_IBVERBS` ConnectX-7 hardware QPs: **`host C++ syntax-checked & lane-emulated; nvcc sm_121a cubin uncompiled / not verified on hardware (cluster powered off)`** — gated at power-on by [`scripts/bringup_sm121_kernels.sh`](scripts/bringup_sm121_kernels.sh).
+## 2026-12-26 live measurements
+
+CUDA 13.0.88 compiled the `sm_121a` binaries. Drivers were `580.196.07` on 15 nodes and `620.73.04` on `spark-15`. Each node used a 2,200 MHz clock cap. The public results use logical node names. Checkpoint revisions are in the provenance table below.
+
+The CPU engine and HTTP server were **host-compiled & unit/E2E tested on ARM64**. The GPU comparison against the CPU reference passed for real layer 1 at M=1, 8, 24. This check covers KDA and the local MoE path. End-to-end quality is scored separately.
+
+### Initial deployment checks
+
+The first working OwnerCache deployment used 64 slots, a 262,144-token KV pool and a 2,048-row prefill limit. A bounded 128-token sweep over three requests per setting measured 10.04 tok/s at W=1 and 17.87 tok/s at W=4 with greedy sampling. At 8,192 input tokens the three-needle test passed both requests. Cold TTFT was 74.087 s and warm TTFT was 0.942 s with 8,064 tokens reused. These are short diagnostic runs before the sampler and reduction-order fixes.
+
 
 ---
 
@@ -17,7 +20,7 @@
 | Artifact / Runtime Layer | Exact Immutable Identifier / Digest | Key Physical & Numerical Properties |
 | :--- | :--- | :--- |
 | **Target Model Checkpoint** | `Blackfrost-Research/Kimi-K3.1-Pro-DERISKED-v2` @ `85018f0b8b8724ae033e283a58e4562b7b6e2584` | `2,780,095,495,552` total params (`104,352,612,352` active/tok = `208.71 GFLOPs/tok`); `1,454.068 GiB` across 96 SafeTensors shards (`497,340` tensors) |
-| **Companion Draft Checkpoint** | `Inferact/Kimi-K3.1-Pro-DSpark` @ `50f5a10c9385fb9a225c534dda8f7a1f5ae87110` | `65` BF16 tensors (`4.70 GB` / `4.38 GiB`): 5-tap `AttnResidual` fusion + 5 Qwen3-SWA-2048 GQA layers + BF16 `VanillaMarkov(512)` + `confidence_head` |
+| **Companion Draft Checkpoint** | `Inferact/Kimi-K3.1-Pro-DSpark` @ `50f5a10c9385fb9a225c534dda8f7a1f5ae87110` | `62` BF16 tensors (`4.96 GB` / `4.62 GiB`): 5-tap `AttnResidual` fusion + 5 Qwen3-SWA-2048 GQA layers + BF16 `VanillaMarkov(512)` + `confidence_head` |
 | **Measured SGLang Baseline Image** | `lmsysorg/sglang:spark@sha256:7627fd3644f0fd606d3ca62fd294fe5f1501fa10ed3f33f3f6090264e4b10676` | Ubuntu 24.04 ARM64 `7.0.0-1027-nvidia`, NVIDIA open driver `580.196.07`, ConnectX-7 FW `28.50.1002`, `rdma-core 50.0` |
 | **Default Execution Precision** | **Lossless `BF16` Dense + `MXFP4` Routed** *(mandatory default)* | `DERISKED-v2` modified **exclusively `1,048` BF16 matrices** (`120` clean DWM across `L24..L83` + `928` orthogonalized BF16 SFT) and **`0` MXFP4 bytes**. `--dense-mxfp8` is strictly opt-in lossy and gated on 4/4 quality verification. |
 
@@ -44,16 +47,15 @@ flowchart TD
     DataPlane --> Kernels
 ```
 
-### Eight Architectural Pillars
+### Runtime design
 
-1. **8-Lane $K_2 \square K_8$ Canonical Topology & 4-HCA Dual-Rail Striping:** Maps ranks `0..15` across two uplink-free `CRS804-4DDQ` 8×200GbE switch islands bridged by 8 dedicated 1:1 200GbE QSFP56 DAC cables (`3.2 Tb/s` bidirectional bisection), resolving non-uniform `P1=Switch, P0=Direct` cabling on `spark-06, 08, 09, 10` and driving both PCIe Gen5 x4 root complexes (`23.5 GB/s` @ `1.43 µs`).
-2. **Coherent `HOST_NUMA` Direct-MR + Lockless Thread-Domain CPU Proxy:** Eliminates the GB10 GPU-initiated NIC MMIO doorbell hard-reset hazard while maintaining **100% CUDA-Graph-capturable** multi-node collectives via `__threadfence_system()` + lockless `ibv_alloc_td` / `ibv_create_qp_ex` chained `[RDMA_WRITE(payload), RDMA_WRITE(INLINE 8B seq)]` + `__ldcv` L1-bypass loads.
-3. **Native `sm_121a` Warp-Level Block-Scaled Tensor Cores (`<= 99 KiB` SMEM, Zero `tcgen05`/TMEM):** Executes `mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32` (`214.00 TFLOPS/node`) with offline `SfAtom32x4` scale swizzling, lossless Hybrid 1b/2b UE8M0 scale streams, `L2::evict_first`/`evict_last` residency partitioning (`1,524.4 GB/s` L2-hot on `cudaMalloc`), and Programmatic Dependent Launch (`griddepcontrol`).
-4. **Intra-Switch 8-Way `OwnerCache` + Replicated NoPE DSA `index_k` (`5,200 B/tok/GPU`):** Fits a **`1,049,600`-token (`1M`)** KV pool in **`5.083 GiB/GPU`** (saving `13.40 GiB/GPU` vs unsharded `18,912 B/tok`) with 1-hop intra-switch `OWNER_GATHER`/`OWNER_SCATTER` and **zero cross-island traffic**.
-5. **Delta-Log Replay KDA Tree Commit (`C = 1..256` Without Branch OOM):** Avoids materializing `W = 32` speculative branch copies of 69-layer FP32 `ssm_state` (`828 MiB/slot` $\implies$ OOM at `C >= 16..24`), recording compact rank-1 `(k_hat, v, g, beta)` deltas (`~3.25 MiB/slot`) and replaying only the `tau` accepted root-to-leaf path nodes (`< 0.2 ms`).
-6. **Zero-Sync Graphed `Tree-DSpark` (`W <= 32`) + Multi-Lane Speculation:** Captures target tree verification, 16-way sharded 5-layer Qwen3-SWA `DSpark`, native **BF16** `VanillaMarkov(512)`, `[1, 7680]` `confidence_head`, Baker `SkeletonSAM`, and 4-gram `PromptLookup` under `TreeCostV2` renewal-rate optimization, eliminating SGLang's `+46.37 ms/step` Python/split-graph tax.
-7. **Sequence-Parallel `SP = 16 + EP = 16` Cold Prefill & Closed-Loop VRM Pacing:** Shrinks `65K` cold prefill network traffic **`268×`** (from SGLang `R6v2`'s measured `16.50 TB` down to `61.5–61.6 GB`) while locking GPC clocks to `2,200 MHz` and pacing chunks via `ThermalPaceState` (`acpitz <= 81.5 °C`, `4.0 °C` below the `85.5 °C` hardware trip that crashed unpaced `R6v4` at `112.6K` tokens).
-8. **Zero-Dependency C++20 `s16-serve` Frontend:** Implements exact Kimi K3.1 Pro XTML framing (`163586..163589`), `MarkedText` anti-injection BPE provenance, SHA-256 Turn-2+ `<think>` LRU re-attachment, `</think>`-deferred JSON Schema grammar masking, and OpenAI (`/v1/chat/completions`, `/v1/responses`) + Anthropic (`/v1/messages`) streaming SSE.
+- The 16 ranks form two eight-node switch islands with eight direct cross-island links. Each rank stripes transfers over two rails. A CPU proxy posts RDMA writes from registered coherent memory. Host-side synchronization and staging still contribute to step time.
+- A single target forward handles a prefill chunk or the concatenated rows of active trees. Small matrices use narrow BF16 and Tensor Core kernels. Larger dense products use cuBLAS when available. Grouped MXFP8 × MXFP4 work is restricted to local experts with routed tokens. The 3,584-wide latent reduction precedes routed normalization.
+- Three MLA layers per rank own the compressed KV cache. All ranks hold DSA keys. Together these require 5,200 bytes per token per rank. The tested 262,144-token pool uses about 1.27 GiB per rank before page metadata.
+- KDA performs a batched causal convolution and a register-resident recurrence during prefill. Verification stores FP32 update data for each tree row and replays the accepted ancestry. At a 16-node cap the log uses 14.58 MiB per slot, in addition to the committed state.
+- DSpark uses the target's block-prefix states after layers 76, 80, 84, 88 and 92. A 2,048-token sliding window, Markov proposals, the suffix automaton and prompt lookup feed the speculative tree. Set `max_spec_tree_nodes` to 1 to disable drafting per request. The server can return generated token IDs on a non-streaming request with `return_token_ids`.
+- Segmented CUDA graphs cover eligible short single-slot verifies. The scheduler checks the hottest rank before prefill and every 16 decode steps. It holds at 81.5 °C until the temperature falls to 79.5 °C and enforces an 8 GiB allocation floor.
+
 
 ---
 
@@ -61,7 +63,7 @@ flowchart TD
 
 ### 1. Analytical Target Summary (Anchored to `R6v5` / `R6v4` / `R6v2` / `R3`)
 
-All `spark16-fast` live cluster rows are **`not measured (cluster powered off for cooling)`** and represent **`model prediction (hindcast-checked vs SGLang R3/R6v4; uncalibrated end-to-end on spark16-fast)`**. See [`docs/roofline-and-targets.md`](docs/roofline-and-targets.md) for the complete byte/FLOP derivations.
+The following target rows represent **`model prediction (hindcast-checked vs SGLang R3/R6v4; uncalibrated end-to-end on spark16-fast)`**. See [`docs/roofline-and-targets.md`](docs/roofline-and-targets.md) for the complete byte/FLOP derivations.
 
 | Workload & Measurement Regime | Best Measured 16-Node SGLang (`R6v5`/`R6v4`/`R6v2`/`R3`) | `spark16-fast` **Default Lossless** (`BF16` Dense + `MXFP4` Routed) **[Target — `not measured`]** | Lossless Speedup vs. Best SGLang | Opt-In Lossy `--dense-mxfp8` *(Requires 4/4 Quality Gate)* **[Target — `not measured`]** |
 | :--- | :--- | :--- | :--- | :--- |
@@ -71,7 +73,7 @@ All `spark16-fast` live cluster rows are **`not measured (cluster powered off fo
 | **`C=16..32` Medium-Batch Decode** | SGLang `C>=16` **`not measured`** (`49.89` @ `C=8`, `R6v4`) | **`250 – 520 tok/s`** (`M=128..256`, `<=32.8K` tok/slot @ `C=32`) | **`~5.0× – 10.4×`** vs `R6v4` peak | `380 – 720 tok/s` (`~7.6× – 14.4×`) |
 | **`C=64..256` High-Batch Ridge Decode** | SGLang `C>=16` **`not measured`** (`49.89` @ `C=8`; naive KDA branches OOM `C>=16..24`) | **`2,400 – 3,350+ tok/s`** (`M=1024..2048`, Delta-Log KDA; **`<=4,100` mean KV tok/slot @ `C=256`**) | **`~48× – 67×`** vs `R6v4` peak | **`3,500 – 5,200+ tok/s`** (**`~70× – 104×`** vs `R6v4` peak) |
 | **`65K` Cold `SP=16 + EP=16` Prefill** | **`660.87 tok/s`** (`99.164 s`, **`16.50 TB` RDMA**, `R6v2`) | **`6,000 – 6,800 tok/s`** (`~9.6–10.9 s`, **`61.5 GB` RDMA**) | **`~9.1× – 10.3×`** (**`268×` less RDMA**) | `8,500 – 10,000 tok/s` (`~12.9× – 15.1×`) |
-| **`65K` Warm Suffix TTFT (`>=1` new tok)** | **`527 ms`** (`0.527 s`, `R6v2`) | **`~40 – 50 ms`** (COW KV + BF16 KDA snap + 1 target pass) | **`~10.5× – 13.2×`** vs `R6v2` | `~28 – 36 ms` (`~14.6× – 18.8×`) |
+| **`65K` Warm Suffix TTFT (`>=1` new tok)** | **`527 ms`** (`0.527 s`, `R6v2`) | **`~40 – 50 ms`** (COW KV + KDA snapshot + 1 target pass) | **`~10.5× – 13.2×`** vs `R6v2` | `~28 – 36 ms` (`~14.6× – 18.8×`) |
 | **`65K` Exact `T=0` Output Replay** | — | **`< 5 ms`** (`response-cache / non-comparable`, isolated `cache_salt` only) | *Excluded from inference multipliers* | `< 5 ms` (`response-cache / non-comparable`) |
 | **`1M` (`1,048K`) VRM-Paced Cold Prefill** | **`failed` @ `112,640` tok** (`R6v4` VRM `85.5 °C`); `R6v5` **`not measured`** | **`~230 – 290 s` (`3.8 – 4.8 min`)** (`acpitz <= 81.5 °C`, `s16sim`: `266.1 s`) | **Thermally safe completion vs. `failed`** | `~180 – 225 s` (`3.0 – 3.8 min`) |
 

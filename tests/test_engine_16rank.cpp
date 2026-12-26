@@ -69,7 +69,8 @@ void test_1rank_vs_16rank_oracle_parity() {
     S16_CHECK(rep_mini.top1_token_exact_match);
 
     /* C. Verify 16-Rank EP=8 x MoE-TP=2 (intra-switch pos^1 PAIR_LOCAL) matches 1-Rank & EP=16! */
-    auto run_c_api_greedy = [](uint32_t world_sz, uint32_t ep_sz, uint32_t moe_tp_sz) -> std::vector<int32_t> {
+    std::vector<s16::engine::StepForwardResult> reference;
+    auto run_c_api_greedy = [&](uint32_t world_sz, uint32_t ep_sz, uint32_t moe_tp_sz) -> std::vector<int32_t> {
         s16_init_cfg_t cfg{};
         cfg.abi_version    = S16_ABI_VERSION;
         cfg.struct_size    = sizeof(cfg);
@@ -85,6 +86,7 @@ void test_1rank_vs_16rank_oracle_parity() {
 
         s16_engine_t* eng = nullptr;
         S16_CHECK(s16_engine_create(&cfg, &eng) == S16_OK && eng != nullptr);
+        eng->record_probes = true;
 
         const int32_t p[6] = {15, 29, 43, 57, 71, 85};
         s16_submit_opts_t opts{};
@@ -95,12 +97,27 @@ void test_1rank_vs_16rank_oracle_parity() {
         S16_CHECK(s16_engine_submit(eng, p, 6u, &opts) == S16_OK);
 
         std::vector<int32_t> out;
+        size_t step = 0u;
         while (out.size() < 5u) {
             s16_step_token_t step_toks[16]{};
             uint32_t n = 0u;
             S16_CHECK(s16_engine_step(eng, step_toks, 16u, &n) == S16_OK);
+            // A single BF16 midpoint can change a later decode token.
+            // Check each sublayer before the error propagates through the cache.
+            const auto& fwd = eng->last_fwd;
+            S16_CHECK(fwd.probe_attn_out.size() == micro.num_hidden_layers);
+            if (world_sz == 1u) {
+                reference.push_back(fwd);
+            } else {
+                S16_CHECK(step < reference.size());
+                S16_CHECK(fwd.probe_attnres_mix == reference[step].probe_attnres_mix);
+                S16_CHECK(fwd.probe_attn_out == reference[step].probe_attn_out);
+                S16_CHECK(fwd.probe_ffn_out == reference[step].probe_ffn_out);
+            }
+            ++step;
             for (uint32_t i = 0u; i < n; ++i) out.push_back(step_toks[i].token_id);
         }
+        S16_CHECK(step == reference.size());
         s16_engine_destroy(eng);
         return out;
     };
@@ -171,11 +188,13 @@ void test_16thread_spec_tree_and_delta_log_kda_exactness() {
 
     std::vector<int32_t> spec_tokens;
     bool audited_delta_log_0ulp = false;
+    uint32_t verified_slots = 0u;
 
     while (spec_tokens.size() < 12u) {
         s16_step_token_t out[32]{};
         uint32_t n = 0u;
         S16_CHECK(s16_engine_step(engines[0], out, 32u, &n) == S16_OK);
+        if (n && !(out[0].token_flags & S16_TOK_FLAG_PREFILL_DONE)) ++verified_slots;
 
         /* Audit Delta-Log Replay KDA Tree Commit vs Verify-Stage In-Flight Leaf State!
          * Before flushing pending_truncates, engines[0]->pending_truncates[0] holds accepted_tree_leaf,
@@ -218,6 +237,8 @@ void test_16thread_spec_tree_and_delta_log_kda_exactness() {
     s16_metrics_t spec_metrics{};
     S16_CHECK(s16_engine_metrics(engines[0], &spec_metrics) == S16_OK);
     S16_CHECK(spec_metrics.draft_tokens_total > 0ULL);
+    S16_CHECK(verified_slots > 0u);
+    S16_CHECK(std::fabs(spec_metrics.mean_accept_len - 11.0f / verified_slots) < 1e-6f);
 
     /* Compare against W=1 non-speculative greedy run on the exact same 16-rank cluster! */
     s16_submit_opts_t nonspec_opts{};
@@ -238,6 +259,84 @@ void test_16thread_spec_tree_and_delta_log_kda_exactness() {
 
     /* Lossless invariant: W=16 Tree-DSpark + SAM + PLD greedy sequence MUST equal W=1 non-spec 100%! */
     S16_CHECK(spec_tokens == nonspec_tokens);
+    verified_slots += 11u; // W=1 verifies every token after the prefill output.
+    uint32_t decoded = 22u;
+
+    // Interleave one-node and multi-node requests, then temporarily
+    // restrict every slot to a single emitted token before resuming.
+    const uint32_t widths[] = {1u, 2u, 8u, 4u};
+    std::vector<std::vector<int32_t>> batch_tokens(4u);
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        auto batch_opts = nonspec_opts;
+        batch_opts.request_id = 2010u + i;
+        batch_opts.max_new_tokens = 4u + i;
+        batch_opts.max_spec_tree_nodes = widths[i];
+        S16_CHECK(s16_engine_submit(engines[0], prompt, 16u, &batch_opts) == S16_OK);
+    }
+    uint32_t produced = 0u;
+    for (uint32_t iter = 0u; produced < 22u && iter < 30u; ++iter) {
+        s16_step_token_t out[32]{};
+        uint32_t n = 0u;
+        const uint32_t budget = (iter == 4u || iter == 5u) ? 4u : 32u;
+        const uint64_t before = engines[0]->tree_cost.observations();
+        const uint64_t accepted = engines[0]->metrics.accepted_tokens_total;
+        S16_CHECK(s16_engine_step(engines[0], out, budget, &n) == S16_OK);
+        S16_CHECK(n <= budget);
+        S16_CHECK(engines[0]->tree_cost.observations() == before + (iter >= 4u ? 1u : 0u));
+        uint32_t accepted_in_batch = 0u;
+        bool seen[4]{};
+        for (uint32_t j = 0; j < n; ++j) {
+            const size_t i = out[j].request_id - 2010u;
+            S16_CHECK(i < 4u && out[j].draft_tree_size <= widths[i]);
+            if (!(out[j].token_flags & S16_TOK_FLAG_PREFILL_DONE)) {
+                ++decoded;
+                if (!seen[i]) ++verified_slots;
+                seen[i] = true;
+            }
+            if (budget == 4u || widths[i] == 1u) S16_CHECK(out[j].draft_tree_size == 1u);
+            const auto reported = std::count_if(out, out + n, [&](const s16_step_token_t& other) {
+                return other.request_id == out[j].request_id;
+            });
+            S16_CHECK(out[j].accepted_in_step == reported);
+            if (out[j].token_flags & S16_TOK_FLAG_SPEC_ACCEPTED) ++accepted_in_batch;
+            S16_CHECK(out[j].seq_pos == static_cast<int32_t>(16u + batch_tokens[i].size()));
+            batch_tokens[i].push_back(out[j].token_id);
+        }
+        S16_CHECK(engines[0]->metrics.accepted_tokens_total == accepted + accepted_in_batch);
+        S16_CHECK(std::fabs(engines[0]->metrics.mean_accept_len -
+                            static_cast<float>(decoded) / verified_slots) < 1e-6f);
+        produced += n;
+    }
+    S16_CHECK(produced == 22u);
+    for (size_t i = 0; i < batch_tokens.size(); ++i) {
+        S16_CHECK(batch_tokens[i].size() == 4u + i);
+        S16_CHECK(std::equal(batch_tokens[i].begin(), batch_tokens[i].end(), nonspec_tokens.begin()));
+    }
+
+    // Same seeded target sample for W=1 and a speculative sibling, even
+    // when one batch advances more than one token in a single step.
+    for (uint32_t i = 0; i < 2; ++i) {
+        auto sample = nonspec_opts;
+        sample.request_id = 2050u + i;
+        sample.max_new_tokens = 12u;
+        sample.max_spec_tree_nodes = i ? 8u : 1u;
+        sample.temperature = 1.0f;
+        sample.top_p = 0.95f;
+        sample.seed = 42u;
+        S16_CHECK(s16_engine_submit(engines[0], prompt, 16u, &sample) == S16_OK);
+    }
+    std::vector<int32_t> draws[2];
+    for (unsigned it = 0; it < 16 && draws[0].size() + draws[1].size() < 24u; ++it) {
+        s16_step_token_t out[16]{};
+        uint32_t n = 0;
+        S16_CHECK(s16_engine_step(engines[0], out, 16u, &n) == S16_OK);
+        for (uint32_t j = 0; j < n; ++j) {
+            const auto i = out[j].request_id - 2050u;
+            S16_CHECK(i < 2u);
+            draws[i].push_back(out[j].token_id);
+        }
+    }
+    S16_CHECK(draws[0].size() == 12u && draws[0] == draws[1]);
 
     /* Flush final truncate & shut down Rank 0 -> broadcasts CMD_SHUTDOWN to workers 1..15 */
     S16_CHECK(s16_engine_idle_tick(engines[0], 100u) == S16_OK);

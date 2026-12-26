@@ -245,9 +245,9 @@ private:
  *   (51.75 GiB at C=64, 207 GiB at C=256 -> immediate UMA OOM!).
  *   Instead, each slot owns ONE committed `(ssm_state, conv_state)` while verify steps
  *   write compact per-node rank-1 updates `(k_hat[D], v[D], g[D], beta)` + raw conv
- *   inputs into a pooled verify delta log (~2.4–3.4 MiB/slot). On tree verification,
+ *   inputs into a pooled verify delta log (955,512 B per row at TP16). On verification,
  *   ONLY the `tau` accepted root-to-leaf path nodes (`1 <= tau <= 32`) are replayed
- *   onto the slot's committed `ssm_state` and 3-token `conv_state` (< 0.2 ms)!
+ *   onto the slot's committed `ssm_state` and 3-token `conv_state`.
  * ============================================================================ */
 
 struct KdaStateGeometry {
@@ -260,7 +260,7 @@ struct KdaStateGeometry {
     size_t   ssm_snapshot_bytes_per_slot_bf16;
     size_t   conv_state_elems_per_slot;
     size_t   conv_state_bytes_per_slot_bf16;
-    size_t   delta_bytes_per_verify_node;       /* (k_hat, v, g in BF16 + beta F32) across 69*local_heads */
+    size_t   delta_bytes_per_verify_node;       /* (k_hat, v, g and beta in FP32) across 69*local_heads */
     size_t   conv_token_bytes_per_verify_node;  /* (q_raw, k_raw, v_raw in BF16) across 69*local_heads */
 
     static constexpr KdaStateGeometry from_config(
@@ -284,8 +284,8 @@ struct KdaStateGeometry {
             (static_cast<size_t>(g.local_heads) * g.head_dim) * g.conv_history_len;
         g.conv_state_bytes_per_slot_bf16 = g.conv_state_elems_per_slot * sizeof(bf16_t);
 
-        /* Rank-1 delta tuple per (layer, local_head): k_hat[D] BF16 + v[D] BF16 + g[D] BF16 + beta F32 */
-        const size_t per_lh_delta = 3u * static_cast<size_t>(g.head_dim) * sizeof(bf16_t) + sizeof(float);
+        /* Rank-1 delta tuple per (layer, local_head): k_hat[D], v[D], g[D], beta, all FP32 */
+        const size_t per_lh_delta = (3u * static_cast<size_t>(g.head_dim) + 1u) * sizeof(float);
         g.delta_bytes_per_verify_node = layer_heads * per_lh_delta;
 
         /* Pre-conv raw token (q_raw[D], k_raw[D], v_raw[D] BF16) for updating 3-tok rolling conv_state */
@@ -463,6 +463,12 @@ private:
 /* Ref-counted pool for BF16-compressed (13.85 MiB) or FP32 (26.79 MiB) Radix KDA block snapshots */
 class KdaSnapshotPool {
 public:
+    // The coordinator, worker metadata and device storage must allocate
+    // exactly the same snapshot IDs, independently of the KV pool size.
+    static constexpr uint32_t gpu_capacity(uint32_t pages) noexcept {
+        return pages < 16u ? 16u : (pages > 64u ? 64u : pages);
+    }
+
     void init(uint32_t max_snapshots, bool compress_ssm_bf16 = true) {
         max_snapshots_     = max_snapshots;
         compress_ssm_bf16_ = compress_ssm_bf16;

@@ -577,6 +577,7 @@ void test_openai_chat_sync_sse_lru_grammar_and_vision() {
         "model": "kimi_k31_pro",
         "stream": true,
         "stream_options": {"include_usage": true},
+        "logprobs": true,
         "reasoning_effort": "high",
         "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
         "messages": [{"role": "user", "content": "Weather in Tokyo?"}]
@@ -588,6 +589,7 @@ void test_openai_chat_sync_sse_lru_grammar_and_vision() {
     S16_CHECK(events.size() >= 4u);
     S16_CHECK(events.back().data == "[DONE]");
 
+    size_t logprob_count = 0u;
     std::string sse_reasoning;
     std::string sse_content;
     std::string sse_tool_name;
@@ -603,6 +605,8 @@ void test_openai_chat_sync_sse_lru_grammar_and_vision() {
         const auto& choices = chunk.get_or_null("choices").as_array();
         if (!choices.empty()) {
             const JsonValue& ch0 = choices[0];
+            if (const auto* lp = ch0.find("logprobs"))
+                logprob_count += lp->get_or_null("content").as_array().size();
             if (ch0.get_or_null("finish_reason").is_string()) {
                 sse_finish = ch0.get_or_null("finish_reason").as_string();
             }
@@ -637,6 +641,7 @@ void test_openai_chat_sync_sse_lru_grammar_and_vision() {
         S16_CHECK(static_cast<size_t>(sse_prompt_toks) + 3u == eng.submitted_prompts[0].size());
     }
 
+    S16_CHECK(logprob_count > 0u);
     JsonValue parsed_targs;
     S16_CHECK(JsonValue::parse(sse_tool_args, parsed_targs));
     S16_CHECK(parsed_targs.get_or_null("city").as_string() == "Tokyo \"JP\"");
@@ -680,11 +685,22 @@ void test_openai_chat_sync_sse_lru_grammar_and_vision() {
 
     turn2_req.set("messages", JsonValue::Array{std::move(m0), std::move(m1), std::move(m2)});
 
+    turn2_req.set("return_token_ids", true);
+    JsonValue invalid_req;
+    S16_CHECK(JsonValue::parse(req1_body, invalid_req));
+    for (double width : {0.0, 1.5, 33.0}) {
+        invalid_req.set("max_spec_tree_nodes", width);
+        S16_CHECK(http_request_raw(port, "POST", "/v1/chat/completions",
+                                   invalid_req.dump_compact()).status_code == 400);
+    }
+    turn2_req.set("max_spec_tree_nodes", 1.0);
     const auto sync_res =
         http_request_raw(port, "POST", "/v1/chat/completions", turn2_req.dump_compact());
     S16_CHECK(sync_res.status_code == 200);
     JsonValue sync_j;
     S16_CHECK(JsonValue::parse(sync_res.body, sync_j));
+    S16_CHECK(sync_j.get_or_null("choices").as_array()[0].get_or_null("token_ids").as_array().size()
+              == sync_j.get_or_null("usage").get_or_null("completion_tokens").as_uint64());
     const JsonValue& msg2 =
         sync_j.get_or_null("choices").as_array()[0].get_or_null("message");
     S16_CHECK(msg2.get_or_null("reasoning_content").as_string() == "Synthesizing 3-day forecast.");
@@ -1062,6 +1078,11 @@ void test_live_dlopen_16rank_cluster_http_sse_e2e() {
             R"({"model":"micro_16rank","max_tokens":10,"seed":202,"ignore_eos":true,"chat_template_kwargs":{"thinking":false},"messages":[{"role":"user","content":"Stochastic probe"}]})");
         S16_CHECK(out_default_s101 != out_default_s202);
 
+        constexpr const char* zero_seed =
+            R"({"model":"micro_16rank","temperature":1.0,"max_tokens":10,"seed":0,"ignore_eos":true,"chat_template_kwargs":{"thinking":false},"messages":[{"role":"user","content":"Stochastic probe"}]})";
+        const auto seeded_zero = chat_completion_content(zero_seed);
+        S16_CHECK(!seeded_zero.empty() && seeded_zero == chat_completion_content(zero_seed));
+
         const std::string out_t1_s101 = chat_completion_content(
             R"({"model":"micro_16rank","temperature":1.0,"top_p":0.95,"max_tokens":10,"seed":101,"ignore_eos":true,"chat_template_kwargs":{"thinking":false},"messages":[{"role":"user","content":"Stochastic probe"}]})");
         const std::string out_t1_s202 = chat_completion_content(
@@ -1076,10 +1097,10 @@ void test_live_dlopen_16rank_cluster_http_sse_e2e() {
 
         /* (c) frequency_penalty=2.0 + presence_penalty=2.0 alters token selection vs 0.0 */
         const std::string out_pen0 = chat_completion_content(
-            R"({"model":"micro_16rank","temperature":0.8,"top_k":4,"presence_penalty":0.0,"frequency_penalty":0.0,"max_tokens":12,"seed":101,"ignore_eos":true,"chat_template_kwargs":{"thinking":false},"messages":[{"role":"user","content":"Penalty probe"}]})");
+            R"({"model":"micro_16rank","temperature":0.8,"top_k":4,"presence_penalty":0.0,"frequency_penalty":0.0,"max_tokens":48,"seed":101,"ignore_eos":true,"chat_template_kwargs":{"thinking":false},"messages":[{"role":"user","content":"Penalty probe"}]})");
         const std::string out_pen2 = chat_completion_content(
-            R"({"model":"micro_16rank","temperature":0.8,"top_k":4,"presence_penalty":2.0,"frequency_penalty":2.0,"max_tokens":12,"seed":101,"ignore_eos":true,"chat_template_kwargs":{"thinking":false},"messages":[{"role":"user","content":"Penalty probe"}]})");
-        S16_CHECK(out_pen0 != out_pen2);
+            R"({"model":"micro_16rank","temperature":0.8,"top_k":4,"presence_penalty":2.0,"frequency_penalty":2.0,"max_tokens":48,"seed":101,"ignore_eos":true,"chat_template_kwargs":{"thinking":false},"messages":[{"role":"user","content":"Penalty probe"}]})");
+        S16_CHECK(!out_pen0.empty() && !out_pen2.empty() && out_pen0 != out_pen2);
 
         /* (d) Out-of-range sampling parameters return clean HTTP 400 Bad Request JSON errors */
         const auto bad_temp = http_request_raw(

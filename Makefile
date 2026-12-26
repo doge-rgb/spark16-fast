@@ -114,14 +114,29 @@ $(BUILD_DIR)/libs16_cpu.$(SHLIB_EXT): $(ALL_CPU_HEADERS) $(CPU_SRCS) | $(BUILD_D
 
 lib-cpu: $(BUILD_DIR)/libs16_cpu.$(SHLIB_EXT)
 
-# GB10 sm_121a native CUDA + ConnectX-7 ibverbs shared library target
-lib-cuda: $(PUBLIC_HEADERS) $(CUDA_SRCS) $(CUDA_HOST_SRCS) $(CPU_SRCS) | $(BUILD_DIR)
-	@if [ -n "$(CUDA_SRCS)" ]; then \
-		$(NVCC) $(NVCCFLAGS) -shared -Xlinker -z -Xlinker nodelete $(CUDA_SRCS) $(CUDA_HOST_SRCS) $(CPU_SRCS) \
-			-o $(BUILD_DIR)/libs16_fast.$(SHLIB_EXT) $(IBVERBS_LIBS) $(HOST_LIBS); \
-	else \
-		echo "No CUDA TUs present yet; sm_121a build flags configured."; \
-	fi
+# Independent objects keep the GPU build incremental and allow bounded parallelism.
+FAST_OBJS := $(addprefix $(BUILD_DIR)/fast/,$(addsuffix .o,$(CUDA_SRCS) $(CUDA_HOST_SRCS) $(CPU_SRCS)))
+-include $(FAST_OBJS:.o=.d)
+
+$(BUILD_DIR)/fast/%.cu.o: %.cu Makefile
+	@mkdir -p $(@D)
+	$(NVCC) $(NVCCFLAGS) -MMD -MP -c $< -o $@
+
+$(BUILD_DIR)/fast/%.cpp.o: %.cpp Makefile
+	@mkdir -p $(@D)
+	$(CXX) -std=c++20 -O3 -fPIC $(INC_DIRS) $(ARCH_FLAGS) $(IBVERBS_FLAGS) -MMD -MP -c $< -o $@
+
+$(BUILD_DIR)/libs16_fast.$(SHLIB_EXT): $(FAST_OBJS)
+	$(NVCC) $(NVCCFLAGS) -shared -Xlinker -z -Xlinker nodelete $^ -o $@ $(IBVERBS_LIBS) $(HOST_LIBS)
+
+lib-cuda: $(BUILD_DIR)/libs16_fast.$(SHLIB_EXT)
+
+$(BUILD_DIR)/s16-pack-local: src/pack/part16_safetensors_loader.cpp src/pack/pack_vmm_loader.cpp $(ALL_CPU_HEADERS) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -DS16_PACK_LOCAL_STANDALONE_MAIN $(filter %.cpp,$^) -o $@ $(HOST_LIBS)
+
+.PHONY: s16-pack-local s16-parity-harness
+s16-pack-local: $(BUILD_DIR)/s16-pack-local
+s16-parity-harness: $(BUILD_DIR)/s16-parity-harness
 
 # Auto-register per-track module fragments (mk/*.mk append to MODULE_TESTS, MODULE_ASAN_TESTS, MODULE_TSAN_TESTS)
 -include $(wildcard mk/*.mk)

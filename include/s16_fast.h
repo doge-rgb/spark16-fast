@@ -41,6 +41,7 @@ extern "C" {
 #define S16_INIT_FLAG_VRM_PACE     (1u << 6) /* Enforce acpitz <= 81.5 C closed-loop pacing */
 #define S16_INIT_FLAG_MINI_GOLDEN  (1u << 7) /* Use synthetic mini_golden() config */
 #define S16_INIT_FLAG_MICRO_16RANK (1u << 8) /* Use synthetic micro_16rank() config */
+#define S16_INIT_FLAG_REPLICATE_MLA (1u << 9) /* Keep all MLA pages local for bounded KV pools */
 
 /* s16_submit_opts_t::req_flags */
 #define S16_REQ_FLAG_IGNORE_EOS      (1u << 0)
@@ -49,6 +50,7 @@ extern "C" {
 #define S16_REQ_FLAG_RETURN_LOGPROBS (1u << 3)
 #define S16_REQ_FLAG_NO_PREFIX_CACHE (1u << 4)
 #define S16_REQ_FLAG_SPEC_TREE       (1u << 5)
+#define S16_REQ_FLAG_SEED_SET        (1u << 6) /* Treat seed=0 as explicit */
 
 /* s16_step_token_t::token_flags */
 #define S16_TOK_FLAG_IS_SPECIAL      (1u << 0) /* Genuine special/XTML control token provenance */

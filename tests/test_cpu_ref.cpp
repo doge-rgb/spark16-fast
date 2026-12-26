@@ -129,6 +129,7 @@ void test_norms_situ_and_attn_residual() {
     uint32_t nvb = 0u;
     attn_residual_init_l0_bf16(x0.data(), ln_w.data(), p_run.data(), bank.data(), nvb, h_in.data(), T, H, NB);
     S16_TEST_ASSERT(nvb == 1u);
+    for (auto v : p_run) S16_TEST_ASSERT(v == bf16_t::from_bits(0u));
 
     /* Compare mixture m_t when write_bank_snapshot_after_mix=true vs write_bank_snapshot_after_mix=false:
      * Because snapshot happens AFTER mixing, the mixture m_t MUST be 0-ULP identical! */
@@ -151,13 +152,30 @@ void test_norms_situ_and_attn_residual() {
         mix_nosnap.data(), h_nosnap.data(), T, H, NB);
     S16_TEST_ASSERT(nvb_nosnap == 1u);
 
-    /* Mix happened BEFORE snapshot, so mix_snap == mix_nosnap bit-for-bit, and bank[:, 1, :] == p_run! */
+    /* Both reads see the same head. Only the snapshot branch starts a fresh block. */
     S16_TEST_ASSERT(mix_snap == mix_nosnap);
     S16_TEST_ASSERT(h_in == h_nosnap);
+    S16_TEST_ASSERT(p_copy == y_prev);
     for (uint32_t t = 0u; t < T; ++t) {
         for (uint32_t d = 0u; d < H; ++d) {
-            S16_TEST_ASSERT(bank[(t * NB + 1u) * H + d] == p_run[t * H + d]);
+            S16_TEST_ASSERT(bank[t * NB * H + d] == x0[t * H + d]);
+            S16_TEST_ASSERT(bank[(t * NB + 1u) * H + d] == y_prev[t * H + d]);
+            S16_TEST_ASSERT(p_run[t * H + d] == bf16_t::from_bits(0u));
         }
+    }
+
+    // Zero scores give a known three-way mixture at the next FFN. Neither the
+    // embedding nor the previous block's head may reappear in the new head.
+    std::fill(res_p.begin(), res_p.end(), bf16_t::from_bits(0u));
+    std::vector<bf16_t> attn(T * H, bf16_t::from_float(1.0f));
+    attn_residual_aggregate_bf16(
+        attn.data(), p_run.data(), bank.data(), nvb, false,
+        res_n.data(), res_p.data(), ln_w.data(),
+        mix_snap.data(), h_in.data(), T, H, NB);
+    S16_TEST_ASSERT(p_run == attn);
+    for (uint32_t i = 0u; i < T * H; ++i) {
+        const float mean = (x0[i].to_float() + y_prev[i].to_float() + 1.0f) / 3.0f;
+        S16_TEST_ASSERT(mix_snap[i] == bf16_t::from_float(mean));
     }
 }
 

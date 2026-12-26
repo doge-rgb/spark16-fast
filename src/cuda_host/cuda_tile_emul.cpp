@@ -438,8 +438,9 @@ const std::vector<KernelSmemSpec>& query_all_sm121_kernel_smem_specs() {
         {"s16_attn_res_init_l0_kernel",                    "kernels/s16_attn_res_norm.cu",               sizeof(AttnResFusedSmem),      256u,  48u},
         {"s16_attn_res_fused_aggregate_kernel",            "kernels/s16_attn_res_norm.cu",               sizeof(AttnResFusedSmem),      256u,  48u},
         {"s16_kda_fused_conv_silu_l2_gate_kernel",         "kernels/s16_kda_sm121.cu",                   sizeof(KdaConvGateSmem),       128u,  96u},
-        {"s16_kda_delta_log_tree_verify_kernel",           "kernels/s16_kda_sm121.cu",                   sizeof(KdaTreeVerifySmem),     128u,  96u},
-        {"s16_kda_delta_log_commit_69cta_kernel",          "kernels/s16_kda_sm121.cu",                   3u * S16_K31_KDA_HEAD_DIM * 4u,128u,  69u},
+        {"s16_kda_delta_log_tree_verify_kernel",           "kernels/s16_kda_sm121.cu",                   0u,                            128u, 192u},
+        {"s16_kda_delta_log_commit_kernel",                "kernels/s16_kda_sm121.cu",                   0u,                            128u,  69u},
+        {"s16_kda_linear_prefill_kernel",                  "kernels/s16_kda_sm121.cu",                   0u,                            128u, 192u},
         {"s16_kda_chunk_wy_prefill_kernel",                "kernels/s16_kda_sm121.cu",                   sizeof(KdaChunkWySmem),        128u,  48u},
         {"s16_dsa_mqa_relu_scores_m16n8k32_kernel",        "kernels/s16_sparse_mla_dsa_sm121.cu",        sizeof(DsaMqaScorerSmem),      256u,  96u},
         {"s16_dsa_topk2048_radix_select_kernel",           "kernels/s16_sparse_mla_dsa_sm121.cu",        sizeof(DsaRadixTopKSmem),      256u,  48u},
@@ -951,7 +952,7 @@ void emulate_kda_delta_log_tree_verify_and_commit(
             cur_state_node = static_cast<int32_t>(u);
         }
 
-        /* 2. Accepted-Path Delta-Log Commit Phase (mirrors 69-CTA commit kernel!) */
+        /* 2. Accepted-path FP32 delta-log replay */
         if (tau > 0u && accepted_path != nullptr) {
             std::vector<float> head_k(static_cast<size_t>(num_tree_nodes) * head_dim);
             std::vector<float> head_v(static_cast<size_t>(num_tree_nodes) * head_dim);
@@ -961,12 +962,10 @@ void emulate_kda_delta_log_tree_verify_and_commit(
 
             for (uint32_t u = 0u; u < num_tree_nodes; ++u) {
                 const size_t u_off = (static_cast<size_t>(u) * local_heads + h) * head_dim;
-                for (uint32_t d = 0u; d < head_dim; ++d) {
-                    /* Compact BF16 delta log round-trip */
-                    head_k[static_cast<size_t>(u) * head_dim + d] = bf16_t::from_float(k_hat[u_off + d]).to_float();
-                    head_v[static_cast<size_t>(u) * head_dim + d] = bf16_t::from_float(v_conv[u_off + d]).to_float();
-                    head_g[static_cast<size_t>(u) * head_dim + d] = bf16_t::from_float(g_log[u_off + d]).to_float();
-                }
+                const size_t dst = static_cast<size_t>(u) * head_dim;
+                std::copy_n(k_hat + u_off, head_dim, head_k.data() + dst);
+                std::copy_n(v_conv + u_off, head_dim, head_v.data() + dst);
+                std::copy_n(g_log + u_off, head_dim, head_g.data() + dst);
                 head_b[u] = beta[static_cast<size_t>(u) * local_heads + h];
                 if (raw_qkv != nullptr) {
                     std::memcpy(
@@ -1156,7 +1155,7 @@ void emulate_attn_res_fused_aggregate(
     const bf16_t* res_norm_weight,
     const bf16_t* res_proj_weight,
     const bf16_t* out_ln_weight,
-    bf16_t* out_dspark_tap,
+    bf16_t* out_mixture,
     bf16_t* out_normed_bf16,
     fp8_e4m3_t* out_normed_fp8,
     ue8m0_t* out_normed_sfatom,
@@ -1217,12 +1216,13 @@ void emulate_attn_res_fused_aggregate(
                 mix += logits[r] * inout_bank[bank_row + static_cast<size_t>(r) * hidden_size + col].to_float();
             }
             const bf16_t m_bf16 = bf16_t::from_float(mix);
-            if (out_dspark_tap != nullptr) {
-                out_dspark_tap[row_off + col] = m_bf16;
+            if (out_mixture != nullptr) {
+                out_mixture[row_off + col] = m_bf16;
             }
             out_normed_bf16[row_off + col] = m_bf16;
             if (write_bank_snapshot_after && nvb < max_blocks) {
                 inout_bank[bank_row + static_cast<size_t>(nvb) * hidden_size + col] = p_cur;
+                inout_running_p[row_off + col] = bf16_t::from_bits(0u);
             }
             const float mf = m_bf16.to_float();
             m_sq += mf * mf;

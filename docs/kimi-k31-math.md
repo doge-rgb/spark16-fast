@@ -35,14 +35,14 @@ flowchart LR
 Let $H = 7168$, $\varepsilon = 10^{-5}$, and $N_B = \lceil 93 / 12 \rceil = 8$. Across $T$ tokens, the residual stream maintains running prefix $p \in \mathbb{R}^{T \times H}$, frozen snapshot bank $B \in \mathbb{R}^{T \times 8 \times H}$, and valid snapshot count $\text{nvb} \in \{1, \dots, 8\}$:
 
 1. **`L = 0` Pre-Attention Initialization:**
-   $$B_{:, 0, :} \leftarrow x_0, \qquad p \leftarrow x_0, \qquad \text{nvb} \leftarrow 1, \qquad h_{\text{in}}^{(0,\text{attn})} = \text{RMSNorm}(x_0;\; w_{\text{in\_ln}}^{(0)})$$
+   $$B_{:, 0, :} \leftarrow x_0, \qquad p \leftarrow 0, \qquad \text{nvb} \leftarrow 1, \qquad h_{\text{in}}^{(0,\text{attn})} = \text{RMSNorm}(x_0;\; w_{\text{in\_ln}}^{(0)})$$
 2. **General Aggregation at All Subsequent `186` Sites (`L >= 0` Pre-FFN, `L >= 1` Pre-Attn, and Final Output):**
    Fold previous sublayer output $y_{\text{prev}}$ into the running prefix: $p \leftarrow p + y_{\text{prev}}$. Form $R = \text{nvb} + 1$ candidate vectors $V_{t, 0..\text{nvb}-1} = B_{t, 0..\text{nvb}-1, :}$ and $V_{t, \text{nvb}} = p_t$. With precomputed FP32 scorer $c = \text{float}(w_{\text{res\_norm}}) \odot \text{float}(w_{\text{res\_proj}}) \in \mathbb{R}^H$:
    $$s_{t, r} = \frac{\langle \text{float}(V_{t, r}),\, c \rangle}{\sqrt{\frac{1}{H}\sum_{i=0}^{H-1}\text{float}(V_{t, r, i})^2 + 10^{-5}}}, \qquad \alpha_{t, r} = \frac{\exp(s_{t, r} - \max_k s_{t, k})}{\sum_{j=0}^{\text{nvb}}\exp(s_{t, j} - \max_k s_{t, k})}$$
    $$m_t = \text{bf16}\!\left(\sum_{r=0}^{\text{nvb}} \alpha_{t, r}\,\text{float}(V_{t, r})\right), \qquad h_{\text{in}, t} = \text{RMSNorm}(m_t;\; w_{\text{sublayer\_ln}})$$
 
 > [!IMPORTANT]
-> **Mix-Before-Snapshot Invariant:** At block boundaries `L in {12, 24, 36, 48, 60, 72, 84}` **pre-attention only**, compute $m_t$ using current `nvb` **first**, and **only afterwards** write the un-mixed running prefix into the bank ($B_{:, \text{nvb}, :} \leftarrow p$, $\text{nvb} \leftarrow \text{nvb} + 1$). Snapshotting before mixing double-counts $p_t$ and breaks parity. `DSpark` taps capture the un-normed mixtures $m_t$ after layers `[76, 80, 84, 88, 92]`.
+> **Mix-Before-Snapshot Invariant:** At block boundaries `L in {12, 24, 36, 48, 60, 72, 84}` **pre-attention only**, compute $m_t$ using current `nvb` **first**, and **only afterwards** write the un-mixed running prefix into the bank ($B_{:, \text{nvb}, :} \leftarrow p$, $\text{nvb} \leftarrow \text{nvb} + 1$). Clear $p$ after every write, including at layer zero. The first FFN in each block mixes the bank with the attention output alone. Carrying the old prefix into the new block counts the snapshot twice. `DSpark` taps capture the un-mixed block prefix $p$ before any reset after layers `[76, 80, 84, 88, 92]`.
 
 ---
 
@@ -70,8 +70,9 @@ Dimensions: $H = 7168$, $N_h = 96$ heads (`6` local heads/GPU at `TP = 16`), $D 
    For node $i$ with parent $p(i)$ ($S_{-1, h} = S_{\text{committed}, h}$):
    $$\tilde{S}_{i, h}[v, d] = S_{p(i), h}[v, d]\,\exp(g_{i, h, d}), \qquad \delta_{i, h} = \beta_{i, h}\left(v_{i, h} - \tilde{S}_{i, h}\hat{k}_{i, h}\right)$$
    $$S_{i, h} = \tilde{S}_{i, h} + \delta_{i, h}\hat{k}_{i, h}^\top, \qquad o_{i, h} = S_{i, h}(s_{\text{kda}}\hat{q}_{i, h})$$
-   - **Delta-Log Replay Commit:** During `W <= 32` tree verification, `committed_ssm` (`25.875 MiB/slot`) is read once and never duplicated `32×` in DRAM (`828 MiB/slot` OOM!). Instead, compact rank-1 tuples $(\hat{k}_{i,h}, v_{i,h}, g_{i,h}, \beta_{i,h})$ + raw conv inputs are written to a pooled delta log (`~3.25 MiB/slot`), and upon verification **only** the $\tau$ accepted root-to-leaf path nodes are replayed in-place onto `committed_ssm` and `conv_state` (`< 0.2 ms`).
-5. **Chunkwise Parallel WY Prefill (`B_T = 64`, `B_C = 16`):**
+   - **Tree verification and commit** use one warp per state row. The warp keeps the initial row in registers and replays the ancestor path on a fork. Each verification row records FP32 $(\hat{k}, v, g, \beta)$ and BF16 raw convolution inputs across all 69 layers and six local heads, totaling `955,512 B/row`. Commit applies the selected root-to-leaf path to the persistent recurrent and convolution states.
+   - **Linear prefill** loads each state row once, applies the recurrence in registers across all prompt positions in the batch, and writes the final state once.
+5. **Chunkwise Parallel WY Prefill Reference (`B_T = 64`, `B_C = 16`)**
    With base-2 log-decay prefix sum $\Gamma_{i, d} = \frac{1}{\ln 2}\sum_{\tau=0}^{i} g_{\tau, h, d} \in \mathbb{R}^{64 \times 128}$, strictly lower-triangular $A_{i, j} = \beta_{i, h}\sum_d \hat{k}_{i, d}\hat{k}_{j, d} 2^{\Gamma_{i, d} - \Gamma_{j, d}}$ ($i > j$), causal $(A_{qk})_{i, j} = s_{\text{kda}}\sum_d \hat{q}_{i, d}\hat{k}_{j, d} 2^{\Gamma_{i, d} - \Gamma_{j, d}}$ ($i \ge j$), and $4 \times (16 \times 16)$ block forward-substituted $T_{\text{wy}} = (I_{64} + A)^{-1}$:
    $$U = T_{\text{wy}}(\text{diag}(\beta) V), \quad W = T_{\text{wy}}(\text{diag}(\beta)(\hat{K} \odot 2^\Gamma)), \quad V_{\text{new}} = U - W(S^{(c)})^\top$$
    $$O^{(c)} = s_{\text{kda}}(\hat{Q} \odot 2^\Gamma)(S^{(c)})^\top + A_{qk} V_{\text{new}}, \qquad S^{(c+1)} = S^{(c)} \odot (\mathbf{1}_{128}(2^{\Gamma_{63,:}})^\top) + V_{\text{new}}^\top(\hat{K} \odot 2^{\mathbf{1}_{64}\Gamma_{63,:}^\top - \Gamma})$$
@@ -89,7 +90,8 @@ Dimensions: $H = 7168$, $N_h = 96$ heads (`6` local heads/GPU at `TP = 16`), $D 
 - **Strict-NoPE DSA Indexer (`TopK = 2,048`):**
   - Queries: $q^{\text{idx}} = \text{reshape}_{[T, 32, 128]}(c_q W_{q\_b}^{\text{idx}\top})$ (quantized per-128 to FP8 E4M3).
   - Keys: $k^{\text{idx}}_t = \text{LayerNorm}_{128}^{\text{FP32}}(h_{\text{in}, t} W_k^{\text{idx}\top};\; \gamma, \beta, \varepsilon = 10^{-5})$ (**mean + variance, weight + bias**), stored replicated on all 16 GPUs as `132 B` `DsaIndexKTokenEntry` (`128 B` FP8 E4M3 + `4 B` FP32 scale).
-  - Head weights: $w^{\text{idx}}_t = (h_{\text{in}, t} W_{\text{weights}}^{\text{idx}\top}) / \sqrt{128} \in \mathbb{R}^{32}$.
+  - The 32 head weights are $w^{\text{idx}}_t = (h_{\text{in}, t} W_{\text{weights}}^{\text{idx}\top}) / \sqrt{128 \cdot 32} \in \mathbb{R}^{32}$.
+  - Four radix passes select the cutoff using all 32 score bits. Earlier token positions win exact ties.
   - If causal length $L_t \le 2048$, scan is bypassed ($\mathcal{I}_t = \{0, \dots, t\}$). Else:
     $$\mathcal{I}_t = \text{TopK}_{0 \le s \le t}\!\left(\sum_{m=0}^{31} w^{\text{idx}}_{t, m}\max\!\left(0,\, \langle \hat{q}^{\text{idx}}_{t, m}, \hat{k}^{\text{idx}}_s \rangle\right),\; K = 2048\right)$$
 - **Readout & Sigmoid Output Gate:** Softmax attention over $s \in \mathcal{I}_t$, V up-projection $W_{vc, h}$, full-rank gate $\odot \sigma(h_{\text{in}, t} W_g^\top)$, and output projection $W_o^\top$ (`ar16_bf16`).

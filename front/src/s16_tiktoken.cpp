@@ -231,35 +231,26 @@ struct ThreadChunkCache {
 
 thread_local ThreadChunkCache g_tl_chunk_cache;
 
-enum class CharCat : uint8_t {
-    kWhitespace = 0,
-    kNewline    = 1,
-    kLetter     = 2,
-    kDigit      = 3,
-    kPunct      = 4
+// Packed transitions (first code point << 4 | category). Marks can be a
+// prefix or part of either letter run in the checkpoint's tokenizer pattern.
+enum Cat : uint8_t { Punct, Newline, Han, Upper, Lower, OtherLetter, Mark, Number, Space, End };
+constexpr uint32_t classes[] = {
+#include "s16_unicode_classes.inc"
 };
 
-inline CharCat classify_utf8_at(std::string_view sv, size_t pos, size_t& out_char_bytes) noexcept {
-    const uint8_t b0 = static_cast<uint8_t>(sv[pos]);
-    if (b0 < 0x80u) {
-        out_char_bytes = 1u;
-        if (b0 == '\r' || b0 == '\n') return CharCat::kNewline;
-        if (b0 == ' ' || b0 == '\t' || b0 == '\v' || b0 == '\f') return CharCat::kWhitespace;
-        if ((b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z')) return CharCat::kLetter;
-        if (b0 >= '0' && b0 <= '9') return CharCat::kDigit;
-        return CharCat::kPunct;
+Cat read_class(std::string_view text, size_t& i) {
+    const uint8_t lead = text[i++];
+    uint32_t cp = lead;
+    if (lead >= 0xc0) {
+        const unsigned n = (lead < 0xe0) ? 1 : (lead < 0xf0) ? 2 : 3;
+        cp &= 0x7f >> (n + 1);
+        for (unsigned j = 0; j < n; ++j) {
+            if (i >= text.size() || (text[i] & 0xc0) != 0x80) return Punct;
+            cp = (cp << 6) | (text[i++] & 63);
+        }
     }
-    if ((b0 & 0xE0u) == 0xC0u && pos + 2u <= sv.size()) {
-        out_char_bytes = 2u;
-    } else if ((b0 & 0xF0u) == 0xE0u && pos + 3u <= sv.size()) {
-        out_char_bytes = 3u;
-    } else if ((b0 & 0xF8u) == 0xF0u && pos + 4u <= sv.size()) {
-        out_char_bytes = 4u;
-    } else {
-        out_char_bytes = 1u;
-    }
-    /* Non-ASCII Unicode letters/CJK/ideographs group as kLetter for clean BPE boundaries */
-    return CharCat::kLetter;
+    const auto* it = std::upper_bound(std::begin(classes), std::end(classes), (cp << 4) | 15u);
+    return static_cast<Cat>(it[-1] & 15);
 }
 
 } // namespace
@@ -275,6 +266,14 @@ void TiktokenTokenizer::register_special_literals() {
             token_defined_[static_cast<size_t>(id)] = 1u;
         }
     };
+    if (specials_.base_bpe_vocab == S16_K31_BASE_BPE_VOCAB) {
+        for (uint32_t id = specials_.base_bpe_vocab; id < id_to_bytes_.size(); ++id) {
+            reg(id, ("<|reserved_token_" + std::to_string(id) + "|>").c_str());
+        }
+        reg(163590, "[start_header_id]");
+        reg(163591, "[end_header_id]");
+        reg(163593, "[EOT]");
+    }
     reg(specials_.bos,           "[BOS]");
     reg(specials_.legacy_eos,    "[EOS]");
     reg(specials_.eos,           "<|end_of_msg|>");
@@ -287,7 +286,7 @@ void TiktokenTokenizer::register_special_literals() {
     reg(specials_.media_pad,     "<|media_pad|>");
     reg(specials_.osagent_mode,  "<osagent_mode>");
     reg(specials_.unk,           "[UNK]");
-    reg(specials_.pad,           "");
+    reg(specials_.pad,           "[PAD]");
 }
 
 void TiktokenTokenizer::rebuild_merge_map_from_pieces() {
@@ -558,113 +557,58 @@ void TiktokenTokenizer::pretokenize_utf8(
     if (text.empty()) return;
     out_spans.reserve(text.size() / 4u + 4u);
 
-    size_t i = 0u;
-    const size_t n = text.size();
-
-    while (i < n) {
-        size_t cb = 1u;
-        const CharCat cat = classify_utf8_at(text, i, cb);
-
-        /* English contractions: 's, 't, 'm, 'd, 'll, 've, 're */
-        if (text[i] == '\'' && i + 1u < n) {
-            const char c1 = static_cast<char>(text[i + 1u] | 0x20);
-            if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
-                out_spans.emplace_back(i, 2u);
-                i += 2u;
-                continue;
-            }
-            if (i + 2u < n) {
-                const char c2 = static_cast<char>(text[i + 2u] | 0x20);
-                if ((c1 == 'l' && c2 == 'l') || (c1 == 'v' && c2 == 'e') ||
-                    (c1 == 'r' && c2 == 'e')) {
-                    out_spans.emplace_back(i, 3u);
-                    i += 3u;
-                    continue;
-                }
-            }
-        }
-
-        /* Optional single leading space attached to a word or punctuation run */
-        if (cat == CharCat::kWhitespace && text[i] == ' ' && i + 1u < n) {
-            size_t cb2 = 1u;
-            const CharCat cat2 = classify_utf8_at(text, i + 1u, cb2);
-            if (cat2 == CharCat::kLetter) {
-                const size_t start = i;
-                i += 1u + cb2;
-                while (i < n) {
-                    size_t cbn = 1u;
-                    if (classify_utf8_at(text, i, cbn) != CharCat::kLetter) break;
-                    i += cbn;
-                }
-                out_spans.emplace_back(start, i - start);
-                continue;
-            }
-        }
-
-        if (cat == CharCat::kLetter) {
-            const size_t start = i;
-            i += cb;
-            while (i < n) {
-                size_t cbn = 1u;
-                if (classify_utf8_at(text, i, cbn) != CharCat::kLetter) break;
-                i += cbn;
-            }
-            out_spans.emplace_back(start, i - start);
-            continue;
-        }
-
-        if (cat == CharCat::kDigit) {
-            /* Group up to 3 digits per tiktoken cl100k/o200k convention */
-            const size_t start = i;
-            size_t digits = 0u;
-            while (i < n && digits < 3u) {
-                size_t cbn = 1u;
-                if (classify_utf8_at(text, i, cbn) != CharCat::kDigit) break;
-                i += cbn;
-                ++digits;
-            }
-            out_spans.emplace_back(start, i - start);
-            continue;
-        }
-
-        if (cat == CharCat::kNewline) {
-            const size_t start = i;
-            while (i < n && (text[i] == '\r' || text[i] == '\n')) {
-                ++i;
-            }
-            out_spans.emplace_back(start, i - start);
-            continue;
-        }
-
-        if (cat == CharCat::kWhitespace) {
-            const size_t start = i;
-            i += cb;
-            while (i < n) {
-                size_t cbn = 1u;
-                if (classify_utf8_at(text, i, cbn) != CharCat::kWhitespace) break;
-                /* Leave final single space before a letter word if run >= 2 */
-                if (text[i] == ' ' && i + 1u < n) {
-                    size_t cb_after = 1u;
-                    if (classify_utf8_at(text, i + 1u, cb_after) == CharCat::kLetter) {
+    // Keep byte offsets for BPE. Lookahead is in Unicode scalars.
+    struct Unit { size_t start; Cat c; };
+    std::vector<Unit> units;
+    units.reserve(text.size() + 2);
+    for (size_t pos = 0; pos < text.size();) {
+        const size_t start = pos;
+        units.push_back({start, read_class(text, pos)});
+    }
+    const size_t n = units.size();
+    units.push_back({text.size(), End});
+    units.push_back({text.size(), End});
+    auto at = [&](size_t i) { return units[i].c; };
+    auto upper = [](Cat c) { return c == Upper || c == OtherLetter || c == Mark; };
+    auto lower = [](Cat c) { return c == Lower || c == OtherLetter || c == Mark; };
+    auto white = [](Cat c) { return c == Space || c == Newline; };
+    for (size_t i = 0; i < n;) {
+        const size_t start = i;
+        const Cat c = at(i);
+        if (c == Han) {
+            do { ++i; } while (at(i) == Han);
+        } else if (c == Number) {
+            do { ++i; } while (i - start < 3 && at(i) == Number);
+        } else if (upper(c) || lower(c) ||
+                   ((c == Punct || c == Space) && (upper(at(i + 1)) || lower(at(i + 1))))) {
+            if (c == Punct || c == Space) ++i;
+            while (upper(at(i))) ++i;
+            while (lower(at(i))) ++i;
+            if (i < n && text[units[i].start] == 39) {
+                const auto suffix = text.substr(units[i].start + 1);
+                for (std::string_view word : {"s", "t", "re", "ve", "m", "ll", "d"}) {
+                    if (suffix.size() >= word.size() && std::equal(word.begin(), word.end(),
+                            suffix.begin(), [](char a, char b) { return a == (b | 32); })) {
+                        i += 1 + word.size();
                         break;
                     }
                 }
-                i += cbn;
             }
-            out_spans.emplace_back(start, i - start);
-            continue;
+        } else if (c == Punct || (text[units[i].start] == ' ' && at(i+1) == Punct)) {
+            if (c == Space) ++i;
+            while (at(i) == Punct || at(i) == Mark) ++i;
+            while (at(i) == Newline) ++i;
+        } else {
+            // Match through the last newline, or leave the final whitespace
+            // before a non-space character for the following word.
+            size_t last_break = 0;
+            while (white(at(i))) {
+                if (at(i++) == Newline) last_break = i;
+            }
+            if (last_break) i = last_break;
+            else if (i < n && i > start + 1) --i;
         }
-
-        /* Punctuation run (+ optional trailing newlines) */
-        const size_t start = i;
-        i += cb;
-        while (i < n) {
-            size_t cbn = 1u;
-            if (classify_utf8_at(text, i, cbn) != CharCat::kPunct) break;
-            i += cbn;
-            if (i - start >= 16u) break;
-        }
-        out_spans.emplace_back(start, i - start);
+        out_spans.emplace_back(units[start].start, units[i].start - units[start].start);
     }
 }
 

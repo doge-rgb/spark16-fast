@@ -392,6 +392,14 @@ public:
         float* out_reduced,
         size_t num_elems) = 0;
 
+    // Identical to ar16_f32 followed by BF16 RNE. Only the fully reduced
+    // shard may be rounded before the final gather. Exact base alias is OK.
+    virtual bool ar16_f32_to_bf16(
+        uint64_t seq,
+        const float* local_partial,
+        bf16_t* out_reduced,
+        size_t num_elems) = 0;
+
     /* 2-Hop Hierarchical EP=16 Sparse MXFP8 Latent Dispatch & BF16 Combine
      * NOTE: Combine reduces 3584-D latent outputs in FP32 BEFORE routed_expert_norm! */
     virtual bool ep16_dispatch_mxfp8(
@@ -441,6 +449,7 @@ struct SimFabricFaultConfig {
     bool     randomize_inter_qp_order = true;  /* Catches missing acquire/release fences under TSan */
     uint32_t synthetic_delay_us       = 0u;
     int32_t  inject_drop_on_rail      = -1;    /* -1 = healthy, 0..3 = simulate rail timeout */
+    bool     defer_noninline_reads    = false; /* NIC worker reads the registered TX source after posting */
 };
 
 class SimulatedK2K8Hub;

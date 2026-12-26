@@ -14,7 +14,7 @@ namespace s16 {
  * 1. 64-Byte Fail-Closed Cluster StartupAgreement + Worst-Rank UMA Voter
  * ============================================================================ */
 
-inline constexpr uint16_t kStartupProtocolRev = 1u;
+inline constexpr uint16_t kStartupProtocolRev = 3u;
 
 enum StartupFlags : uint16_t {
     kStartupFlagOwnerCache8   = (1u << 0), /* 8-way intra-switch MLA OwnerCache */
@@ -29,7 +29,7 @@ enum StartupFlags : uint16_t {
 };
 
 struct StartupAgreement {
-    uint16_t protocol_rev;        /*  0..2  : kStartupProtocolRev (1) */
+    uint16_t protocol_rev;        /*  0..2  : kStartupProtocolRev (3) */
     uint8_t  abi_version;         /*  2..3  : S16_ABI_VERSION (1) */
     uint8_t  world_size;          /*  3..4  : 1..64 (16 on Spark16) */
     uint8_t  ep_size;             /*  4..5  : 8 or 16 */
@@ -146,7 +146,7 @@ enum class StepOpcode : uint16_t {
 enum StepCmdFlags : uint16_t {
     kStepFlagCoalescedTrunc = (1u << 0), /* Prepends step t CoalescedTruncateItem(s) */
     kStepFlagCompactPrefill = (1u << 1), /* Uses CompactPrefillBurst 4B/tok encoding */
-    kStepFlagThermalPace    = (1u << 2), /* Carries ThermalPaceState trailer */
+    kStepFlagThermalPace    = (1u << 2), /* Reserved. Thermal sync precedes work admission. */
     kStepFlagTreeVerify     = (1u << 3), /* Carries WireTreeCmd payload(s) */
     kStepFlagSp16Ep16       = (1u << 4), /* Sequence-parallel SP=16 + EP=16 prefill mode */
     kStepFlagGrammarActive  = (1u << 5)  /* Vocabulary bitmask armed on verify rows */
@@ -177,6 +177,17 @@ struct WireRowMeta {
     int32_t parent_row; /* -1 for linear/root row, else batch row index of tree parent */
 };
 static_assert(sizeof(WireRowMeta) == 16, "WireRowMeta must be 16 bytes");
+
+// CMD_DRAFT_DSPARK carries count descriptors in active-slot order.
+// Each GPU owns its tap history. The CPU simulator sends one descriptor
+// followed by its reference prefix tensor.
+struct WireDsparkDraft {
+    uint32_t slot;
+    int32_t anchor_pos;
+    int32_t anchor_token;
+    uint32_t depth;
+};
+static_assert(sizeof(WireDsparkDraft) == 16);
 
 inline constexpr uint32_t kMaxWireTreeNodes = 32u;
 
@@ -286,20 +297,31 @@ enum class ThermalThrottleLevel : uint8_t {
 };
 
 struct ThermalPaceState {
+    static constexpr uint32_t kDecodeInterval = 16u;
+    static constexpr uint32_t kCooldownPollUs = 100000u;
+    static constexpr uint32_t kCooldownTimeoutSeconds = 60u;
+
     float    max_vrm_acpitz_c;  /*  0..4  : cluster worst-rank motherboard VRM acpitz (C) */
     float    max_gpu_temp_c;    /*  4..8  : cluster worst-rank GPU die temperature (C) */
     uint32_t worst_vrm_rank;    /*  8..12 : rank 0..15 reporting max_vrm_acpitz_c */
     uint32_t pace_sleep_us;     /* 12..16 : mandatory inter-chunk pause in microseconds */
     uint16_t gpc_clock_cap_mhz; /* 16..18 : 2200 MHz locked GPC cap */
     uint8_t  throttle_level;    /* 18..19 : ThermalThrottleLevel */
-    uint8_t  in_cooldown_hold;  /* 19..20 : hysteresis latch until <= 79.5 C */
+    uint8_t  in_cooldown_hold;  /* 19..20 : hysteresis latch until 2 C below the hold threshold */
     uint32_t chunk_max_tokens;  /* 20..24 : dynamically scaled prefill chunk (512..4096) */
+
+    // A zero-initialized config uses the hardware guard. Callers may lower it.
+    static constexpr float hold_threshold(float requested_c) noexcept {
+        return requested_c > 0.0f && requested_c < S16_GB10_VRM_PACE_HOLD_C
+            ? requested_c : S16_GB10_VRM_PACE_HOLD_C;
+    }
 
     static constexpr ThermalPaceState compute(
         float worst_acpitz_c,
         float worst_gpu_c,
         uint32_t worst_rank,
-        bool prev_in_cooldown = false) noexcept
+        bool prev_in_cooldown = false,
+        float requested_hold_c = S16_GB10_VRM_PACE_HOLD_C) noexcept
     {
         ThermalPaceState s{};
         s.max_vrm_acpitz_c  = worst_acpitz_c;
@@ -307,25 +329,26 @@ struct ThermalPaceState {
         s.worst_vrm_rank    = worst_rank;
         s.gpc_clock_cap_mhz = S16_GB10_GPC_CLOCK_CAP_MHZ;
 
-        if (worst_acpitz_c >= 84.5f) {
+        const float hold_c = hold_threshold(requested_hold_c);
+        const float resume_c = hold_c - (S16_GB10_VRM_PACE_HOLD_C - S16_GB10_VRM_COOLDOWN_RESUME_C);
+        if (worst_acpitz_c >= S16_GB10_VRM_HARD_TRIP_C - 1.0f) {
             s.throttle_level   = static_cast<uint8_t>(ThermalThrottleLevel::kEmergencyAbort);
             s.in_cooldown_hold = 1u;
             s.pace_sleep_us    = 250000u;
             s.chunk_max_tokens = 0u;
             return s;
         }
-        if (worst_acpitz_c >= S16_GB10_VRM_PACE_HOLD_C ||
-            (prev_in_cooldown && worst_acpitz_c > S16_GB10_VRM_COOLDOWN_RESUME_C)) {
+        if (worst_acpitz_c >= hold_c || (prev_in_cooldown && worst_acpitz_c > resume_c)) {
             s.throttle_level   = static_cast<uint8_t>(ThermalThrottleLevel::kCooldownHold);
             s.in_cooldown_hold = 1u;
-            s.pace_sleep_us    = 100000u; /* 100 ms cooldown poll step */
-            s.chunk_max_tokens = 1024u;
+            s.pace_sleep_us    = kCooldownPollUs;
+            s.chunk_max_tokens = 0u;
             return s;
         }
         if (worst_acpitz_c >= S16_GB10_VRM_PACE_WARN_C) {
             const float frac =
                 (worst_acpitz_c - S16_GB10_VRM_PACE_WARN_C) /
-                (S16_GB10_VRM_PACE_HOLD_C - S16_GB10_VRM_PACE_WARN_C);
+                (hold_c - S16_GB10_VRM_PACE_WARN_C);
             s.throttle_level   = static_cast<uint8_t>(ThermalThrottleLevel::kProportionalPace);
             s.in_cooldown_hold = 0u;
             s.pace_sleep_us    = static_cast<uint32_t>(10000.0f + frac * 30000.0f); /* 10..40 ms */
@@ -337,6 +360,20 @@ struct ThermalPaceState {
         s.pace_sleep_us    = 0u;
         s.chunk_max_tokens = 4096u;
         return s;
+    }
+
+    // PAIR_AG16 returns interleaved (VRM, GPU) pairs in rank order. Always
+    // start at rank zero so all ranks report the same winner on exact ties.
+    static constexpr ThermalPaceState from_rank_pairs(
+        const float* pairs, uint32_t count, bool prev_in_cooldown, float requested_hold_c) noexcept
+    {
+        uint32_t worst = 0u;
+        float gpu = pairs[1];
+        for (uint32_t r = 1u; r < count; ++r) {
+            if (pairs[2u * r] > pairs[2u * worst]) worst = r;
+            if (pairs[2u * r + 1u] > gpu) gpu = pairs[2u * r + 1u];
+        }
+        return compute(pairs[2u * worst], gpu, worst, prev_in_cooldown, requested_hold_c);
     }
 };
 static_assert(sizeof(ThermalPaceState) == 24, "ThermalPaceState must be 24 bytes");

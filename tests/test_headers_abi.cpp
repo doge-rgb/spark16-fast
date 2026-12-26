@@ -487,13 +487,17 @@ void test_k2k8_topology_and_rdma_schedules() {
     bad_conf.replace(p0_pos, 5u, "P0 P0"); /* duplicate physical port must fail closed */
     S16_CHECK(!S16ClusterTopology::parse_cluster_conf(bad_conf, parsed, &err));
 
-    /* Verify DirectSlabLayout non-overlapping regions & ThermalPaceState VRM hysteresis */
+    /* Verify DirectSlabLayout non-overlapping regions */
     const DirectSlabLayout slab = DirectSlabLayout::compute(16u, 1048576u);
     S16_CHECK(slab.tx_base_offset >= slab.control_bytes);
     S16_CHECK(slab.rx_base_offset >= slab.tx_base_offset + 3u * slab.tx_per_slot_bytes);
     S16_CHECK(slab.ctrl_ring_offset >= slab.rx_base_offset + 3u * slab.rx_per_slot_bytes);
     S16_CHECK((slab.total_slab_bytes % 2097152u) == 0u);
 
+}
+
+void test_cluster_thermal_pacing() {
+    using namespace s16;
     const auto t_cool = ThermalPaceState::compute(74.0f, 68.0f, 2u, false);
     S16_CHECK(t_cool.pace_sleep_us == 0u && t_cool.chunk_max_tokens == 4096u);
     const auto t_warn = ThermalPaceState::compute(80.0f, 74.0f, 9u, false);
@@ -504,6 +508,40 @@ void test_k2k8_topology_and_rdma_schedules() {
     S16_CHECK(t_hyst.in_cooldown_hold == 1u); /* stays in hold until <= 79.5 C! */
     const auto t_res  = ThermalPaceState::compute(79.4f, 74.0f, 9u, true);
     S16_CHECK(t_res.in_cooldown_hold == 0u);
+
+    // Ties for peak VRM use the lowest rank, independent of peak GPU rank.
+    float pairs[2u * S16_DEFAULT_WORLD_SIZE]{};
+    for (uint32_t i = 0; i < S16_DEFAULT_WORLD_SIZE; ++i) {
+        pairs[2u * i] = 65.0f;
+        pairs[2u * i + 1u] = 50.0f;
+    }
+    pairs[2u * 1u + 1u] = 76.0f;
+    pairs[2u * 9u] = pairs[2u * 15u] = 80.0f;
+    auto sample = [&](bool held, float cap) {
+        return ThermalPaceState::from_rank_pairs(pairs, S16_DEFAULT_WORLD_SIZE, held, cap);
+    };
+    const auto warm = sample(false, 0.0f);
+    S16_CHECK(warm.worst_vrm_rank == 9u && warm.max_vrm_acpitz_c == 80.0f);
+    S16_CHECK(warm.max_gpu_temp_c == 76.0f && !warm.in_cooldown_hold);
+    const auto lower = sample(false, 80.0f);
+    S16_CHECK(lower.in_cooldown_hold && lower.pace_sleep_us == 100000u);
+    S16_CHECK(lower.chunk_max_tokens == 0u);
+    pairs[2u * 9u] = 77.0f;
+    pairs[2u * 15u] = 78.1f;
+    S16_CHECK(sample(true, 80.0f).in_cooldown_hold);
+    pairs[2u * 15u] = 78.0f;
+    S16_CHECK(!sample(true, 80.0f).in_cooldown_hold);
+    S16_CHECK(sample(false, 78.0f).in_cooldown_hold);
+    pairs[2u * 15u] = 81.5f;
+    const auto capped = sample(false, 99.0f);
+    S16_CHECK(capped.worst_vrm_rank == 15u && capped.in_cooldown_hold);
+    S16_CHECK(sample(false, std::numeric_limits<float>::quiet_NaN()).in_cooldown_hold);
+    pairs[2u * 15u] = 79.5f;
+    S16_CHECK(!sample(true, 0.0f).in_cooldown_hold);
+    pairs[2u * 15u] = 84.5f;
+    const auto emergency = sample(true, 81.5f);
+    S16_CHECK(emergency.throttle_level == static_cast<uint8_t>(ThermalThrottleLevel::kEmergencyAbort));
+    S16_CHECK(emergency.chunk_max_tokens == 0u);
 }
 
 /* ============================================================================
@@ -534,7 +572,10 @@ void test_owner_cache_delta_log_kda_and_radix() {
     kda_mgr.init(kda_geom, 256u, 2048u);
     const size_t total_kda_256_bytes =
         kda_mgr.total_committed_bytes() + kda_mgr.total_delta_pool_bytes();
-    /* Must fit C=256 slots cleanly under 8.5 GiB/node (vs 207 GiB materialized branches!) */
+    // 69 layers, six heads, three FP32 vectors plus beta and three BF16 conv inputs.
+    S16_CHECK(kda_geom.delta_bytes_per_verify_node + kda_geom.conv_token_bytes_per_verify_node == 955512ULL);
+    S16_CHECK(kda_mgr.total_delta_pool_bytes() == 2048ULL * 955512ULL);
+    /* 256 slots, 2,048 pooled rows (width eight) */
     S16_CHECK(total_kda_256_bytes < (9ULL << 30));
 
     kda_mgr.begin_verify_step();
@@ -630,6 +671,9 @@ void test_owner_cache_delta_log_kda_and_radix() {
     OwnerCacheVmmPool kv_pool;
     kv_pool.init(kv_geom, 1024u); /* 16 pages */
     KdaSnapshotPool kda_snaps;
+    S16_CHECK(KdaSnapshotPool::gpu_capacity(4u) == 16u);
+    S16_CHECK(KdaSnapshotPool::gpu_capacity(48u) == 48u);
+    S16_CHECK(KdaSnapshotPool::gpu_capacity(4096u) == 64u);
     kda_snaps.init(16u, true);
 
     const uint32_t p0 = kv_pool.alloc_page();
@@ -684,6 +728,7 @@ int main() {
     S16_RUN_TEST(test_hybrid_scales_inline_w2_and_sfatom);
     S16_RUN_TEST(test_kimi_k31_pro_and_test_configs);
     S16_RUN_TEST(test_k2k8_topology_and_rdma_schedules);
+    S16_RUN_TEST(test_cluster_thermal_pacing);
     S16_RUN_TEST(test_owner_cache_delta_log_kda_and_radix);
     std::printf("=== ALL %d TEST SUITES PASSED 100%% ===\n", g_tests_run);
     return 0;

@@ -390,6 +390,7 @@ void DSparkTreePlanner::init_synthetic_shard(
 void DSparkTreePlanner::run_dspark_sharded_rollout(
     const S16ModelConfig& cfg,
     const DSparkWeightShard& shard,
+    const bf16_t* embed_vocab_shard,
     const bf16_t* lm_head_vocab_shard,
     uint32_t rank,
     uint32_t world_size,
@@ -397,12 +398,13 @@ void DSparkTreePlanner::run_dspark_sharded_rollout(
     uint64_t& inout_rdma_seq,
     int32_t anchor_token_id,
     int32_t anchor_pos,
-    const bf16_t* tap_mixtures_5xH,
+    const bf16_t* tap_prefixes_5xH,
     uint32_t max_depth,
     std::vector<DraftCandidateBranch>& out_branches)
 {
     out_branches.clear();
-    if (!cfg.has_dspark || max_depth == 0u || !tap_mixtures_5xH || !lm_head_vocab_shard) {
+    if (!cfg.has_dspark || max_depth == 0u || !tap_prefixes_5xH || !embed_vocab_shard ||
+        !lm_head_vocab_shard || cfg.hidden_size != cfg.dspark_hidden_size) {
         return;
     }
 
@@ -424,25 +426,26 @@ void DSparkTreePlanner::run_dspark_sharded_rollout(
     /* 1. 16-way column-sharded fc fusion: c_target = RMSNorm(fc * f_target) */
     std::vector<float> f_slice(F_loc);
     for (uint32_t i = 0u; i < F_loc; ++i) {
-        f_slice[i] = tap_mixtures_5xH[F_off + i].to_float();
+        f_slice[i] = tap_prefixes_5xH[F_off + i].to_float();
     }
-    std::vector<float> c_target(H, 0.0f);
+    // Fold both vocabulary lookups into the FC reduction. Only the
+    // rank owning a token contributes to the corresponding embedding.
+    std::vector<float> c_target(3u * H, 0.0f);
     matvec_bf16_f32(shard.fc_col_shard.data(), f_slice.data(), c_target.data(), H, F_loc);
+    for (uint32_t t = 0u; t < 2u; ++t) {
+        const uint32_t token = static_cast<uint32_t>(t == 0u ? anchor_token_id : cfg.pad_token_id);
+        if (token < V_off || token >= V_off + V_loc) continue;
+        const bf16_t* emb = embed_vocab_shard + static_cast<size_t>(token - V_off) * H;
+        for (uint32_t d = 0u; d < H; ++d) c_target[(1u + t) * H + d] = emb[d].to_float();
+    }
     reduce_all_f32(fabric, W, inout_rdma_seq, c_target);
     local_rmsnorm_f32_inplace(c_target.data(), shard.hidden_norm.data(), H, cfg.rms_norm_eps);
 
-    /* 2. Construct semi-autoregressive B-token draft block [anchor, (B-1) x MASK(pad_token_id)]
-     *    seeded from c_target + position/token embedding signal */
-    std::vector<float> h_block(static_cast<size_t>(B) * H, 0.0f);
-    for (uint32_t s = 0u; s < B; ++s) {
-        const int32_t tok = (s == 0u) ? anchor_token_id : cfg.pad_token_id;
-        float* row = h_block.data() + static_cast<size_t>(s) * H;
-        for (uint32_t d = 0u; d < H; ++d) {
-            const float tok_sig =
-                ((static_cast<int32_t>(d) & 15) == (tok & 15)) ? 0.12f : -0.01f;
-            row[d] = c_target[d] + tok_sig;
-        }
-    }
+    // The fused target row supplies context KV. Draft QKV starts from
+    // the shared anchor and mask embeddings.
+    std::vector<float> h_block(static_cast<size_t>(B) * H);
+    for (uint32_t s = 0u; s < B; ++s)
+        std::copy_n(c_target.data() + (s == 0u ? H : 2u * H), H, h_block.data() + static_cast<size_t>(s) * H);
 
     /* 3. 5-Layer Qwen3-SWA-2048 Causal GQA Block Forward (concatenating target context KV at pos 0) */
     const uint32_t gqa_group = (KV_loc > 0u) ? (QH_loc / KV_loc) : 1u;
@@ -622,13 +625,24 @@ void DSparkTreePlanner::run_dspark_sharded_rollout(
         return 1.0f / (1.0f + std::exp(-logit));
     };
 
-    /* Step s = 0: sample top-2 from base_logits[0] */
+    // sample_from_anchor selects the first draft row. The transition
+    // and confidence head both use the anchor embedding on that row.
+    std::vector<float> mvec(MR), combined_logits(V_loc);
+    auto transition = [&](uint32_t s, int32_t prev_tok) {
+        lookup_markov_w1(prev_tok, mvec);
+        const float* base_s = base_logits.data() + static_cast<size_t>(s) * V_loc;
+        for (uint32_t v = 0u; v < V_loc; ++v) {
+            const bf16_t* w2_row = shard.markov_w2_vocab.data() + static_cast<size_t>(v) * MR;
+            float m_dot = 0.0f;
+            for (uint32_t m = 0u; m < MR; ++m) m_dot += mvec[m] * w2_row[m].to_float();
+            combined_logits[v] = base_s[v] + m_dot;
+        }
+    };
     Top2Pair root_top2{};
     float root_p0 = 0.7f, root_p1 = 0.15f;
-    gather_global_top2(base_logits.data(), root_top2, root_p0, root_p1);
-
-    std::vector<float> zero_mvec(MR, 0.0f);
-    const float conf0 = eval_confidence(0u, zero_mvec);
+    transition(0u, anchor_token_id);
+    gather_global_top2(combined_logits.data(), root_top2, root_p0, root_p1);
+    const float conf0 = eval_confidence(0u, mvec);
 
     /* Primary greedy Markov chain (Branch 0) + Secondary Step-0 fork Markov chain (Branch 1)
      * + Step-1 fork Markov chain (Branch 2) -> rich Y-tree candidates! */
@@ -645,18 +659,10 @@ void DSparkTreePlanner::run_dspark_sharded_rollout(
     DraftCandidateBranch br_alt1{};
     bool has_alt1 = false;
 
-    std::vector<float> mvec(MR), combined_logits(V_loc);
     int32_t cur_main = root_top2.id0;
 
     for (uint32_t s = 1u; s < B; ++s) {
-        lookup_markov_w1(cur_main, mvec);
-        const float* base_s = base_logits.data() + static_cast<size_t>(s) * V_loc;
-        for (uint32_t v = 0u; v < V_loc; ++v) {
-            const bf16_t* w2_row = shard.markov_w2_vocab.data() + static_cast<size_t>(v) * MR;
-            float m_dot = 0.0f;
-            for (uint32_t m = 0u; m < MR; ++m) m_dot += mvec[m] * w2_row[m].to_float();
-            combined_logits[v] = base_s[v] + m_dot;
-        }
+        transition(s, cur_main);
         Top2Pair step_top2{};
         float p0 = 0.0f, p1 = 0.0f;
         gather_global_top2(combined_logits.data(), step_top2, p0, p1);
@@ -677,14 +683,7 @@ void DSparkTreePlanner::run_dspark_sharded_rollout(
     /* Extend alt0 by 2 Markov steps so fork 0 has meaningful depth */
     int32_t cur_alt = root_top2.id1;
     for (uint32_t s = 1u; s < std::min<uint32_t>(B, 3u); ++s) {
-        lookup_markov_w1(cur_alt, mvec);
-        const float* base_s = base_logits.data() + static_cast<size_t>(s) * V_loc;
-        for (uint32_t v = 0u; v < V_loc; ++v) {
-            const bf16_t* w2_row = shard.markov_w2_vocab.data() + static_cast<size_t>(v) * MR;
-            float m_dot = 0.0f;
-            for (uint32_t m = 0u; m < MR; ++m) m_dot += mvec[m] * w2_row[m].to_float();
-            combined_logits[v] = base_s[v] + m_dot;
-        }
+        transition(s, cur_alt);
         Top2Pair step_top2{};
         float p0 = 0.0f, p1 = 0.0f;
         gather_global_top2(combined_logits.data(), step_top2, p0, p1);

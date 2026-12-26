@@ -442,6 +442,7 @@ bool populate_common_submit_opts(
             return false;
         }
         out_opts.seed = sd->as_uint64(0ULL);
+        out_opts.req_flags |= S16_REQ_FLAG_SEED_SET;
     }
 
     uint32_t max_toks = default_max_tokens;
@@ -461,6 +462,15 @@ bool populate_common_submit_opts(
         }
     }
     out_opts.max_new_tokens = max_toks;
+
+    if (const auto* cap = body.find("max_spec_tree_nodes"); cap && !cap->is_null()) {
+        const double n = cap->as_double(-1.0);
+        if (!cap->is_number() || !(n >= 1 && n <= S16_DSPARK_MAX_TREE_NODES) || std::floor(n) != n) {
+            if (out_err) *out_err = "Invalid 'max_spec_tree_nodes': expected an integer in [1, 32]";
+            return false;
+        }
+        out_opts.max_spec_tree_nodes = static_cast<uint32_t>(n);
+    }
 
     /* Kimi K3.1 Pro generation_config.json & ops/kimi/deploy.sh defaults:
      *   omitted temperature -> 1.0f, omitted top_p -> 0.95f (explicit temperature: 0 -> greedy). */
@@ -577,7 +587,7 @@ bool populate_common_submit_opts(
     out_opts.frequency_penalty = frequency_penalty;
     out_opts.verify_mode       = verify_mode;
 
-    uint32_t rflags = S16_REQ_FLAG_SPEC_TREE;
+    uint32_t rflags = out_opts.req_flags | S16_REQ_FLAG_SPEC_TREE;
     if (body.get_or_null("ignore_eos").as_bool(false)) {
         rflags |= S16_REQ_FLAG_IGNORE_EOS;
     }
@@ -755,7 +765,7 @@ HttpServer::HttpServer(
     } else if (!cfg_.tokenizer_path.empty()) {
         const auto sp = SpecialTokenConfig::from_model_vocab(engine_info_.vocab_size);
         if (!tokenizer_.load_tiktoken_file(cfg_.tokenizer_path, sp, nullptr)) {
-            tokenizer_ = TiktokenTokenizer::build_synthetic(sp);
+            tokenizer_load_failed_ = true;
         }
     } else {
         const auto sp = SpecialTokenConfig::from_model_vocab(engine_info_.vocab_size);
@@ -772,6 +782,10 @@ HttpServer::~HttpServer() {
 }
 
 bool HttpServer::start(std::string* out_err) {
+    if (tokenizer_load_failed_) {
+        if (out_err) *out_err = "Could not load the configured tokenizer";
+        return false;
+    }
     if (running_.load(std::memory_order_acquire)) {
         return true;
     }
@@ -886,7 +900,9 @@ void HttpServer::stop() noexcept {
 
 void HttpServer::driver_thread_main() {
     std::unordered_set<uint64_t> in_flight;
-    std::vector<s16_step_token_t> step_buf(256u);
+    // Each slot can accept its entire verify path in the same step.
+    const uint32_t slots = std::clamp(engine_info_.max_slots, 1u, S16_MAX_SLOTS);
+    std::vector<s16_step_token_t> step_buf(static_cast<size_t>(slots) * S16_DSPARK_MAX_TREE_NODES);
 
     auto refresh_metrics = [&]() {
         if (!api_.engine_metrics) return;
@@ -992,6 +1008,7 @@ void HttpServer::driver_thread_main() {
                     }
                 }
             } else if (st != S16_OK) {
+                std::fprintf(stderr, "[driver] step failed, status=%d\n", static_cast<int>(st));
                 /* Engine fault: unblock all waiting streams cleanly */
                 for (uint64_t rid : in_flight) {
                     pace_hub_.close_stream(rid);
@@ -1445,7 +1462,26 @@ bool HttpServer::handle_post_chat_completions(
         return u;
     };
 
+    const bool include_lp = (sopts.req_flags & S16_REQ_FLAG_RETURN_LOGPROBS) != 0u;
+    JsonValue::Array logprobs;
+    auto save_logprob = [&](const s16_step_token_t& tok) {
+        if (!include_lp) return;
+        JsonValue lp = JsonValue::make_object();
+        lp.set("token_id", static_cast<int64_t>(tok.token_id));
+        lp.set("logprob", static_cast<double>(tok.logprob));
+        logprobs.push_back(std::move(lp));
+    };
+    auto attach_logprobs = [&](JsonValue& choice) {
+        if (logprobs.empty()) return;
+        JsonValue lp = JsonValue::make_object();
+        lp.set("content", JsonValue(std::move(logprobs)));
+        logprobs.clear();
+        choice.set("logprobs", std::move(lp));
+    };
+
     if (!is_stream) {
+        const bool include_ids = body.get_or_null("return_token_ids").as_bool(false);
+        JsonValue::Array generated_ids;
         while (true) {
             if (is_client_socket_disconnected(client_fd)) {
                 pace_hub_.cancel_stream(req_id);
@@ -1455,11 +1491,14 @@ bool HttpServer::handle_post_chat_completions(
             s16_step_token_t st_tok{};
             const auto pop_res = stream->pop_next(st_tok, 200u);
             if (pop_res == PaceStreamHandle::PopStatus::kTimeout) continue;
-            if (pop_res != PaceStreamHandle::PopStatus::kToken) break;
+            if (pop_res != PaceStreamHandle::PopStatus::kToken)
+                return send_json_error(client_fd, 500, "engine_error", "Engine stream closed before completion", keep_alive);
 
             if (st_tok.cached_prefix_tokens > cached_toks) {
                 cached_toks = st_tok.cached_prefix_tokens;
             }
+            save_logprob(st_tok);
+            if (include_ids) generated_ids.emplace_back(static_cast<int64_t>(st_tok.token_id));
             ++completion_toks;
             if (xparser.current_channel() == XtmlStreamParser::Channel::kThink) {
                 ++reasoning_toks;
@@ -1516,6 +1555,8 @@ bool HttpServer::handle_post_chat_completions(
 
         JsonValue choice = JsonValue::make_object();
         choice.set("index", static_cast<int64_t>(0));
+        attach_logprobs(choice);
+        if (include_ids) choice.set("token_ids", JsonValue(std::move(generated_ids)));
         choice.set("message", std::move(msg));
         choice.set("finish_reason", finish_reason);
 
@@ -1544,6 +1585,7 @@ bool HttpServer::handle_post_chat_completions(
         JsonValue ch = JsonValue::make_object();
         ch.set("index", static_cast<int64_t>(0));
         ch.set("delta", std::move(delta));
+        attach_logprobs(ch);
         if (finish_reason) {
             ch.set("finish_reason", finish_reason);
         } else {
@@ -1614,7 +1656,11 @@ bool HttpServer::handle_post_chat_completions(
         s16_step_token_t st_tok{};
         const auto pop_res = stream->pop_next(st_tok, 200u);
         if (pop_res == PaceStreamHandle::PopStatus::kTimeout) continue;
-        if (pop_res != PaceStreamHandle::PopStatus::kToken) break;
+        if (pop_res != PaceStreamHandle::PopStatus::kToken) {
+            (void)sse.write_data_only(R"({"error":{"message":"Engine stream closed before completion"}})");
+            return false;
+        }
+        save_logprob(st_tok);
 
         if (st_tok.cached_prefix_tokens > cached_toks) {
             cached_toks = st_tok.cached_prefix_tokens;

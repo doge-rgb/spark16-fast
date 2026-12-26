@@ -451,7 +451,7 @@ class KimiK31ModelSpec:
     checkpoint_bytes: int = 1_561_217_377_280      # 1,454.068 GiB across 96 shards
     routed_mxfp4_total_bytes: int = 1_446_456_066_048
     unquantized_dense_total_bytes: int = 114_761_311_232
-    dspark_checkpoint_bytes: int = 4_700_000_000   # 4.70 GB / 4.38 GiB (65 BF16 tensors)
+    dspark_checkpoint_bytes: int = 4_959_959_810   # file size for the 62-tensor draft revision
 
     derisked_modified_bf16_tensors: int = 1048     # 120 DWM (L24..L83) + 928 ortho SFT
     derisked_modified_mxfp4_bytes: int = 0         # Mandatory lossless BF16 default reason
@@ -493,6 +493,9 @@ class KimiK31ModelSpec:
     # Companion DSpark drafter
     dspark_tap_layers: Tuple[int, ...] = (76, 80, 84, 88, 92)
     dspark_num_layers: int = 5
+    dspark_num_kv_heads: int = 16
+    dspark_head_dim: int = 64
+    dspark_sliding_window: int = 2048
     dspark_block_size: int = 7
     dspark_markov_rank: int = 512
     dspark_max_tree_nodes: int = 32

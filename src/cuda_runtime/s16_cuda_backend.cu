@@ -65,12 +65,12 @@ struct CudaVmmApi {
 };
 
 /* ============================================================================
- * 2. GB10 LPDDR5x UMA Safety Floor Guard (/proc/meminfo MemAvailable >= 4.5-8 GiB)
+ * 2. GB10 LPDDR5x UMA Safety Floor Guard (/proc/meminfo MemAvailable >= 8 GiB)
  * ============================================================================ */
 
 uint64_t query_linux_mem_available_bytes() noexcept {
     std::ifstream ifs("/proc/meminfo");
-    if (!ifs.is_open()) return 120ULL << 30;
+    if (!ifs.is_open()) return 0ULL;
     std::string key;
     uint64_t val_kib = 0ULL;
     std::string unit;
@@ -80,13 +80,13 @@ uint64_t query_linux_mem_available_bytes() noexcept {
             return val_kib * 1024ULL;
         }
     }
-    return 120ULL << 30;
+    return 0ULL;
 }
 
 bool verify_uma_allocation_headroom(size_t requested_bytes, uint64_t floor_bytes) noexcept {
-    const uint64_t eff_floor = (floor_bytes > 0ULL) ? floor_bytes : S16_GB10_UMA_SAFE_FLOOR_BYTES;
+    const uint64_t eff_floor = std::max<uint64_t>(floor_bytes, S16_GB10_UMA_SAFE_FLOOR_BYTES);
     const uint64_t avail     = query_linux_mem_available_bytes();
-    return avail > (static_cast<uint64_t>(requested_bytes) + eff_floor);
+    return avail > eff_floor && requested_bytes < avail - eff_floor;
 }
 
 /* ============================================================================
@@ -259,7 +259,7 @@ bool CoherentHostNumaDirectMrAllocator::allocate_raw_coherent(
     int host_numa_id)
 {
     release();
-    if (nbytes == 0u) return false;
+    if (nbytes == 0u || !verify_uma_allocation_headroom(nbytes, 0u)) return false;
     (void)cudaSetDevice(device_ordinal);
 
     const auto& vmm = CudaVmmApi::instance();
@@ -272,6 +272,7 @@ bool CoherentHostNumaDirectMrAllocator::allocate_raw_coherent(
         size_t gran = kVmmGranularityBytes;
         if (vmm.mem_granularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) == CUDA_SUCCESS && gran > 0u) {
             const size_t aligned = ((nbytes + gran - 1u) / gran) * gran;
+            if (aligned < nbytes || !verify_uma_allocation_headroom(aligned, 0u)) return false;
             CUdeviceptr dptr = 0ULL;
             CUmemGenericAllocationHandle hdl{};
             if (vmm.addr_reserve(&dptr, aligned, gran, 0ULL, 0ULL) == CUDA_SUCCESS) {
@@ -378,6 +379,9 @@ bool S16CudaMultiStreamRuntime::init(int device_ordinal) {
     if (cudaEventCreateWithFlags(&ev_fork_wormhole_, cudaEventDisableTiming) != cudaSuccess) return false;
     if (cudaEventCreateWithFlags(&ev_join_wormhole_, cudaEventDisableTiming) != cudaSuccess) return false;
 
+    // Create handles before any graph capture or large weight allocation.
+    (void)kernels::register_blas_stream(compute_stream_);
+    (void)kernels::register_blas_stream(shared_stream_);
     initialized_ = true;
     return true;
 }
@@ -526,6 +530,8 @@ void S16CudaMultiStreamRuntime::destroy_bucket(size_t idx) noexcept {
 
 void S16CudaMultiStreamRuntime::shutdown() noexcept {
     invalidate_all_graphs();
+    if (compute_stream_) kernels::unregister_blas_stream(compute_stream_);
+    if (shared_stream_) kernels::unregister_blas_stream(shared_stream_);
     if (ev_fork_shared_)   { (void)cudaEventDestroy(ev_fork_shared_);   ev_fork_shared_   = nullptr; }
     if (ev_join_shared_)   { (void)cudaEventDestroy(ev_join_shared_);   ev_join_shared_   = nullptr; }
     if (ev_fork_wormhole_) { (void)cudaEventDestroy(ev_fork_wormhole_); ev_fork_wormhole_ = nullptr; }

@@ -39,6 +39,7 @@ void print_usage(const char* prog) {
         "  --max-slots <1..256>      Concurrent request slot ceiling (default: 64)\n"
         "  --max-model-len <tokens>  Maximum sequence length (default: 1048576)\n"
         "  --kv-pool-tokens <tokens> OwnerCache MLA/DSA pool size (default: 1049600)\n"
+        "  --replicate-mla           Store all MLA pages per GPU (extra 13,776 bytes per pool token)\n"
         "  --max-tree-nodes <1..32>  Tree-DSpark speculative node cap (default: 24)\n"
         "  --prefill-chunk <tokens>  Chunked SP=16+EP=16 prefill slice (default: 2048)\n"
         "  --sim-fabric              Use in-process SimulatedK2K8Fabric (host testing)\n"
@@ -54,6 +55,7 @@ void print_usage(const char* prog) {
         "  --port <port>             Bind TCP port (default: 8199)\n"
         "  --allow-remote-bind       Explicitly permit non-loopback bind (e.g. 0.0.0.0)\n"
         "  --http-threads <N>        HTTP/SSE worker thread pool size (default: 8)\n"
+        "  --api-key-env <name>      Read the required bearer token from the environment\n"
         "  --api-key <token>         Require Authorization: Bearer <token>\n"
         "  --no-prefix-cache         Disable cross-request HybridRadixPrefixCache sharing\n"
         "  --no-sse-pace             Disable adaptive speculative burst SSE smoothing\n"
@@ -140,6 +142,8 @@ int main(int argc, char** argv) {
             init_cfg.max_model_len =
                 static_cast<uint32_t>(std::strtoul(need_val("--max-model-len"), nullptr, 10));
             explicit_model_len = true;
+        } else if (arg == "--replicate-mla") {
+            init_cfg.init_flags |= S16_INIT_FLAG_REPLICATE_MLA;
         } else if (arg == "--kv-pool-tokens") {
             init_cfg.kv_pool_tokens =
                 static_cast<uint32_t>(std::strtoul(need_val("--kv-pool-tokens"), nullptr, 10));
@@ -178,6 +182,13 @@ int main(int argc, char** argv) {
         } else if (arg == "--http-threads") {
             http_cfg.http_threads =
                 static_cast<uint32_t>(std::strtoul(need_val("--http-threads"), nullptr, 10));
+        } else if (arg == "--api-key-env") {
+            const char* value = std::getenv(need_val("--api-key-env"));
+            if (!value || !*value) {
+                std::fprintf(stderr, "Missing endpoint credential in environment\n");
+                return 2;
+            }
+            http_cfg.api_key = value;
         } else if (arg == "--api-key") {
             http_cfg.api_key = need_val("--api-key");
         } else if (arg == "--no-prefix-cache") {

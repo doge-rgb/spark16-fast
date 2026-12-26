@@ -119,8 +119,8 @@ public:
                 qps_[peer][rank][rl].fifo.clear();
             }
         }
-        /* Wait until any in-flight memcpy/flag delivery targeting `rank`'s slab finishes */
-        drain_cv_.wait(lk, [&]() { return active_deliveries_to_rank_[rank] == 0u; });
+        /* A deferred non-inline read also pins the sender's slab. */
+        drain_cv_.wait(lk, [&]() { return active_slab_users_[rank] == 0u; });
         ranks_[rank].slab_base  = nullptr;
         ranks_[rank].slab_bytes = 0u;
         ranks_[rank].fabric     = nullptr;
@@ -187,7 +187,11 @@ public:
         wqe.remote_flag_off = remote_flag_off;
         wqe.flag_seq_val    = flag_seq_val;
         wqe.count_traffic   = count_traffic;
-        if (data_bytes > 0u) {
+        wqe.data_bytes = data_bytes;
+        if (fault_cfg_.defer_noninline_reads &&
+            data_bytes > S16ClusterTopology::kMaxBlueFlameInlineBytes) {
+            wqe.dma_src = src_slab + local_data_off;
+        } else if (data_bytes > 0u) {
             wqe.payload.resize(data_bytes);
             std::memcpy(wqe.payload.data(), src_slab + local_data_off, data_bytes);
         }
@@ -195,6 +199,7 @@ public:
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (stop_) return false;
+            if (wqe.dma_src && !ranks_[src_rank].registered) return false;
             VirtualQp& qp = qps_[src_rank][dst_rank][static_cast<size_t>(rail)];
             qp.fifo.push_back(std::move(wqe));
             if (!qp.in_flight && !qp.queued_in_ready_list) {
@@ -272,6 +277,8 @@ private:
         uint32_t             dst_rank        = 0u;
         S16HcaRole           rail            = S16HcaRole::kSwitchRail0;
         size_t               remote_data_off = 0u;
+        size_t               data_bytes      = 0u;
+        const uint8_t*       dma_src         = nullptr;
         std::vector<uint8_t> payload{};
         size_t               remote_flag_off = 0u;
         uint64_t             flag_seq_val    = 0ULL;
@@ -312,7 +319,7 @@ private:
     bool                    stop_ = false;
 
     std::array<RankRegistration, kMaxFabricPeers> ranks_{};
-    std::array<uint32_t, kMaxFabricPeers>         active_deliveries_to_rank_{};
+    std::array<uint32_t, kMaxFabricPeers>         active_slab_users_{};
     VirtualQp qps_[kMaxFabricPeers][kMaxFabricPeers][kMaxHcaRails]{};
     std::vector<QpKey> ready_qps_{};
 
@@ -518,7 +525,8 @@ void SimulatedK2K8Hub::nic_worker_loop(uint64_t rng_seed) noexcept {
                     dst_slab       = ranks_[chosen.dst].slab_base;
                     dst_slab_bytes = ranks_[chosen.dst].slab_bytes;
                     dst_fabric     = ranks_[chosen.dst].fabric;
-                    ++active_deliveries_to_rank_[chosen.dst];
+                    ++active_slab_users_[chosen.dst];
+                    if (wqe.dma_src) ++active_slab_users_[chosen.src];
                     found = true;
                     break;
                 }
@@ -538,22 +546,20 @@ void SimulatedK2K8Hub::nic_worker_loop(uint64_t rng_seed) noexcept {
          *   1. Plain DMA write of payload bytes into destination coherent slab.
          *   2. Outer-shareable barrier + __ATOMIC_RELEASE write of 8B inline seq flag. */
         if (dst_slab != nullptr) {
-            const bool data_ok =
-                wqe.payload.empty() ||
-                (wqe.remote_data_off + wqe.payload.size() <= dst_slab_bytes);
+            const bool data_ok = !wqe.data_bytes || wqe.remote_data_off + wqe.data_bytes <= dst_slab_bytes;
             const bool flag_ok =
                 (wqe.remote_flag_off + sizeof(uint64_t) <= dst_slab_bytes) &&
                 ((reinterpret_cast<uintptr_t>(dst_slab + wqe.remote_flag_off) % alignof(uint64_t)) == 0u);
 
             if (data_ok && flag_ok) {
-                if (!wqe.payload.empty()) {
+                if (wqe.data_bytes) {
                     std::memcpy(
                         dst_slab + wqe.remote_data_off,
-                        wqe.payload.data(),
-                        wqe.payload.size());
+                        wqe.dma_src ? wqe.dma_src : wqe.payload.data(),
+                        wqe.data_bytes);
                 }
-                if (wqe.count_traffic && !wqe.payload.empty() && dst_fabric != nullptr) {
-                    dst_fabric->record_hub_rx_bytes(wqe.rail, wqe.payload.size());
+                if (wqe.count_traffic && wqe.data_bytes && dst_fabric != nullptr) {
+                    dst_fabric->record_hub_rx_bytes(wqe.rail, wqe.data_bytes);
                 }
                 s16_host_osh_barrier();
                 uint64_t* remote_flag_ptr =
@@ -571,7 +577,8 @@ void SimulatedK2K8Hub::nic_worker_loop(uint64_t rng_seed) noexcept {
                 ready_qps_.push_back(chosen);
                 cv_.notify_one();
             }
-            if (--active_deliveries_to_rank_[chosen.dst] == 0u) {
+            const bool src_idle = wqe.dma_src && --active_slab_users_[chosen.src] == 0u;
+            if (--active_slab_users_[chosen.dst] == 0u || src_idle) {
                 drain_cv_.notify_all();
             }
         }
