@@ -295,6 +295,7 @@ void K2K8WiredBootstrapMesh::close_all() noexcept {
     }
 #endif
     neighbors_.clear();
+    active_direct_mask_ = 0xFFu;
     initialized_ = false;
 }
 
@@ -306,9 +307,26 @@ bool K2K8WiredBootstrapMesh::connect_8neighbor_mesh(
     uint16_t loopback_port_base,
     std::string* out_err)
 {
+    uint8_t mask = 0xFFu;
+    return connect_mesh_with_direct_state(
+        topo, my_rank, true, mask, timeout_ms, use_loopback, loopback_port_base, out_err);
+}
+
+bool K2K8WiredBootstrapMesh::connect_mesh_with_direct_state(
+    const S16ClusterTopology& topo,
+    uint32_t my_rank,
+    bool local_direct_up,
+    uint8_t& out_active_direct_mask,
+    uint32_t timeout_ms,
+    bool use_loopback,
+    uint16_t loopback_port_base,
+    std::string* out_err)
+{
     close_all();
+    out_active_direct_mask = 0u;
 #if !defined(__linux__) && !defined(__APPLE__)
-    (void)topo; (void)my_rank; (void)timeout_ms; (void)use_loopback; (void)loopback_port_base;
+    (void)topo; (void)my_rank; (void)local_direct_up;
+    (void)timeout_ms; (void)use_loopback; (void)loopback_port_base;
     if (out_err) *out_err = "K2K8WiredBootstrapMesh: POSIX sockets unavailable";
     return false;
 #else
@@ -321,34 +339,6 @@ bool K2K8WiredBootstrapMesh::connect_8neighbor_mesh(
 
     if (const char* lb = std::getenv("S16_BOOTSTRAP_LOOPBACK"); lb && std::atoi(lb) != 0) {
         use_loopback = true;
-    }
-
-    /* Enumerate wired neighbors:
-     *   - For K2xK8 (world_size == 16): 7 intra-switch peers + 1 direct DAC partner = 8 neighbors.
-     *   - For smaller world_size (< 16): all world_size - 1 peers. */
-    std::array<bool, 16> is_expected_neighbor{};
-    if (topo.world_size == 16u) {
-        const uint8_t my_grp = topo.entry(my_rank).island_group;
-        for (uint32_t p = 0u; p < 16u; ++p) {
-            if (p == my_rank) continue;
-            if (topo.entry(p).island_group == my_grp ||
-                p == topo.entry(my_rank).direct_peer_rank) {
-                is_expected_neighbor[p] = true;
-                neighbors_.push_back(p);
-            }
-        }
-    } else {
-        for (uint32_t p = 0u; p < topo.world_size; ++p) {
-            if (p != my_rank) {
-                is_expected_neighbor[p] = true;
-                neighbors_.push_back(p);
-            }
-        }
-    }
-
-    if (neighbors_.empty()) {
-        initialized_ = true;
-        return true;
     }
 
     auto port_for_rank = [&](uint32_t r) -> uint16_t {
@@ -366,7 +356,6 @@ bool K2K8WiredBootstrapMesh::connect_8neighbor_mesh(
         return strip_ipv4_cidr_prefix(topo.entry(peer).hca(S16HcaRole::kSwitchRail0).ipv4_cidr);
     };
 
-    /* Bind listener socket(s) strictly to wired ConnectX-7 IPs (or 127.0.0.1 in loopback tests) */
     std::vector<int> listen_fds;
     auto close_listeners = [&]() {
         for (int lfd : listen_fds) {
@@ -375,12 +364,28 @@ bool K2K8WiredBootstrapMesh::connect_8neighbor_mesh(
         listen_fds.clear();
     };
 
-    const uint16_t my_port = port_for_rank(my_rank);
-    if (use_loopback) {
-        const int fd = create_bound_listener("127.0.0.1", my_port, out_err);
-        if (fd < 0) return false;
-        listen_fds.push_back(fd);
-    } else {
+    /* Resilient 16-node hardware path: connect 7 intra-switch peers first, then
+     * opportunistically connect direct DAC partner so a NO-CARRIER direct cable
+     * degrades gracefully to 3-hop 200GbE Switch+Direct RDMA relay. */
+    if (topo.world_size == 16u && !use_loopback) {
+        const uint8_t  my_grp  = topo.entry(my_rank).island_group;
+        const uint8_t  my_pos  = topo.entry(my_rank).island_pos;
+        const uint32_t dp      = topo.entry(my_rank).direct_peer_rank;
+        const uint16_t my_port = port_for_rank(my_rank);
+
+        std::array<bool, 16> is_allowed{};
+        std::vector<uint32_t> sw_peers;
+        for (uint32_t p = 0u; p < 16u; ++p) {
+            if (p == my_rank) continue;
+            if (topo.entry(p).island_group == my_grp) {
+                is_allowed[p] = true;
+                sw_peers.push_back(p);
+            }
+        }
+        if (local_direct_up) {
+            is_allowed[dp] = true;
+        }
+
         const std::string sw_ip =
             strip_ipv4_cidr_prefix(topo.entry(my_rank).hca(S16HcaRole::kSwitchRail0).ipv4_cidr);
         const std::string dr_ip =
@@ -388,22 +393,238 @@ bool K2K8WiredBootstrapMesh::connect_8neighbor_mesh(
         const int fd_sw = create_bound_listener(sw_ip, my_port, out_err);
         if (fd_sw < 0) return false;
         listen_fds.push_back(fd_sw);
-        if (dr_ip != sw_ip) {
-            const int fd_dr = create_bound_listener(dr_ip, my_port, out_err);
-            if (fd_dr < 0) {
+        if (local_direct_up && dr_ip != sw_ip) {
+            const int fd_dr = create_bound_listener(dr_ip, my_port, nullptr);
+            if (fd_dr >= 0) {
+                listen_fds.push_back(fd_dr);
+            } else {
+                local_direct_up = false;
+                is_allowed[dp]  = false;
+            }
+        }
+
+        auto accept_pending = [&]() {
+            for (int lfd : listen_fds) {
+                while (true) {
+                    struct sockaddr_in caddr{};
+                    socklen_t clen = sizeof(caddr);
+                    const int cfd = ::accept(lfd, reinterpret_cast<struct sockaddr*>(&caddr), &clen);
+                    if (cfd < 0) break;
+
+                    set_socket_nodelay_nosigpipe(cfd);
+                    const int cfl = ::fcntl(cfd, F_GETFL, 0);
+                    if (cfl >= 0) (void)::fcntl(cfd, F_SETFL, cfl & ~O_NONBLOCK);
+
+                    BootstrapHelloPacket hello{};
+                    if (!recv_exact_fd(cfd, &hello, sizeof(hello), 10000u) ||
+                        hello.magic != kBootstrapWireMagic ||
+                        hello.dst_rank != my_rank ||
+                        hello.world_size != topo.world_size ||
+                        hello.src_rank >= 16u ||
+                        !is_allowed[hello.src_rank] ||
+                        hello.src_rank >= my_rank ||
+                        peer_fds_[hello.src_rank] >= 0) {
+                        ::close(cfd);
+                        continue;
+                    }
+                    BootstrapHelloPacket reply{
+                        kBootstrapWireMagic, my_rank, hello.src_rank, topo.world_size};
+                    if (!send_exact_fd(cfd, &reply, sizeof(reply), 10000u)) {
+                        ::close(cfd);
+                        continue;
+                    }
+                    peer_fds_[hello.src_rank] = cfd;
+                }
+            }
+        };
+
+        const auto sw_deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        while (true) {
+            accept_pending();
+            size_t sw_ok = 0u;
+            for (uint32_t peer : sw_peers) {
+                if (peer_fds_[peer] >= 0) {
+                    ++sw_ok;
+                } else if (my_rank < peer) {
+                    const int dfd = try_nonblocking_dial_with_hello(
+                        target_ip_for_neighbor(peer),
+                        port_for_rank(peer),
+                        my_rank,
+                        peer,
+                        topo.world_size);
+                    if (dfd >= 0) {
+                        peer_fds_[peer] = dfd;
+                        ++sw_ok;
+                    }
+                }
+            }
+            if (sw_ok == sw_peers.size()) break;
+            if (std::chrono::steady_clock::now() >= sw_deadline) {
                 close_listeners();
+                close_all();
+                if (out_err) {
+                    *out_err = "K2K8WiredBootstrapMesh: timed out connecting 7 intra-switch peers on rank " +
+                               std::to_string(my_rank);
+                }
                 return false;
             }
-            listen_fds.push_back(fd_dr);
+            AdaptiveIdleNapController::sleep_us(5000u);
+        }
+
+        /* Synchronize intra-switch readiness before bounded direct-cable dial */
+        const uint8_t sw_ready_byte = local_direct_up ? 1u : 0u;
+        for (uint32_t peer : sw_peers) {
+            if (!send_exact_fd(peer_fds_[peer], &sw_ready_byte, 1u, 15000u)) {
+                close_listeners();
+                close_all();
+                if (out_err) *out_err = "K2K8WiredBootstrapMesh: intra-switch pre-direct sync failed";
+                return false;
+            }
+        }
+        for (uint32_t peer : sw_peers) {
+            uint8_t tmp = 0u;
+            if (!recv_exact_fd(peer_fds_[peer], &tmp, 1u, 15000u)) {
+                close_listeners();
+                close_all();
+                if (out_err) *out_err = "K2K8WiredBootstrapMesh: intra-switch pre-direct recv failed";
+                return false;
+            }
+        }
+
+        if (local_direct_up && peer_fds_[dp] < 0) {
+            const uint32_t dr_wait_ms = std::min<uint32_t>(timeout_ms, 4000u);
+            const auto dr_deadline =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(dr_wait_ms);
+            while (peer_fds_[dp] < 0 && std::chrono::steady_clock::now() < dr_deadline) {
+                accept_pending();
+                if (peer_fds_[dp] >= 0) break;
+                if (my_rank < dp) {
+                    const int dfd = try_nonblocking_dial_with_hello(
+                        target_ip_for_neighbor(dp),
+                        port_for_rank(dp),
+                        my_rank,
+                        dp,
+                        topo.world_size);
+                    if (dfd >= 0) {
+                        peer_fds_[dp] = dfd;
+                        break;
+                    }
+                }
+                AdaptiveIdleNapController::sleep_us(5000u);
+            }
+        }
+        close_listeners();
+
+        const uint8_t my_pair_ok = (peer_fds_[dp] >= 0) ? 1u : 0u;
+        uint8_t mask = static_cast<uint8_t>(my_pair_ok << my_pos);
+        for (uint32_t peer : sw_peers) {
+            if (!send_exact_fd(peer_fds_[peer], &my_pair_ok, 1u, 15000u)) {
+                close_all();
+                if (out_err) *out_err = "K2K8WiredBootstrapMesh: direct-mask switch send failed";
+                return false;
+            }
+        }
+        for (uint32_t peer : sw_peers) {
+            uint8_t p_ok = 0u;
+            if (!recv_exact_fd(peer_fds_[peer], &p_ok, 1u, 15000u)) {
+                close_all();
+                if (out_err) *out_err = "K2K8WiredBootstrapMesh: direct-mask switch recv failed";
+                return false;
+            }
+            const uint8_t p_pos = topo.entry(peer).island_pos;
+            if (p_ok != 0u) mask = static_cast<uint8_t>(mask | (1u << p_pos));
+        }
+
+        if (mask == 0u) {
+            close_all();
+            if (out_err) *out_err = "K2K8WiredBootstrapMesh: 0/8 cross-island direct links active";
+            return false;
+        }
+
+        if (peer_fds_[dp] >= 0) {
+            uint8_t peer_mask = 0u;
+            if (!send_exact_fd(peer_fds_[dp], &mask, 1u, 15000u) ||
+                !recv_exact_fd(peer_fds_[dp], &peer_mask, 1u, 15000u)) {
+                close_all();
+                if (out_err) *out_err = "K2K8WiredBootstrapMesh: cross-island mask exchange failed";
+                return false;
+            }
+            mask = static_cast<uint8_t>(mask & peer_mask);
+        }
+        /* Reconcile final intersected mask across local switch island */
+        uint8_t agreed_mask = mask;
+        for (uint32_t peer : sw_peers) {
+            if (!send_exact_fd(peer_fds_[peer], &mask, 1u, 15000u)) {
+                close_all();
+                return false;
+            }
+        }
+        for (uint32_t peer : sw_peers) {
+            uint8_t pm = 0u;
+            if (!recv_exact_fd(peer_fds_[peer], &pm, 1u, 15000u)) {
+                close_all();
+                return false;
+            }
+            agreed_mask = static_cast<uint8_t>(agreed_mask & pm);
+        }
+        if (agreed_mask == 0u) {
+            close_all();
+            if (out_err) *out_err = "K2K8WiredBootstrapMesh: cross-island agreed mask is zero";
+            return false;
+        }
+        if (((agreed_mask >> my_pos) & 1u) == 0u && peer_fds_[dp] >= 0) {
+            ::close(peer_fds_[dp]);
+            peer_fds_[dp] = -1;
+        }
+
+        for (uint32_t p = 0u; p < 16u; ++p) {
+            if (peer_fds_[p] >= 0) neighbors_.push_back(p);
+        }
+        active_direct_mask_    = agreed_mask;
+        out_active_direct_mask = agreed_mask;
+        initialized_           = true;
+        return true;
+    }
+
+    /* Loopback / small world_size (< 16) standard mesh path */
+    std::array<bool, 16> is_expected_neighbor{};
+    if (topo.world_size == 16u) {
+        const uint8_t my_grp = topo.entry(my_rank).island_group;
+        for (uint32_t p = 0u; p < 16u; ++p) {
+            if (p == my_rank) continue;
+            const bool is_dp = (p == topo.entry(my_rank).direct_peer_rank);
+            if (topo.entry(p).island_group == my_grp || (is_dp && local_direct_up)) {
+                is_expected_neighbor[p] = true;
+                neighbors_.push_back(p);
+            }
+        }
+    } else {
+        for (uint32_t p = 0u; p < topo.world_size; ++p) {
+            if (p != my_rank) {
+                is_expected_neighbor[p] = true;
+                neighbors_.push_back(p);
+            }
         }
     }
+
+    if (neighbors_.empty()) {
+        active_direct_mask_    = 0xFFu;
+        out_active_direct_mask = 0xFFu;
+        initialized_           = true;
+        return true;
+    }
+
+    const uint16_t my_port = port_for_rank(my_rank);
+    const int fd = create_bound_listener("127.0.0.1", my_port, out_err);
+    if (fd < 0) return false;
+    listen_fds.push_back(fd);
 
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     size_t connected_count = 0u;
 
     while (connected_count < neighbors_.size()) {
-        /* 1. Accept any pending incoming connections from higher/lower peers (we enforce r < peer dials) */
         for (int lfd : listen_fds) {
             while (true) {
                 struct sockaddr_in caddr{};
@@ -437,7 +658,6 @@ bool K2K8WiredBootstrapMesh::connect_8neighbor_mesh(
             }
         }
 
-        /* 2. Dial all higher-ranked neighbors (my_rank < peer) not yet connected */
         for (uint32_t peer : neighbors_) {
             if (my_rank < peer && peer_fds_[peer] < 0) {
                 const int dfd = try_nonblocking_dial_with_hello(
@@ -458,16 +678,135 @@ bool K2K8WiredBootstrapMesh::connect_8neighbor_mesh(
             close_listeners();
             close_all();
             if (out_err) {
-                *out_err = "K2K8WiredBootstrapMesh: timed out connecting 8-neighbor wired TCP mesh on rank " +
+                *out_err = "K2K8WiredBootstrapMesh: timed out connecting loopback mesh on rank " +
                            std::to_string(my_rank);
             }
             return false;
         }
-        AdaptiveIdleNapController::sleep_us(5000u); /* 5 ms skew retry interval */
+        AdaptiveIdleNapController::sleep_us(5000u);
     }
 
     close_listeners();
-    initialized_ = true;
+    uint8_t lb_mask = 0xFFu;
+    if (topo.world_size == 16u && !local_direct_up) {
+        lb_mask = static_cast<uint8_t>(~(1u << topo.entry(my_rank).island_pos));
+    }
+    active_direct_mask_    = lb_mask;
+    out_active_direct_mask = lb_mask;
+    initialized_           = true;
+    return true;
+#endif
+}
+
+bool K2K8WiredBootstrapMesh::allgather_16_fixed_blobs(
+    const void* local_blob,
+    void* out_all_16_blobs,
+    size_t blob_bytes,
+    std::string* out_err)
+{
+#if !defined(__linux__) && !defined(__APPLE__)
+    (void)local_blob; (void)out_all_16_blobs; (void)blob_bytes;
+    if (out_err) *out_err = "K2K8WiredBootstrapMesh: POSIX sockets unavailable";
+    return false;
+#else
+    if (!initialized_ || blob_bytes == 0u) {
+        if (out_err) *out_err = "K2K8WiredBootstrapMesh: mesh not connected";
+        return false;
+    }
+    uint8_t* dst = static_cast<uint8_t*>(out_all_16_blobs);
+    std::memset(dst, 0, S16_DEFAULT_WORLD_SIZE * blob_bytes);
+    std::memcpy(dst + my_rank_ * blob_bytes, local_blob, blob_bytes);
+
+    if (topo_.world_size < 16u) {
+        for (uint32_t peer : neighbors_) {
+            if (!send_exact_fd(peer_fds_[peer], local_blob, blob_bytes, 15000u)) {
+                if (out_err) *out_err = "K2K8WiredBootstrapMesh: blob send failed";
+                return false;
+            }
+        }
+        for (uint32_t peer : neighbors_) {
+            if (!recv_exact_fd(peer_fds_[peer], dst + peer * blob_bytes, blob_bytes, 15000u)) {
+                if (out_err) *out_err = "K2K8WiredBootstrapMesh: blob recv failed";
+                return false;
+            }
+        }
+        return true;
+    }
+
+    const uint8_t  my_grp = topo_.entry(my_rank_).island_group;
+    const uint8_t  my_pos = topo_.entry(my_rank_).island_pos;
+    const uint32_t dp     = topo_.entry(my_rank_).direct_peer_rank;
+
+    /* 1. Intra-switch AllGather across all 7 switch peers */
+    for (uint8_t pos = 0u; pos < 8u; ++pos) {
+        const uint32_t peer = topo_.rank_at(my_grp, pos);
+        if (peer == my_rank_) continue;
+        if (!send_exact_fd(peer_fds_[peer], local_blob, blob_bytes, 15000u)) {
+            if (out_err) *out_err = "K2K8WiredBootstrapMesh: switch allgather send failed";
+            return false;
+        }
+    }
+    for (uint8_t pos = 0u; pos < 8u; ++pos) {
+        const uint32_t peer = topo_.rank_at(my_grp, pos);
+        if (peer == my_rank_) continue;
+        if (!recv_exact_fd(peer_fds_[peer], dst + peer * blob_bytes, blob_bytes, 15000u)) {
+            if (out_err) *out_err = "K2K8WiredBootstrapMesh: switch allgather recv failed";
+            return false;
+        }
+    }
+
+    /* 2. Cross-island exchange on active direct links */
+    std::vector<uint8_t> local_island(8u * blob_bytes);
+    std::vector<uint8_t> remote_island(8u * blob_bytes);
+    for (uint8_t pos = 0u; pos < 8u; ++pos) {
+        std::memcpy(
+            local_island.data() + pos * blob_bytes,
+            dst + topo_.rank_at(my_grp, pos) * blob_bytes,
+            blob_bytes);
+    }
+
+    if (((active_direct_mask_ >> my_pos) & 1u) != 0u) {
+        if (peer_fds_[dp] < 0 ||
+            !send_exact_fd(peer_fds_[dp], local_island.data(), 8u * blob_bytes, 15000u) ||
+            !recv_exact_fd(peer_fds_[dp], remote_island.data(), 8u * blob_bytes, 15000u)) {
+            if (out_err) *out_err = "K2K8WiredBootstrapMesh: cross-island allgather exchange failed";
+            return false;
+        }
+    }
+
+    /* 3. Forward remote-island bundle over Switch TCP to any bypassed rank on this island */
+    uint8_t primary_pos = 0u;
+    while (primary_pos < 8u && ((active_direct_mask_ >> primary_pos) & 1u) == 0u) {
+        ++primary_pos;
+    }
+    if (primary_pos >= 8u) {
+        if (out_err) *out_err = "K2K8WiredBootstrapMesh: no active cross-island relay rank";
+        return false;
+    }
+    const uint32_t primary_rank = topo_.rank_at(my_grp, primary_pos);
+    if (my_pos == primary_pos) {
+        for (uint8_t pos = 0u; pos < 8u; ++pos) {
+            if (((active_direct_mask_ >> pos) & 1u) == 0u) {
+                const uint32_t dst_peer = topo_.rank_at(my_grp, pos);
+                if (!send_exact_fd(peer_fds_[dst_peer], remote_island.data(), 8u * blob_bytes, 15000u)) {
+                    if (out_err) *out_err = "K2K8WiredBootstrapMesh: relay allgather send failed";
+                    return false;
+                }
+            }
+        }
+    } else if (((active_direct_mask_ >> my_pos) & 1u) == 0u) {
+        if (!recv_exact_fd(peer_fds_[primary_rank], remote_island.data(), 8u * blob_bytes, 15000u)) {
+            if (out_err) *out_err = "K2K8WiredBootstrapMesh: relay allgather recv failed";
+            return false;
+        }
+    }
+
+    for (uint8_t pos = 0u; pos < 8u; ++pos) {
+        std::memcpy(
+            dst + topo_.rank_at(1u - my_grp, pos) * blob_bytes,
+            remote_island.data() + pos * blob_bytes,
+            blob_bytes);
+    }
     return true;
 #endif
 }
@@ -486,7 +825,6 @@ bool K2K8WiredBootstrapMesh::exchange_neighbor_qp_bundles(
         if (out_err) *out_err = "K2K8WiredBootstrapMesh: mesh not connected";
         return false;
     }
-    /* Send to all 8 neighbors first (112B fits inside kernel socket send buffer -> 0 deadlock) */
     for (uint32_t peer : neighbors_) {
         if (!send_exact_fd(peer_fds_[peer], &outgoing_by_peer[peer], sizeof(RoceNeighborWireBundle), 15000u)) {
             if (out_err) *out_err = "K2K8WiredBootstrapMesh: failed sending QP bundle to peer " + std::to_string(peer);
@@ -515,102 +853,30 @@ bool K2K8WiredBootstrapMesh::allgather_startup_agreements_2hop(
     StartupAgreement out_all_peers[S16_DEFAULT_WORLD_SIZE],
     std::string* out_err)
 {
-#if !defined(__linux__) && !defined(__APPLE__)
-    (void)local_agree; (void)out_all_peers;
-    if (out_err) *out_err = "K2K8WiredBootstrapMesh: POSIX sockets unavailable";
-    return false;
-#else
-    if (!initialized_) {
-        if (out_err) *out_err = "K2K8WiredBootstrapMesh: mesh not connected";
+    if (!allgather_16_fixed_blobs(&local_agree, out_all_peers, sizeof(StartupAgreement), out_err)) {
         return false;
     }
-    for (uint32_t r = 0u; r < S16_DEFAULT_WORLD_SIZE; ++r) {
-        out_all_peers[r] = StartupAgreement{};
-    }
-    out_all_peers[my_rank_] = local_agree;
-
-    if (topo_.world_size == 16u) {
-        /* Hop 1: Exchange with 1:1 cross-island direct partner */
-        const uint32_t dp = topo_.entry(my_rank_).direct_peer_rank;
-        if (!send_exact_fd(peer_fds_[dp], &local_agree, sizeof(StartupAgreement), 15000u) ||
-            !recv_exact_fd(peer_fds_[dp], &out_all_peers[dp], sizeof(StartupAgreement), 15000u)) {
-            if (out_err) *out_err = "K2K8WiredBootstrapMesh: Hop-1 direct StartupAgreement exchange failed";
-            return false;
-        }
-
-        /* Hop 2: Exchange 2-rank bundle across all 7 intra-switch peers */
-        const TwoEntryAgreementPacket pkt{my_rank_, dp, local_agree, out_all_peers[dp]};
-        const uint8_t my_grp = topo_.entry(my_rank_).island_group;
-        for (uint8_t pos = 0u; pos < 8u; ++pos) {
-            const uint32_t peer = topo_.rank_at(my_grp, pos);
-            if (peer == my_rank_) continue;
-            if (!send_exact_fd(peer_fds_[peer], &pkt, sizeof(pkt), 15000u)) {
-                if (out_err) *out_err = "K2K8WiredBootstrapMesh: Hop-2 switch StartupAgreement send failed";
-                return false;
-            }
-        }
-        for (uint8_t pos = 0u; pos < 8u; ++pos) {
-            const uint32_t peer = topo_.rank_at(my_grp, pos);
-            if (peer == my_rank_) continue;
-            TwoEntryAgreementPacket rx_pkt{};
-            if (!recv_exact_fd(peer_fds_[peer], &rx_pkt, sizeof(rx_pkt), 15000u) ||
-                rx_pkt.rank_a >= 16u || rx_pkt.rank_b >= 16u) {
-                if (out_err) *out_err = "K2K8WiredBootstrapMesh: Hop-2 switch StartupAgreement recv failed";
-                return false;
-            }
-            out_all_peers[rx_pkt.rank_a] = rx_pkt.agree_a;
-            out_all_peers[rx_pkt.rank_b] = rx_pkt.agree_b;
-        }
-    } else {
-        for (uint32_t peer : neighbors_) {
-            if (!send_exact_fd(peer_fds_[peer], &local_agree, sizeof(StartupAgreement), 15000u)) {
-                if (out_err) *out_err = "K2K8WiredBootstrapMesh: StartupAgreement send failed";
-                return false;
-            }
-        }
-        for (uint32_t peer : neighbors_) {
-            if (!recv_exact_fd(peer_fds_[peer], &out_all_peers[peer], sizeof(StartupAgreement), 15000u)) {
-                if (out_err) *out_err = "K2K8WiredBootstrapMesh: StartupAgreement recv failed";
-                return false;
-            }
-        }
-    }
-
     for (uint32_t r = 1u; r < topo_.world_size; ++r) {
         if (!verify_startup_agreement(out_all_peers[0], out_all_peers[r], r, out_err)) {
             return false;
         }
     }
     return true;
-#endif
 }
 
 bool K2K8WiredBootstrapMesh::barrier_2hop(std::string* out_err) {
-#if !defined(__linux__) && !defined(__APPLE__)
-    if (out_err) *out_err = "K2K8WiredBootstrapMesh: POSIX sockets unavailable";
-    return false;
-#else
-    if (!initialized_) {
-        if (out_err) *out_err = "K2K8WiredBootstrapMesh: mesh not connected";
+    const uint32_t my_tok = kBootstrapWireMagic ^ my_rank_;
+    uint32_t all_toks[S16_DEFAULT_WORLD_SIZE]{};
+    if (!allgather_16_fixed_blobs(&my_tok, all_toks, sizeof(uint32_t), out_err)) {
         return false;
     }
-    const uint32_t token = kBootstrapWireMagic ^ my_rank_;
-    for (uint32_t peer : neighbors_) {
-        if (!send_exact_fd(peer_fds_[peer], &token, sizeof(token), 15000u)) {
-            if (out_err) *out_err = "K2K8WiredBootstrapMesh: barrier send failed";
-            return false;
-        }
-    }
-    for (uint32_t peer : neighbors_) {
-        uint32_t rx_tok = 0u;
-        if (!recv_exact_fd(peer_fds_[peer], &rx_tok, sizeof(rx_tok), 15000u) ||
-            rx_tok != (kBootstrapWireMagic ^ peer)) {
-            if (out_err) *out_err = "K2K8WiredBootstrapMesh: barrier recv failed";
+    for (uint32_t r = 0u; r < topo_.world_size; ++r) {
+        if (all_toks[r] != (kBootstrapWireMagic ^ r)) {
+            if (out_err) *out_err = "K2K8WiredBootstrapMesh: barrier token mismatch";
             return false;
         }
     }
     return true;
-#endif
 }
 
 /* ============================================================================
@@ -736,6 +1002,27 @@ bool transition_rc_qp_to_rts(
     return true;
 }
 
+bool is_rank_in_bypass_env(uint32_t rank) noexcept {
+    const char* env = std::getenv("S16_BYPASS_DIRECT_RANKS");
+    if (!env || env[0] == '\0') return false;
+    const char* p = env;
+    while (*p != '\0') {
+        while (*p == ',' || *p == ' ' || *p == '\t') ++p;
+        if (*p == '\0') break;
+        char* end = nullptr;
+        const long v = std::strtol(p, &end, 10);
+        if (end != p && v >= 0L && static_cast<uint32_t>(v) == rank) {
+            return true;
+        }
+        if (end == p) {
+            while (*p != '\0' && *p != ',') ++p;
+        } else {
+            p = end;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 class IbverbsK2K8Fabric final : public K2K8BaseFabric {
@@ -780,9 +1067,9 @@ public:
         const S16IbvMtu active_mtu = resolve_roce_path_mtu(topo_);
         const auto& my_entry = topo_.entry(my_rank_);
 
-        /* 1. Open all 4 role-indexed ConnectX-7 HCAs (sw_r0, sw_r1, dr_r0, dr_r1),
-         *    verify IBV_PORT_ACTIVE & RoCEv2 GID 3, and register Direct-MR slab. */
-        for (uint32_t rl = 0u; rl < kMaxHcaRails; ++rl) {
+        /* 1. Open both Switch ConnectX-7 HCAs (mandatory on all 16 ranks),
+         *    and opportunistically probe Direct DAC ConnectX-7 HCAs (`dr_r0, dr_r1`). */
+        for (uint32_t rl = 0u; rl < 2u; ++rl) {
             const auto role = static_cast<S16HcaRole>(rl);
             const S16HcaEndpoint& ep = my_entry.hca(role);
 
@@ -796,12 +1083,13 @@ public:
                 shutdown();
                 return false;
             }
+            hca_active_[rl] = true;
 
             ibv_port_attr port_attr{};
             if (ibv_query_port(hcas_[rl].ctx(), ep.ib_port_num, &port_attr) != 0 ||
                 port_attr.state != IBV_PORT_ACTIVE) {
                 if (out_err) {
-                    *out_err = std::string("IbverbsK2K8Fabric: HCA ") + ep.hca_name +
+                    *out_err = std::string("IbverbsK2K8Fabric: Switch HCA ") + ep.hca_name +
                                " port is not IBV_PORT_ACTIVE on " + my_entry.logical_name;
                 }
                 shutdown();
@@ -822,12 +1110,147 @@ public:
             }
         }
 
+        bool local_direct_up = !is_rank_in_bypass_env(my_rank_);
+        if (local_direct_up) {
+            std::string dr_err;
+            for (uint32_t rl = 2u; rl < kMaxHcaRails; ++rl) {
+                const auto role = static_cast<S16HcaRole>(rl);
+                const S16HcaEndpoint& ep = my_entry.hca(role);
+                if (!hcas_[rl].init_hca_and_direct_mr(
+                        ep.hca_name,
+                        slab_base_,
+                        layout_.total_slab_bytes,
+                        kRoceDefaultCqEntries,
+                        allow_td,
+                        &dr_err)) {
+                    local_direct_up = false;
+                    break;
+                }
+                hca_active_[rl] = true;
+                ibv_port_attr port_attr{};
+                if (ibv_query_port(hcas_[rl].ctx(), ep.ib_port_num, &port_attr) != 0 ||
+                    port_attr.state != IBV_PORT_ACTIVE ||
+                    !verify_sysfs_roce_v2_gid(ep.hca_name, ep.ib_port_num, topo_.gid_index, &dr_err) ||
+                    ibv_query_gid(hcas_[rl].ctx(), ep.ib_port_num, topo_.gid_index, &local_gids_[rl]) != 0) {
+                    local_direct_up = false;
+                    break;
+                }
+                local_lids_[rl] = port_attr.lid;
+            }
+            if (!local_direct_up) {
+                for (uint32_t rl = kMaxHcaRails; rl > 2u; --rl) {
+                    if (hca_active_[rl - 1u]) {
+                        hcas_[rl - 1u].teardown_reverse_order();
+                        hca_active_[rl - 1u] = false;
+                    }
+                }
+                std::fprintf(
+                    stderr,
+                    "[fabric] rank=%u (%s) direct DAC carrier down (%s); routing cross-island traffic via 3-hop 200GbE Switch+Direct relay\n",
+                    my_rank_,
+                    my_entry.logical_name,
+                    dr_err.empty() ? "PORT_DOWN" : dr_err.c_str());
+            }
+        }
+
+        /* 2. Connect skew-tolerant wired TCP bootstrap mesh & agree on active 8-bit direct mask */
+        if (!bootstrap_mesh_.connect_mesh_with_direct_state(
+                topo_,
+                my_rank_,
+                local_direct_up,
+                active_direct_mask_,
+                kBootstrapSkewTimeoutSecs * 1000u,
+                false,
+                0u,
+                out_err)) {
+            shutdown();
+            return false;
+        }
+
+        const uint8_t my_grp = my_entry.island_group;
+        const uint8_t my_pos = my_entry.island_pos;
+        const bool my_direct_active = (((active_direct_mask_ >> my_pos) & 1u) != 0u);
+        if (!my_direct_active) {
+            for (uint32_t rl = kMaxHcaRails; rl > 2u; --rl) {
+                if (hca_active_[rl - 1u]) {
+                    hcas_[rl - 1u].teardown_reverse_order();
+                    hca_active_[rl - 1u] = false;
+                }
+            }
+        }
+
         local_mr_info_.rkey_sw[0] = hcas_[0].rkey();
         local_mr_info_.rkey_sw[1] = hcas_[1].rkey();
-        local_mr_info_.rkey_dr[0] = hcas_[2].rkey();
-        local_mr_info_.rkey_dr[1] = hcas_[3].rkey();
+        local_mr_info_.rkey_dr[0] = my_direct_active ? hcas_[2].rkey() : 0u;
+        local_mr_info_.rkey_dr[1] = my_direct_active ? hcas_[3].rkey() : 0u;
 
-        /* 2. Create 16 RC Extended QPs (7 switch peers x 2 rails + 1 direct partner x 2 rails) */
+        if (!bootstrap_mesh_.allgather_16_fixed_blobs(
+                &local_mr_info_, peer_mrs_.data(), sizeof(DirectSlabMrInfo), out_err)) {
+            shutdown();
+            return false;
+        }
+        for (uint32_t peer = 0u; peer < 16u; ++peer) {
+            if (peer_mrs_[peer].layout_checksum != local_mr_info_.layout_checksum ||
+                peer_mrs_[peer].slab_bytes != local_mr_info_.slab_bytes) {
+                if (out_err) {
+                    *out_err = "IbverbsK2K8Fabric: DirectSlabMrInfo layout mismatch with peer " +
+                               std::to_string(peer);
+                }
+                shutdown();
+                return false;
+            }
+        }
+
+        /* 3. Compute deterministic 1-to-1 relay sibling assignment when < 8 direct cables are UP */
+        relay_ctrl_ = reinterpret_cast<DirectRelayControl*>(slab_base_ + layout_.relay_ctrl_offset);
+        std::memset(relay_ctrl_, 0, sizeof(DirectRelayControl));
+
+        if (active_direct_mask_ != 0xFFu) {
+            std::array<int, 8> relay_for_bypassed;
+            relay_for_bypassed.fill(-1);
+            std::array<int, 8> bypassed_for_relay;
+            bypassed_for_relay.fill(-1);
+
+            for (uint32_t p = 0u; p < 8u; ++p) {
+                if (((active_direct_mask_ >> p) & 1u) == 0u) {
+                    const uint32_t sib = p ^ 1u;
+                    if (((active_direct_mask_ >> sib) & 1u) != 0u && bypassed_for_relay[sib] < 0) {
+                        relay_for_bypassed[p]   = static_cast<int>(sib);
+                        bypassed_for_relay[sib] = static_cast<int>(p);
+                    }
+                }
+            }
+            for (uint32_t p = 0u; p < 8u; ++p) {
+                if (((active_direct_mask_ >> p) & 1u) == 0u && relay_for_bypassed[p] < 0) {
+                    for (uint32_t q = 0u; q < 8u; ++q) {
+                        if (((active_direct_mask_ >> q) & 1u) != 0u && bypassed_for_relay[q] < 0) {
+                            relay_for_bypassed[p]   = static_cast<int>(q);
+                            bypassed_for_relay[q]   = static_cast<int>(p);
+                            break;
+                        }
+                    }
+                    if (relay_for_bypassed[p] < 0) {
+                        if (out_err) {
+                            *out_err = "IbverbsK2K8Fabric: fewer than 4/8 cross-island direct links active";
+                        }
+                        shutdown();
+                        return false;
+                    }
+                }
+            }
+
+            if (!my_direct_active) {
+                my_direct_bypassed_ = true;
+                my_relay_sib_rank_ =
+                    topo_.rank_at(my_grp, static_cast<uint8_t>(relay_for_bypassed[my_pos]));
+            } else if (bypassed_for_relay[my_pos] >= 0) {
+                serving_bypassed_sib_ = true;
+                bypassed_sib_rank_ =
+                    topo_.rank_at(my_grp, static_cast<uint8_t>(bypassed_for_relay[my_pos]));
+            }
+        }
+
+        /* 4. Create RC Extended QPs for all active connected neighbors */
         RoceQpInitConfig qp_cfg{};
         qp_cfg.preferred_inline = 288u;
         qp_cfg.min_inline       = 64u;
@@ -835,10 +1258,8 @@ public:
 
         RoceNeighborWireBundle outgoing[S16_DEFAULT_WORLD_SIZE]{};
         for (uint32_t peer = 0u; peer < 16u; ++peer) {
-            if (peer == my_rank_) continue;
-            const bool same_island = (topo_.entry(peer).island_group == my_entry.island_group);
-            const bool is_direct   = (peer == my_entry.direct_peer_rank);
-            if (!same_island && !is_direct) continue;
+            if (!bootstrap_mesh_.is_connected_neighbor(peer)) continue;
+            const bool same_island = (topo_.entry(peer).island_group == my_grp);
 
             outgoing[peer].magic      = kBootstrapWireMagic;
             outgoing[peer].src_rank   = my_rank_;
@@ -871,21 +1292,9 @@ public:
 
         min_inline_bytes_ = 288u;
         for (uint32_t rl = 0u; rl < kMaxHcaRails; ++rl) {
-            if (hcas_[rl].stats().probed_inline_bytes > 0u) {
+            if (hca_active_[rl] && hcas_[rl].stats().probed_inline_bytes > 0u) {
                 min_inline_bytes_ = std::min(min_inline_bytes_, hcas_[rl].stats().probed_inline_bytes);
             }
-        }
-
-        /* 3. Connect skew-tolerant (180s) 8-neighbor wired TCP bootstrap mesh */
-        if (!bootstrap_mesh_.connect_8neighbor_mesh(
-                topo_,
-                my_rank_,
-                kBootstrapSkewTimeoutSecs * 1000u,
-                false,
-                0u,
-                out_err)) {
-            shutdown();
-            return false;
         }
 
         RoceNeighborWireBundle incoming[S16_DEFAULT_WORLD_SIZE]{};
@@ -894,23 +1303,11 @@ public:
             return false;
         }
 
-        /* 4. Verify peer Direct-MR layout checksums & transition all 16 QPs RESET->INIT->RTR->RTS */
+        /* 5. Transition all active neighbor QPs RESET->INIT->RTR->RTS */
         const ibv_mtu mtu_enum = to_ibv_mtu_enum(active_mtu);
         for (uint32_t peer = 0u; peer < 16u; ++peer) {
             if (!bootstrap_mesh_.is_connected_neighbor(peer)) continue;
-            const DirectSlabMrInfo& pmr = incoming[peer].mr_info;
-            if (pmr.layout_checksum != local_mr_info_.layout_checksum ||
-                pmr.slab_bytes != local_mr_info_.slab_bytes) {
-                if (out_err) {
-                    *out_err = "IbverbsK2K8Fabric: DirectSlabMrInfo layout mismatch with peer " +
-                               std::to_string(peer);
-                }
-                shutdown();
-                return false;
-            }
-            peer_mrs_[peer] = pmr;
-
-            const bool same_island = (topo_.entry(peer).island_group == my_entry.island_group);
+            const bool same_island = (topo_.entry(peer).island_group == my_grp);
             for (uint32_t sub = 0u; sub < 2u; ++sub) {
                 const uint32_t rl = same_island ? sub : (2u + sub);
                 const uint32_t slot_idx = peer_qp_slot_[peer][rl];
@@ -956,11 +1353,12 @@ public:
         stop_proxy_thread();
         bootstrap_mesh_.close_all();
 
-        /* 2. Strict reverse-order mlx5 teardown across all 4 HCAs:
+        /* 2. Strict reverse-order mlx5 teardown across all active HCAs:
          *    qp -> mr -> cq -> parent_pd -> td -> base_pd -> ctx */
         for (size_t i = kMaxHcaRails; i > 0u; --i) {
             std::lock_guard<std::mutex> lk(rail_mu_[i - 1u]);
             hcas_[i - 1u].teardown_reverse_order();
+            hca_active_[i - 1u] = false;
         }
         for (auto& row : peer_qp_slot_) {
             row.fill(kInvalidQpSlot);
@@ -968,6 +1366,19 @@ public:
         for (auto& row : qp_post_cnt_) {
             row.fill(0u);
         }
+        active_direct_mask_   = 0xFFu;
+        my_direct_bypassed_   = false;
+        my_relay_sib_rank_    = 0u;
+        serving_bypassed_sib_ = false;
+        bypassed_sib_rank_    = 0u;
+        relay_ctrl_           = nullptr;
+        hop1_next_tx_seq_     = 0ULL;
+        hop2_next_tx_seq_     = 0ULL;
+        hop3_next_tx_seq_     = 0ULL;
+        next_sw_rx_seq_.store(1ULL, std::memory_order_relaxed);
+        next_dr_rx_seq_.store(1ULL, std::memory_order_relaxed);
+        hop3_slot_inflight_.fill(false);
+        hop3_slot_rail_.fill(0u);
         base_ready_.store(false, std::memory_order_release);
     }
 
@@ -980,19 +1391,22 @@ public:
     }
 
 protected:
-    bool transport_post_write_with_flag(
+    bool post_raw_qp_write(
         uint32_t dst_rank,
-        S16HcaRole rail,
+        uint32_t rl,
         size_t local_data_off,
         size_t remote_data_off,
         size_t data_bytes,
         size_t remote_flag_off,
         uint64_t flag_seq_val,
-        bool count_payload_traffic,
-        std::string* out_err) override
+        bool force_signal,
+        std::string* out_err) noexcept
     {
-        const uint32_t rl = static_cast<uint32_t>(rail);
-        if (dst_rank >= 16u || rl >= kMaxHcaRails) return false;
+        const auto rail = static_cast<S16HcaRole>(rl);
+        if (dst_rank >= 16u || rl >= kMaxHcaRails || !hca_active_[rl]) {
+            if (out_err) *out_err = "IbverbsK2K8Fabric: inactive HCA rail";
+            return false;
+        }
         const uint32_t qp_idx = peer_qp_slot_[dst_rank][rl];
         if (qp_idx == kInvalidQpSlot) {
             if (out_err) *out_err = "IbverbsK2K8Fabric: no active QP for target peer/rail";
@@ -1017,9 +1431,8 @@ protected:
         bool ok = false;
         {
             std::lock_guard<std::mutex> lk(rail_mu_[rl]);
-            /* Signal every 8th post per QP (<= 16 SQ WQEs per signal vs 128-entry SQ depth),
-             * cutting ConnectX-7 CQE PCIe DMA & CQ polling overhead by 8x. */
-            req.signal_flag = ((++qp_post_cnt_[dst_rank][rl] & 7u) == 0u);
+            const uint32_t cnt = ++qp_post_cnt_[dst_rank][rl];
+            req.signal_flag = force_signal || ((cnt & 7u) == 0u);
             if (hcas_[rl].pending_signaled_sends() >= 4u) {
                 if (hcas_[rl].poll_send_cq(16u, &vendor_err) < 0) {
                     latch_fault(RingFaultStatus::kIbvWcError, dst_rank, rail, flag_seq_val, vendor_err);
@@ -1033,15 +1446,289 @@ protected:
             if (out_err) *out_err = "IbverbsK2K8Fabric: post_chained_write_with_flag failed";
             return false;
         }
+        return true;
+    }
+
+    bool drain_rail_send_cq(uint32_t rl) noexcept {
+        if (rl >= kMaxHcaRails || !hca_active_[rl]) return true;
+        uint64_t timeout_ns = __atomic_load_n(&ring_ctrl_->fault.timeout_ns, __ATOMIC_RELAXED);
+        if (timeout_ns == 0ULL) timeout_ns = kDefaultRingTimeoutNs;
+        const uint64_t start_ns = s16_steady_now_ns();
+        while (true) {
+            uint32_t vendor_err = 0u;
+            uint32_t pending = 0u;
+            int n = 0;
+            {
+                std::lock_guard<std::mutex> lk(rail_mu_[rl]);
+                pending = hcas_[rl].pending_signaled_sends();
+                if (pending == 0u) return true;
+                n = hcas_[rl].poll_send_cq(16u, &vendor_err);
+                pending = hcas_[rl].pending_signaled_sends();
+            }
+            if (n < 0) {
+                latch_fault(RingFaultStatus::kIbvWcError, my_rank_, static_cast<S16HcaRole>(rl), 0ULL, vendor_err);
+                return false;
+            }
+            if (pending == 0u) return true;
+            if (shutdown_flag_.load(std::memory_order_acquire) || check_fault_latched()) return false;
+            if (s16_steady_now_ns() - start_ns >= timeout_ns) {
+                latch_fault(RingFaultStatus::kTimeout, my_rank_, static_cast<S16HcaRole>(rl), 0ULL);
+                return false;
+            }
+            s16_cpu_spin_pause();
+        }
+    }
+
+    bool transport_post_write_with_flag(
+        uint32_t dst_rank,
+        S16HcaRole rail,
+        size_t local_data_off,
+        size_t remote_data_off,
+        size_t data_bytes,
+        size_t remote_flag_off,
+        uint64_t flag_seq_val,
+        bool count_payload_traffic,
+        std::string* out_err) override
+    {
+        const uint32_t rl = static_cast<uint32_t>(rail);
+        if (dst_rank >= 16u || rl >= kMaxHcaRails) return false;
+
+        if (rl >= 2u && my_direct_bypassed_) {
+            if (sizeof(DirectRelayHeader) + data_bytes > layout_.relay_slot_stride) {
+                if (out_err) *out_err = "IbverbsK2K8Fabric: relay payload exceeds relay_slot_stride";
+                return false;
+            }
+            std::lock_guard<std::mutex> rlk(relay_tx_mu_);
+            const uint64_t h1_seq = ++hop1_next_tx_seq_;
+            const uint32_t slot   = static_cast<uint32_t>((h1_seq - 1ULL) % DirectRelayConfig::kRingSlots);
+
+            uint64_t timeout_ns = __atomic_load_n(&ring_ctrl_->fault.timeout_ns, __ATOMIC_RELAXED);
+            if (timeout_ns == 0ULL) timeout_ns = kDefaultRingTimeoutNs;
+            const uint64_t start_ns = s16_steady_now_ns();
+            uint32_t spins = 0u;
+            while ((h1_seq - __atomic_load_n(&relay_ctrl_->sw_hop1_acked_seq.seq, __ATOMIC_ACQUIRE)) >
+                   DirectRelayConfig::kRingSlots) {
+                if (shutdown_flag_.load(std::memory_order_acquire) || check_fault_latched()) return false;
+                if ((++spins & 1023u) == 0u) {
+                    uint32_t reaped = 0u;
+                    if (!transport_poll_completions(reaped, out_err)) return false;
+                    if (s16_steady_now_ns() - start_ns >= timeout_ns) {
+                        latch_fault(RingFaultStatus::kTimeout, my_relay_sib_rank_, rail, h1_seq);
+                        return false;
+                    }
+                }
+                s16_cpu_spin_pause();
+            }
+
+            const size_t local_b0_off  = layout_.relay_bank_slot_offset(0u, slot);
+            const size_t remote_b1_off = layout_.relay_bank_slot_offset(1u, slot);
+            const size_t remote_f_off  = static_cast<size_t>(
+                reinterpret_cast<const uint8_t*>(&relay_ctrl_->rx_from_sw_ready[slot].seq) - slab_base_);
+
+            DirectRelayHeader hdr{};
+            hdr.remote_data_off = remote_data_off;
+            hdr.data_bytes      = data_bytes;
+            hdr.remote_flag_off = remote_flag_off;
+            hdr.flag_seq_val    = flag_seq_val;
+            hdr.dst_final_rank  = dst_rank;
+            hdr.rail_sub        = rl - 2u;
+            hdr.relay_seq       = h1_seq;
+
+            std::memcpy(slab_base_ + local_b0_off, &hdr, sizeof(hdr));
+            if (data_bytes > 0u) {
+                std::memcpy(slab_base_ + local_b0_off + sizeof(hdr), slab_base_ + local_data_off, data_bytes);
+            }
+            s16_host_osh_barrier();
+
+            if (!post_raw_qp_write(
+                    my_relay_sib_rank_,
+                    rl - 2u,
+                    local_b0_off,
+                    remote_b1_off,
+                    sizeof(hdr) + data_bytes,
+                    remote_f_off,
+                    h1_seq,
+                    true,
+                    out_err)) {
+                return false;
+            }
+            if (count_payload_traffic && data_bytes > 0u) {
+                note_tx_accounting(rail, data_bytes);
+            }
+            return true;
+        }
+
+        if (!post_raw_qp_write(
+                dst_rank,
+                rl,
+                local_data_off,
+                remote_data_off,
+                data_bytes,
+                remote_flag_off,
+                flag_seq_val,
+                false,
+                out_err)) {
+            return false;
+        }
         if (count_payload_traffic && data_bytes > 0u) {
             note_tx_accounting(rail, data_bytes);
         }
         return true;
     }
 
+    bool transport_pump_relay() noexcept override {
+        if (!serving_bypassed_sib_ || !relay_ctrl_ || check_fault_latched()) {
+            return false;
+        }
+        const uint64_t peek_sw = next_sw_rx_seq_.load(std::memory_order_acquire);
+        const uint32_t peek_sw_slot =
+            static_cast<uint32_t>((peek_sw - 1ULL) % DirectRelayConfig::kRingSlots);
+        const uint64_t peek_dr = next_dr_rx_seq_.load(std::memory_order_acquire);
+        const uint32_t peek_dr_slot =
+            static_cast<uint32_t>((peek_dr - 1ULL) % DirectRelayConfig::kRingSlots);
+
+        if (__atomic_load_n(&relay_ctrl_->rx_from_sw_ready[peek_sw_slot].seq, __ATOMIC_ACQUIRE) != peek_sw &&
+            __atomic_load_n(&relay_ctrl_->rx_from_dr_ready[peek_dr_slot].seq, __ATOMIC_ACQUIRE) != peek_dr) {
+            return false;
+        }
+
+        std::unique_lock<std::mutex> lk(relay_pump_mu_, std::try_to_lock);
+        if (!lk.owns_lock()) return false;
+
+        bool did_work = false;
+        const uint32_t dp = topo_.entry(my_rank_).direct_peer_rank;
+
+        /* Hop 2: Switch RX (Bank 1) -> Direct TX (Bank 2) -> Direct Partner Bank 3 */
+        uint64_t latest_sw_ack = 0ULL;
+        while (true) {
+            const uint64_t sw_seq = next_sw_rx_seq_.load(std::memory_order_relaxed);
+            const uint32_t sslot  = static_cast<uint32_t>((sw_seq - 1ULL) % DirectRelayConfig::kRingSlots);
+            if (__atomic_load_n(&relay_ctrl_->rx_from_sw_ready[sslot].seq, __ATOMIC_ACQUIRE) != sw_seq) {
+                break;
+            }
+            const uint64_t next_h2 = hop2_next_tx_seq_ + 1ULL;
+            if ((next_h2 - __atomic_load_n(&relay_ctrl_->dr_hop2_acked_seq.seq, __ATOMIC_ACQUIRE)) >
+                DirectRelayConfig::kRingSlots) {
+                break;
+            }
+            s16_host_osh_barrier();
+
+            const size_t src_b1_off = layout_.relay_bank_slot_offset(1u, sslot);
+            DirectRelayHeader hdr{};
+            std::memcpy(&hdr, slab_base_ + src_b1_off, sizeof(hdr));
+            const size_t frame_bytes = sizeof(DirectRelayHeader) + static_cast<size_t>(hdr.data_bytes);
+            if (hdr.rail_sub >= 2u || frame_bytes > layout_.relay_slot_stride) {
+                latch_fault(RingFaultStatus::kIbvWcError, bypassed_sib_rank_, S16HcaRole::kSwitchRail0, sw_seq);
+                return did_work;
+            }
+
+            const uint64_t h2_seq      = ++hop2_next_tx_seq_;
+            const uint32_t dslot       = static_cast<uint32_t>((h2_seq - 1ULL) % DirectRelayConfig::kRingSlots);
+            const size_t dst_b2_off    = layout_.relay_bank_slot_offset(2u, dslot);
+            const size_t remote_b3_off = layout_.relay_bank_slot_offset(3u, dslot);
+            const size_t remote_f_off  = static_cast<size_t>(
+                reinterpret_cast<const uint8_t*>(&relay_ctrl_->rx_from_dr_ready[dslot].seq) - slab_base_);
+
+            std::memcpy(slab_base_ + dst_b2_off, slab_base_ + src_b1_off, frame_bytes);
+            __atomic_store_n(&relay_ctrl_->rx_from_sw_ready[sslot].seq, 0ULL, __ATOMIC_RELEASE);
+            next_sw_rx_seq_.store(sw_seq + 1ULL, std::memory_order_release);
+            latest_sw_ack = sw_seq;
+            s16_host_osh_barrier();
+
+            if (!post_raw_qp_write(
+                    dp,
+                    2u + hdr.rail_sub,
+                    dst_b2_off,
+                    remote_b3_off,
+                    frame_bytes,
+                    remote_f_off,
+                    h2_seq,
+                    true,
+                    nullptr)) {
+                return did_work;
+            }
+            did_work = true;
+        }
+        if (latest_sw_ack > 0ULL) {
+            const size_t ack_off = static_cast<size_t>(
+                reinterpret_cast<const uint8_t*>(&relay_ctrl_->sw_hop1_acked_seq.seq) - slab_base_);
+            (void)post_raw_qp_write(
+                bypassed_sib_rank_, 0u, layout_.control_offset, ack_off, 0u, ack_off, latest_sw_ack, true, nullptr);
+        }
+
+        /* Hop 3: Direct RX (Bank 3) -> Switch TX (Bank 4) -> Final Destination */
+        uint64_t latest_dr_ack = 0ULL;
+        while (true) {
+            const uint64_t dr_seq = next_dr_rx_seq_.load(std::memory_order_relaxed);
+            const uint32_t dslot  = static_cast<uint32_t>((dr_seq - 1ULL) % DirectRelayConfig::kRingSlots);
+            if (__atomic_load_n(&relay_ctrl_->rx_from_dr_ready[dslot].seq, __ATOMIC_ACQUIRE) != dr_seq) {
+                break;
+            }
+            s16_host_osh_barrier();
+
+            const size_t src_b3_off = layout_.relay_bank_slot_offset(3u, dslot);
+            DirectRelayHeader hdr{};
+            std::memcpy(&hdr, slab_base_ + src_b3_off, sizeof(hdr));
+            const size_t payload_bytes = static_cast<size_t>(hdr.data_bytes);
+            if (hdr.rail_sub >= 2u || hdr.dst_final_rank >= 16u ||
+                sizeof(DirectRelayHeader) + payload_bytes > layout_.relay_slot_stride) {
+                latch_fault(RingFaultStatus::kIbvWcError, dp, S16HcaRole::kDirectRail0, dr_seq);
+                return did_work;
+            }
+
+            const uint64_t h3_seq = ++hop3_next_tx_seq_;
+            const uint32_t hslot  = static_cast<uint32_t>((h3_seq - 1ULL) % DirectRelayConfig::kRingSlots);
+            if (hop3_slot_inflight_[hslot]) {
+                if (!drain_rail_send_cq(hop3_slot_rail_[hslot])) {
+                    return did_work;
+                }
+                hop3_slot_inflight_[hslot] = false;
+            }
+
+            const size_t dst_b4_off = layout_.relay_bank_slot_offset(4u, hslot);
+            if (payload_bytes > 0u) {
+                std::memcpy(
+                    slab_base_ + dst_b4_off,
+                    slab_base_ + src_b3_off + sizeof(DirectRelayHeader),
+                    payload_bytes);
+            }
+            __atomic_store_n(&relay_ctrl_->rx_from_dr_ready[dslot].seq, 0ULL, __ATOMIC_RELEASE);
+            next_dr_rx_seq_.store(dr_seq + 1ULL, std::memory_order_release);
+            latest_dr_ack = dr_seq;
+            s16_host_osh_barrier();
+
+            if (!post_raw_qp_write(
+                    hdr.dst_final_rank,
+                    hdr.rail_sub,
+                    (payload_bytes > 0u) ? dst_b4_off : layout_.control_offset,
+                    static_cast<size_t>(hdr.remote_data_off),
+                    payload_bytes,
+                    static_cast<size_t>(hdr.remote_flag_off),
+                    hdr.flag_seq_val,
+                    true,
+                    nullptr)) {
+                return did_work;
+            }
+            if (payload_bytes > min_inline_bytes_) {
+                hop3_slot_inflight_[hslot] = true;
+                hop3_slot_rail_[hslot]     = hdr.rail_sub;
+            }
+            did_work = true;
+        }
+        if (latest_dr_ack > 0ULL) {
+            const size_t ack_off = static_cast<size_t>(
+                reinterpret_cast<const uint8_t*>(&relay_ctrl_->dr_hop2_acked_seq.seq) - slab_base_);
+            (void)post_raw_qp_write(
+                dp, 2u, layout_.control_offset, ack_off, 0u, ack_off, latest_dr_ack, true, nullptr);
+        }
+
+        return did_work;
+    }
+
     bool transport_poll_completions(uint32_t& out_reaped, std::string* out_err) override {
         out_reaped = 0u;
         for (uint32_t rl = 0u; rl < kMaxHcaRails; ++rl) {
+            if (!hca_active_[rl]) continue;
             uint32_t vendor_err = 0u;
             int n = 0;
             {
@@ -1075,6 +1762,7 @@ private:
     static constexpr uint32_t kInvalidQpSlot = 0xFFFFFFFFu;
 
     std::array<RoceHcaDomainT<LibibverbsOps>, kMaxHcaRails>         hcas_{};
+    std::array<bool, kMaxHcaRails>                                  hca_active_{};
     std::array<std::mutex, kMaxHcaRails>                            rail_mu_{};
     std::array<ibv_gid, kMaxHcaRails>                               local_gids_{};
     std::array<uint16_t, kMaxHcaRails>                              local_lids_{};
@@ -1083,7 +1771,22 @@ private:
     std::array<std::array<uint32_t, kMaxHcaRails>, kMaxFabricPeers> local_psn_{};
     std::array<DirectSlabMrInfo, kMaxFabricPeers>                   peer_mrs_{};
     K2K8WiredBootstrapMesh                                          bootstrap_mesh_{};
-    uint32_t                                                        min_inline_bytes_ = 256u;
+    uint32_t                                                        min_inline_bytes_     = 256u;
+    uint8_t                                                         active_direct_mask_   = 0xFFu;
+    bool                                                            my_direct_bypassed_   = false;
+    uint32_t                                                        my_relay_sib_rank_    = 0u;
+    bool                                                            serving_bypassed_sib_ = false;
+    uint32_t                                                        bypassed_sib_rank_    = 0u;
+    DirectRelayControl*                                             relay_ctrl_           = nullptr;
+    std::mutex                                                      relay_tx_mu_{};
+    std::mutex                                                      relay_pump_mu_{};
+    uint64_t                                                        hop1_next_tx_seq_     = 0ULL;
+    uint64_t                                                        hop2_next_tx_seq_     = 0ULL;
+    uint64_t                                                        hop3_next_tx_seq_     = 0ULL;
+    std::atomic<uint64_t>                                           next_sw_rx_seq_{1ULL};
+    std::atomic<uint64_t>                                           next_dr_rx_seq_{1ULL};
+    std::array<bool, DirectRelayConfig::kRingSlots>                 hop3_slot_inflight_{};
+    std::array<uint32_t, DirectRelayConfig::kRingSlots>             hop3_slot_rail_{};
 };
 
 #else /* !S16_HAS_IBVERBS (macOS / host without libibverbs headers) */

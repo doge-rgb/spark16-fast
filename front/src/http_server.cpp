@@ -1542,7 +1542,7 @@ bool HttpServer::handle_post_chat_completions(
     const s16_status_t sub_st = submit_to_driver(
         req_id, std::move(encoded), sopts, std::move(grammar_schema_str), is_stream, stream);
     if (sub_st != S16_OK) {
-        const int http_code = (sub_st == S16_ERR_SLOT_FULL) ? 503 : 400;
+        const int http_code = (sub_st == S16_ERR_INVALID_ARG) ? 400 : 503;
         return send_json_error(
             client_fd, http_code, "engine_error",
             std::string("Engine rejected request: ") +
@@ -2047,7 +2047,7 @@ bool HttpServer::handle_post_responses(
     const s16_status_t sub_st = submit_to_driver(
         req_id, std::move(encoded), sopts, std::move(grammar_schema_str), is_stream, stream);
     if (sub_st != S16_OK) {
-        const int http_code = (sub_st == S16_ERR_SLOT_FULL) ? 503 : 400;
+        const int http_code = (sub_st == S16_ERR_INVALID_ARG) ? 400 : 503;
         return send_json_error(
             client_fd, http_code, "engine_error",
             std::string("Engine rejected request: ") +
@@ -2397,7 +2397,7 @@ bool HttpServer::handle_post_anthropic_messages(
     const s16_status_t sub_st = submit_to_driver(
         req_id, std::move(encoded), sopts, std::move(grammar_schema_str), is_stream, stream);
     if (sub_st != S16_OK) {
-        const int http_code = (sub_st == S16_ERR_SLOT_FULL) ? 503 : 400;
+        const int http_code = (sub_st == S16_ERR_INVALID_ARG) ? 400 : 503;
         return send_json_error(
             client_fd, http_code, "overloaded_error",
             std::string("Engine rejected request: ") +

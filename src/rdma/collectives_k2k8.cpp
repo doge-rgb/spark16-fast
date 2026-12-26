@@ -616,6 +616,9 @@ bool K2K8BaseFabric::wait_for_peer_rx_flag(
             s16_host_osh_barrier();
             return true;
         }
+        if (((spins + 1u) & 15u) == 0u) {
+            (void)transport_pump_relay();
+        }
         if ((++spins & check_mask) == 0u) {
             if (shutdown_flag_.load(std::memory_order_acquire)) {
                 latch_fault(RingFaultStatus::kShutdown, src_rank, rail, expected_seq);
@@ -677,6 +680,9 @@ bool K2K8BaseFabric::wait_for_tx_slot_credit(uint32_t slot_idx, uint32_t dst_ran
     while (__atomic_load_n(ack_ptr, __ATOMIC_ACQUIRE) < prev_seq) {
         if (max_observed_peer_seq_[dst_rank].load(std::memory_order_acquire) > prev_seq) {
             return true;
+        }
+        if (((spins + 1u) & 15u) == 0u) {
+            (void)transport_pump_relay();
         }
         if ((++spins & check_mask) == 0u) {
             if (shutdown_flag_.load(std::memory_order_acquire) || check_fault_latched()) {
@@ -861,9 +867,15 @@ void K2K8BaseFabric::stop_proxy_thread() noexcept {
 void K2K8BaseFabric::proxy_thread_loop() {
     (void)pin_current_thread_to_cpu(nap_cfg_.sw_proxy_cpu);
     AdaptiveIdleNapController nap(nap_cfg_, s16_steady_now_ns());
+    uint64_t last_seen_wire_seq = __atomic_load_n(&wire_op_seq_, __ATOMIC_RELAXED);
 
     while (!shutdown_flag_.load(std::memory_order_acquire)) {
-        bool did_work = false;
+        bool did_work = transport_pump_relay();
+        const uint64_t cur_wire_seq = __atomic_load_n(&wire_op_seq_, __ATOMIC_RELAXED);
+        if (cur_wire_seq != last_seen_wire_seq) {
+            last_seen_wire_seq = cur_wire_seq;
+            nap.note_activity(s16_steady_now_ns());
+        }
 
         /* 1. On Rank 3 (Island-B wired control relay), locklessly peek at the next
          *    incoming control ring slot or dirty ACK state before acquiring ctrl_mu_. */

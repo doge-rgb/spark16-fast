@@ -1024,6 +1024,24 @@ public:
         uint16_t loopback_port_base = 0u,
         std::string* out_err = nullptr);
 
+    bool connect_mesh_with_direct_state(
+        const S16ClusterTopology& topo,
+        uint32_t my_rank,
+        bool local_direct_up,
+        uint8_t& out_active_direct_mask,
+        uint32_t timeout_ms = kBootstrapSkewTimeoutSecs * 1000u,
+        bool use_loopback = false,
+        uint16_t loopback_port_base = 0u,
+        std::string* out_err = nullptr);
+
+    bool allgather_16_fixed_blobs(
+        const void* local_blob,
+        void* out_all_16_blobs,
+        size_t blob_bytes,
+        std::string* out_err = nullptr);
+
+    uint8_t active_direct_mask() const noexcept { return active_direct_mask_; }
+
     bool exchange_neighbor_qp_bundles(
         const RoceNeighborWireBundle outgoing_by_peer[S16_DEFAULT_WORLD_SIZE],
         RoceNeighborWireBundle out_incoming_by_peer[S16_DEFAULT_WORLD_SIZE],
@@ -1050,6 +1068,7 @@ private:
     std::array<int, 16>       peer_fds_{
         -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
     std::vector<uint32_t>     neighbors_;
+    uint8_t                   active_direct_mask_ = 0xFFu;
 };
 
 /* ============================================================================
@@ -1254,6 +1273,10 @@ protected:
         out_reaped = 0u;
         (void)out_err;
         return true;
+    }
+
+    virtual bool transport_pump_relay() noexcept {
+        return false;
     }
 
     virtual uint32_t transport_max_inline_bytes() const noexcept {

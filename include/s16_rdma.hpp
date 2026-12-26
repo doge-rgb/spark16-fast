@@ -128,6 +128,31 @@ struct RdmaCtrlCreditState {
     }
 };
 
+struct alignas(64) DirectRelayHeader {
+    uint64_t remote_data_off;
+    uint64_t data_bytes;
+    uint64_t remote_flag_off;
+    uint64_t flag_seq_val;
+    uint32_t dst_final_rank;
+    uint32_t rail_sub;
+    uint64_t relay_seq;
+    uint8_t  pad[16];
+};
+static_assert(sizeof(DirectRelayHeader) == 64u, "DirectRelayHeader must be 64B");
+
+struct DirectRelayConfig {
+    static constexpr uint32_t kRingSlots = 8u;
+    static constexpr uint32_t kNumBanks  = 5u; /* 0:hop1_tx, 1:rx_sw, 2:hop2_tx, 3:rx_dr, 4:hop3_tx */
+};
+
+struct alignas(64) DirectRelayControl {
+    GpuDirectSeqCell rx_from_sw_ready[DirectRelayConfig::kRingSlots];
+    GpuDirectSeqCell rx_from_dr_ready[DirectRelayConfig::kRingSlots];
+    GpuDirectSeqCell sw_hop1_acked_seq;
+    GpuDirectSeqCell dr_hop2_acked_seq;
+};
+static_assert((sizeof(DirectRelayControl) % 64u) == 0u, "DirectRelayControl must be 64B multiple");
+
 struct DirectSlabLayout {
     size_t control_offset;
     size_t control_bytes;
@@ -138,6 +163,10 @@ struct DirectSlabLayout {
     size_t rx_per_slot_bytes;
     size_t ctrl_ring_offset;
     size_t ctrl_ring_bytes;
+    size_t relay_ctrl_offset;
+    size_t relay_ctrl_bytes;
+    size_t relay_buf_offset;
+    size_t relay_slot_stride;
     size_t total_slab_bytes;
 
     static constexpr size_t align_up(size_t v, size_t a) noexcept {
@@ -165,9 +194,24 @@ struct DirectSlabLayout {
         L.ctrl_ring_offset  = L.rx_base_offset + rx_total;
         L.ctrl_ring_bytes   = RdmaCtrlRingConfig::kTotalRingBytes;
 
+        L.relay_ctrl_offset = align_up(L.ctrl_ring_offset + L.ctrl_ring_bytes, 4096u);
+        L.relay_ctrl_bytes  = align_up(sizeof(DirectRelayControl), 4096u);
+        L.relay_buf_offset  = L.relay_ctrl_offset + L.relay_ctrl_bytes;
+        L.relay_slot_stride = align_up(aligned_payload + sizeof(DirectRelayHeader), 4096u);
+        const size_t relay_total =
+            static_cast<size_t>(DirectRelayConfig::kNumBanks) *
+            static_cast<size_t>(DirectRelayConfig::kRingSlots) * L.relay_slot_stride;
+
         /* Align full slab to 2 MiB CUDA VMM HOST_NUMA granularity */
-        L.total_slab_bytes  = align_up(L.ctrl_ring_offset + L.ctrl_ring_bytes, 2097152u);
+        L.total_slab_bytes  = align_up(L.relay_buf_offset + relay_total, 2097152u);
         return L;
+    }
+
+    constexpr size_t relay_bank_slot_offset(uint32_t bank, uint32_t slot_idx) const noexcept {
+        return relay_buf_offset +
+               (static_cast<size_t>(bank) * DirectRelayConfig::kRingSlots +
+                static_cast<size_t>(slot_idx % DirectRelayConfig::kRingSlots)) *
+                   relay_slot_stride;
     }
 
     constexpr size_t tx_slot_offset(uint32_t slot_idx) const noexcept {
@@ -200,6 +244,8 @@ struct DirectSlabLayout {
         mix(rx_base_offset);
         mix(rx_per_peer_bytes);
         mix(ctrl_ring_offset);
+        mix(relay_ctrl_offset);
+        mix(relay_slot_stride);
         mix(total_slab_bytes);
         return h;
     }
