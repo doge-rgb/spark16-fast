@@ -695,25 +695,24 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
         self.assertEqual(SGLANG_BASELINES_NEWEST_FIRST[1].profile_id, "R6v4")
         self.assertEqual(SGLANG_BASELINES_NEWEST_FIRST[-1].profile_id, "PP=15")
 
-        # 2. Verify README.md & roofline-and-targets.md newest-first chronological ordering & required notes
+        # 2. Verify README.md (concise bilingual) & roofline-and-targets.md newest-first ordering & required notes
         readme_txt = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         parity_txt = (REPO_ROOT / "docs" / "parity-and-qualification.md").read_text(encoding="utf-8")
-        self.assertIn(PREDICTION_METHOD_LABEL, readme_txt)
+        roofline_txt = (REPO_ROOT / "docs" / "roofline-and-targets.md").read_text(encoding="utf-8")
         self.assertIn(PREDICTION_METHOD_LABEL, parity_txt)
-        self.assertIn("host-compiled & unit/E2E tested on ARM64", readme_txt)
         self.assertIn("host-compiled & unit/E2E tested on ARM64", parity_txt)
-        for txt in (readme_txt, parity_txt):
-            self.assertIn("CUDA 13.0.88", txt)
+        for txt in (readme_txt, parity_txt, roofline_txt):
+            self.assertIn("CUDA", txt)
+            self.assertIn("13.0.88", txt)
             self.assertIn("sm_121a", txt)
             self.assertNotIn("cubin uncompiled", txt)
-        self.assertIn("Lossless `BF16` Dense + `MXFP4` Routed", readme_txt)
-        self.assertIn("response-cache / non-comparable", readme_txt)
+        self.assertIn("中文说明", readme_txt)
+        self.assertIn("SGLang", readme_txt)
         self.assertIn("cache_salt", readme_txt)
-        self.assertIn("3.514", readme_txt)
+        self.assertIn("Lossless `BF16` Dense + `MXFP4` Routed", roofline_txt)
+        self.assertIn("2026-12-26 live measurements", roofline_txt)
 
-        roofline_txt = (REPO_ROOT / "docs" / "roofline-and-targets.md").read_text(encoding="utf-8")
         for txt in (readme_txt, roofline_txt):
-            self.assertIn("2026-12-26 live measurements", txt)
             self.assertIn("580.196.07", txt)
             self.assertIn("620.73.04", txt)
             self.assertIn("85018f0b8b8724ae033e283a58e4562b7b6e2584", txt)
@@ -727,12 +726,12 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
         self.assertIn("99.0%", parity_txt)
         self.assertIn("synthetic data solely to validate the comparison harness", parity_txt)
 
-        idx_26 = readme_txt.index("2026-12-26")
-        idx_25 = readme_txt.index("2026-12-25")
-        idx_24 = readme_txt.index("2026-12-24")
-        idx_17 = readme_txt.index("2026-12-17")
-        idx_06 = readme_txt.index("2026-12-06")
-        self.assertTrue(idx_26 < idx_25 < idx_24 < idx_17 < idx_06, "README baselines must be newest-first")
+        idx_26 = roofline_txt.index("| **2026-12-26** |")
+        idx_25 = roofline_txt.index("| **2026-12-25** |")
+        idx_24 = roofline_txt.index("| **2026-12-24** |")
+        idx_17 = roofline_txt.index("| **2026-12-17** |")
+        idx_06 = roofline_txt.index("| **2026-12-06** |")
+        self.assertTrue(idx_26 < idx_25 < idx_24 < idx_17 < idx_06, "Roofline baselines must be newest-first")
 
         # 3. Hygiene scan across all repository text files (salted SHA-256 + S16_HYGIENE_DENYLIST, zero plaintext!)
         hygiene_salt = "s16-hygiene-8f3c91a4e7b2d056"
