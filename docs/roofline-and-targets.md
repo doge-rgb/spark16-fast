@@ -1,14 +1,17 @@
 # First-Principles Roofline & Target Decomposition (`spark16-fast`)
 
-## 2026-12-26 live measurements
+## 2026-12-26 live measurements (updated 2026-12-27)
 
-The qualification runs used CUDA 13.0.88 (`sm_121a`), drivers `580.196.07` on 15 nodes and `620.73.04` on `spark-15`, and a 2,200 MHz clock cap. The checkpoint identifiers below apply to every live row.
+The qualification runs used CUDA 13.0.88 (`sm_121a`, `0` stack / `0` register spills across `112` compiled kernel instantiations), drivers `580.196.07` on 15 nodes and `620.73.04` on `spark-04`, and a `2,200 MHz` GPC clock cap with `79.5–81.5 °C` VRM pacing. The checkpoint identifiers below apply to every live row (`O_RDONLY` `EP=8, MoE-TP=2` `OwnerCache` mode).
 
-### Initial deployment checks
+- **Micro-Collectives & Cold-DRAM `sm_121a` Kernels (`9bb9317`)**: 16-node 64-HCA `14 KiB` `AR16` measured **`20.52 µs`** (`p99 = 26.26 µs`), `112 KiB` `AR16` **`43.76 µs`**, `PAIR_AG16` **`8.36 µs`**, `OwnerCache` **`13.46 µs`**; cold-DRAM (`256–982 MiB` rotating slabs) narrow-`M` `TP=16` BF16 projections hit **`196.1–257.2 GB/s`** and grouped `MXFP8 × MXFP4` MoE hit **`236.3–242.3 GB/s`**.
+- **Quality, Native Agent Tool-Calling & Long-Context Qualification (`08eb7ac` / `ea144a8`, `r8`)**:
+  - **4-Gate Quality**: **`4/4 PASS`** (`math_reasoning` `3,481` tok @ `9.66 tok/s`, `python_codegen` `3,367` tok @ `9.30 tok/s`, `chinese_qa` `6,171` tok @ `5.16 tok/s`, `multi_turn_tools` `PASS`; `0` RDMA faults, `79.8 °C` max VRM, `14.0 GiB` min `MemAvailable`).
+  - **14-Case 3-Protocol Agent Tool-Calling**: **`14/14 PASS`** across `/v1/chat/completions`, `/v1/messages` (+ `count_tokens`), `/v1/responses`, 45-tool SSE, parallel tool SSE, `</think>`-deferred JSON Schema PDA, 6-round error recovery, mid-conversation `role:"system"` + `tool_reference`, and live Claude Code `2.1.358` & Orca public-web MCP (`1,049,600`-token pool, `1,048,576` max context).
+  - **`8K / 32K / 65K` 3-Needle Cold & Warm TTFT**: **`6/6 PASS`** — `8K` Cold `25.68 s` (`319.0 tok/s`) / **Warm `0.650 s`**; `32K` Cold `164.30 s` (`199.4 tok/s`, survived `426` physical DAC carrier micro-flaps with `0` engine RDMA faults) / **Warm `0.694 s`** (`32,640` reused); `65K` Cold `413.53 s` (`158.5 tok/s`, `28.16 TB` HCA) / **Warm `0.787 s`** (`65,408` reused).
+  - **Lossless Speculative Decode & Concurrency (`r8` & `r5`)**: `W=1` and `W=4` produced **bit-identical SHA-256 outputs on `6/6` (`3` greedy + `3` seeded stochastic) `3,072`-token runs** (`6.51 -> 10.64 tok/s` sustained `3,072`-tok greedy incl. thermal holds, `2.39 tok/step`; `10.04 -> 17.87 tok/s` short `128`-tok greedy); `1,024`-tok concurrency scaled **`9.68` (`C=1`) $\to$ `19.88` (`C=4`) $\to$ `21.83` (`C=8`) $\to$ `29.51` (`C=16`) $\to$ `42.28 tok/s` (`C=32`)** (`C=64` short `31.02 tok/s`; `C=64` long stopped early / `partial`).
 
-The first working OwnerCache deployment used 64 slots, a 262,144-token KV pool and a 2,048-row prefill limit. A bounded 128-token sweep over three requests per setting measured 10.04 tok/s at W=1 and 17.87 tok/s at W=4 with greedy sampling. At 8,192 input tokens the three-needle test passed both requests. Cold TTFT was 74.087 s and warm TTFT was 0.942 s with 8,064 tokens reused. These are short diagnostic runs before the sampler and reduction-order fixes.
-
-The 93-layer target executes one batched forward for a verify tree. Each layer has two output reductions. Short decode also uses 92 down-projection gathers, 92 latent reductions before routed normalization, 24 query gathers, 48 OwnerCache exchanges and an embedding reduction. That adds up to 443 model collectives. Drafting, sampling, long-context indexing and the prefill head have separate traffic. The 186 output reductions alone understate actual communication.
+The 93-layer target executes one batched forward for a verify tree (`395` collectives per short pass after replicating KDA `f_a_proj`, down from `443`). Remaining gap between standalone kernel/RDMA roofline and end-to-end step time is dominated by host-staged CPU-proxy collective synchronization across `395` barriers per step and VRM `79.5 °C` thermal holds under sustained load.
 
 ## Measurement Boundary, Baseline Anchoring & Default Precision Policy
 
