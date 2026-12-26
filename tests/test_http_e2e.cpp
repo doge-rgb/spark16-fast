@@ -225,7 +225,8 @@ struct s16_engine_s {
         std::string_view str_arg_key = {},
         std::string_view str_arg_val = {},
         std::string_view num_arg_key = {},
-        std::string_view num_arg_lit = {})
+        std::string_view num_arg_lit = {},
+        const std::vector<std::pair<std::string, std::string>>& additional_calls = {})
     {
         std::lock_guard<std::mutex> lk(mu);
         const auto& sp = tok.specials();
@@ -272,6 +273,18 @@ struct s16_engine_s {
             }
 
             spec(sp.xtml_close); ord("call"); spec(sp.xtml_sep);
+            int next = 2;
+            for (const auto& [name, json] : additional_calls) {
+                spec(sp.xtml_open);
+                ord("call tool=\"" + escape_xtml_attr(name) + "\" index=\"" + std::to_string(next++) + "\"");
+                spec(sp.xtml_sep);
+                if (!json.empty()) {
+                    spec(sp.xtml_open); ord("json"); spec(sp.xtml_sep);
+                    ord(json);
+                    spec(sp.xtml_close); ord("json"); spec(sp.xtml_sep);
+                }
+                spec(sp.xtml_close); ord("call"); spec(sp.xtml_sep);
+            }
             spec(sp.xtml_close); ord("tools"); spec(sp.xtml_sep);
         }
 
@@ -738,7 +751,9 @@ void test_openai_chat_sync_sse_lru_grammar_and_vision() {
     S16_CHECK(mm_res.status_code == 200);
     {
         std::lock_guard<std::mutex> lk(eng.mu);
-        S16_CHECK(eng.registered_grammars.size() == 1u);
+        S16_CHECK(eng.registered_grammars.size() == 3u);
+        S16_CHECK(eng.registered_grammars.front().find("s16_tool_choice") != std::string::npos);
+        S16_CHECK(eng.registered_grammars.back().find("s16_tool_choice") == std::string::npos);
         S16_CHECK(eng.submitted_images.size() == 1u);
         S16_CHECK(eng.submitted_images[0].width == 28u &&
                   eng.submitted_images[0].height == 28u &&
@@ -749,7 +764,7 @@ void test_openai_chat_sync_sse_lru_grammar_and_vision() {
     const auto prom_res = http_request_raw(port, "GET", "/metrics");
     S16_CHECK(prom_res.status_code == 200);
     S16_CHECK(prom_res.body.find("s16_think_lru_hits_total 1") != std::string::npos);
-    S16_CHECK(prom_res.body.find("s16_grammar_requests_total 1") != std::string::npos);
+    S16_CHECK(prom_res.body.find("s16_grammar_requests_total 3") != std::string::npos);
 
     const auto mjson_res = http_request_raw(port, "GET", "/metrics?format=json");
     S16_CHECK(mjson_res.status_code == 200);
@@ -896,6 +911,323 @@ void test_openai_responses_and_anthropic_messages_e2e() {
     for (auto& th : clients) th.join();
     S16_CHECK(ok_clients.load() == 8);
 
+    srv.stop();
+}
+
+JsonValue json(std::string_view text) {
+    JsonValue value;
+    S16_CHECK(JsonValue::parse(text, value));
+    return value;
+}
+
+void test_agent_tool_policy_streams_and_history() {
+    s16_engine_s eng;
+    HttpServerConfig cfg{};
+    cfg.port = 0u;
+    cfg.smooth_sse_pacing = false;
+    HttpServer srv(make_mock_api_table(), &eng, cfg);
+    S16_CHECK(srv.start());
+    const auto port = srv.bound_port();
+    constexpr auto chat = "/v1/chat/completions";
+    constexpr auto messages = "/v1/messages";
+    constexpr auto responses = "/v1/responses";
+    auto post = [&](std::string_view path, const JsonValue& body, int expected = 200) {
+        const auto reply = http_request_raw(port, "POST", path, body.dump_compact());
+        S16_CHECK(reply.status_code == expected);
+        S16_CHECK(reply.body.find("<|") == std::string::npos);
+        return reply.body;
+    };
+    auto last_prompt = [&]() {
+        std::lock_guard<std::mutex> lk(eng.mu);
+        return srv.tokenizer().decode(eng.submitted_prompts.back());
+    };
+    auto policy = [&]() {
+        std::lock_guard<std::mutex> lk(eng.mu);
+        return json(eng.registered_grammars.back());
+    };
+    // Mid-turn instruction updates, client-side discovery, redaction and
+    // hosted descriptors must work on every endpoint, including token counts.
+    auto body = json(R"({
+        "messages":[
+            {"role":"user","content":"initial"},
+            {"role":"assistant","content":[{"type":"redacted_thinking","data":"opaque_bytes"},
+                {"type":"tool_use","name":"ToolSearch","id":"lookup","input":{}}]},
+            {"role":"system","content":[{"type":"text","text":"change_a"}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"lookup",
+                "content":[{"type":"tool_reference","tool_name":"Read"}]}]},
+            {"role":"developer","content":"change_b"}
+        ],
+        "tools":[
+            {"name":"ToolSearch","input_schema":{}},
+            {"name":"Read","defer_loading":true,"input_schema":{"type":"object",
+                "properties":{"path":{"type":"string"}},"required":["path"]}},
+            {"name":"Deferred","defer_loading":true,"input_schema":{}},
+            {"name":"Edit","input_schema":{"type":"object"}},
+            {"name":"Ping","input_schema":{}},
+            {"type":"web_search_1","name":"hosted_search"},
+            {"type":"web_fetch_1","name":"hosted_fetch"},
+            {"type":"tool_search_tool_regex","name":"hosted_discovery"}
+        ]
+    })");
+    const auto count = json(post("/v1/messages/count_tokens", body));
+    const auto translated = json(post("/v1/tokenize", body));
+    S16_CHECK(count.get_or_null("input_tokens") == translated.get_or_null("count"));
+    {
+        std::lock_guard<std::mutex> lk(eng.mu);
+        S16_CHECK(eng.submitted_prompts.empty());
+    }
+    const std::string path = "src/测试 \"A\".cpp";
+    const std::string nested = R"json({"config":{"items":[true,2,null]},"code":"print(\"你好\")\n"})json";
+    auto parallel = [&]() {
+        eng.enqueue_xtml_reply("reason", "preamble", "Read", "path", path, {}, {},
+                               {{"Edit", nested}, {"Ping", ""}});
+    };
+    auto check_args = [&](const std::vector<std::string>& args) {
+        S16_CHECK(args.size() == 3u);
+        S16_CHECK(json(args[0]).get_or_null("path").as_string() == path);
+        S16_CHECK(json(args[1]) == json(nested));
+        S16_CHECK(json(args[2]) == JsonValue::make_object());
+    };
+    auto check_prompt = [&]() {
+        const auto text = last_prompt();
+        S16_CHECK(text.find("change_a") < text.find("initial"));
+        S16_CHECK(text.find("change_b") < text.find("initial"));
+        S16_CHECK(text.find("Tool reference: Read") != std::string::npos);
+        S16_CHECK(text.find("opaque_bytes") == std::string::npos);
+        S16_CHECK(text.find("hosted_") == std::string::npos);
+        S16_CHECK(text.find("Deferred") == std::string::npos);
+        S16_CHECK(policy().get_or_null("tools").size() == 4u);
+    };
+
+    body.set("stream", true);
+    body.set("stream_options", json(R"({"include_usage":true})"));
+    body.set("tool_choice", "auto");
+    parallel();
+    auto chunks = parse_sse_stream(post(chat, body));
+    check_prompt();
+    S16_CHECK(chunks.back().data == "[DONE]");
+    std::vector<std::string> args;
+    std::set<std::string> ids;
+    std::string finish;
+    for (const auto& chunk : chunks) {
+        if (chunk.data == "[DONE]") break;
+        const auto row = json(chunk.data);
+        const auto& choices = row.get_or_null("choices").as_array();
+        if (choices.empty()) {
+            S16_CHECK(row.get_or_null("usage").get_or_null("prompt_tokens") == translated.get_or_null("count"));
+            continue;
+        }
+        S16_CHECK(row.contains("usage") && row.get_or_null("usage").is_null());
+        const auto& choice = choices[0];
+        finish += choice.get_or_null("finish_reason").as_string();
+        for (const auto& call : choice.get_or_null("delta").get_or_null("tool_calls").as_array()) {
+            auto i = call.get_or_null("index").as_uint64(99u);
+            if (call.contains("id")) {
+                S16_CHECK(i == args.size());
+                S16_CHECK(call.get_or_null("type").as_string() == "function");
+                S16_CHECK(ids.insert(call.get_or_null("id").as_string()).second);
+                args.emplace_back();
+            }
+            S16_CHECK(i < args.size());
+            args[i] += call.get_or_null("function").get_or_null("arguments").as_string();
+        }
+    }
+    S16_CHECK(finish == "tool_calls");
+    check_args(args);
+
+    auto anthropic = body;
+    anthropic.set("tool_choice", json(R"({"type":"any"})"));
+    parallel();
+    const auto blocks = parse_sse_stream(post(messages, anthropic));
+    check_prompt();
+    S16_CHECK(policy().get_or_null("s16_tool_choice").as_string() == "required");
+    args.clear();
+    ids.clear();
+    unsigned index = 0u;
+    bool open = false;
+    for (const auto& block : blocks) {
+        const auto row = json(block.data);
+        if (block.event_type.starts_with("content_block_")) S16_CHECK(row.get_or_null("index").as_uint64(99u) == index);
+        if (block.event_type == "content_block_start") {
+            S16_CHECK(!open);
+            open = true;
+            const auto& cb = row.get_or_null("content_block");
+            if (cb.get_or_null("type").as_string() == "tool_use") {
+                S16_CHECK(ids.insert(cb.get_or_null("id").as_string()).second);
+                args.emplace_back();
+            }
+        } else if (block.event_type == "content_block_stop") {
+            S16_CHECK(open);
+            open = false;
+            ++index;
+        } else if (block.event_type == "content_block_delta") {
+            S16_CHECK(open);
+            const auto& d = row.get_or_null("delta");
+            if (d.get_or_null("type").as_string() == "input_json_delta") {
+                S16_CHECK(!args.empty());
+                args.back() += d.get_or_null("partial_json").as_string();
+            }
+        } else if (block.event_type == "message_delta") {
+            S16_CHECK(row.get_or_null("delta").get_or_null("stop_reason").as_string() == "tool_use");
+        }
+    }
+    S16_CHECK(!open && index == 5u && blocks.back().event_type == "message_stop");
+    check_args(args);
+
+    auto response = body;
+    response.set("input", body.get_or_null("messages"));
+    response.erase("messages");
+    response.set("tools", json(R"([
+        {"type":"function","name":"Read","defer_loading":true,"parameters":{"type":"object"}},
+        {"type":"function","name":"Deferred","defer_loading":true,"parameters":{}},
+        {"type":"function","name":"Edit","parameters":{"type":"object"}},
+        {"type":"function","name":"Ping","parameters":{}},
+        {"type":"function","name":"ToolSearch","parameters":{}},
+        {"type":"web_search_preview","name":"hosted_search"}
+    ])"));
+    parallel();
+    auto events = parse_sse_stream(post(responses, response));
+    check_prompt();
+    args.clear();
+    ids.clear();
+    JsonValue::Array items;
+    JsonValue completed;
+    uint64_t seq = 0u;
+    for (const auto& event : events) {
+        const auto row = json(event.data);
+        S16_CHECK(row.get_or_null("sequence_number").as_int64(-1) == static_cast<int64_t>(seq++));
+        if (event.event_type == "response.output_item.added") {
+            S16_CHECK(row.get_or_null("output_index").as_uint64(99u) == items.size());
+            items.push_back(row.get_or_null("item"));
+            if (items.back().get_or_null("type").as_string() == "function_call") {
+                S16_CHECK(ids.insert(items.back().get_or_null("call_id").as_string()).second);
+                args.emplace_back();
+            }
+        } else if (event.event_type.starts_with("response.function_call_arguments.")) {
+            S16_CHECK(!args.empty() && !items.empty());
+            S16_CHECK(row.get_or_null("output_index").as_uint64(99u) == items.size() - 1u);
+            S16_CHECK(row.get_or_null("item_id") == items.back().get_or_null("id"));
+            if (event.event_type.ends_with(".delta")) args.back() += row.get_or_null("delta").as_string();
+            else S16_CHECK(row.get_or_null("arguments").as_string() == args.back());
+        } else if (event.event_type == "response.output_item.done") {
+            S16_CHECK(!items.empty() && items.back().get_or_null("id") == row.get_or_null("item").get_or_null("id"));
+            items.back() = row.get_or_null("item");
+        } else if (event.event_type == "response.completed") completed = row.get_or_null("response");
+    }
+    S16_CHECK(items.size() == 5u && completed.get_or_null("output") == JsonValue(items));
+    check_args(args);
+
+    // Replay the complete response, including reasoning, returned call IDs and out-of-order results.
+    response.set("stream", false);
+    response.set("tool_choice", json(R"({"type":"function","name":"Read"})"));
+    auto input = body.get_or_null("messages");
+    for (const auto& item : items) input.push_back(item);
+    for (unsigned i : {4u, 3u, 2u}) {
+        input.push_back(JsonValue::make_object({
+            {"type", "function_call_output"}, {"call_id", items[i].get_or_null("call_id")},
+            {"output", i == 2u ? json(R"([{"type":"input_text","text":"retry_file"}])")
+                              : json(R"({"ok":true})")}, {"is_error", i == 2u}}));
+    }
+    response.set("input", input);
+    for (int turn = 0; turn < 6; ++turn) {
+        eng.enqueue_xtml_reply("plan", "", "Read", "path", "item_" + std::to_string(turn));
+        const auto r = json(post(responses, response));
+        S16_CHECK(policy().get_or_null("name").as_string() == "Read");
+        S16_CHECK(last_prompt().find("Error: retry_file") != std::string::npos);
+        for (int i = 0; i < turn; ++i) {
+            S16_CHECK(last_prompt().find("item_" + std::to_string(i)) != std::string::npos);
+            S16_CHECK(last_prompt().find("result_" + std::to_string(i)) != std::string::npos);
+        }
+        const auto& output = r.get_or_null("output").as_array();
+        S16_CHECK(output.size() == 2u && output.back().get_or_null("name").as_string() == "Read");
+        response.set("previous_response_id", r.get_or_null("id"));
+        response.set("input", JsonValue::Array{JsonValue::make_object({
+            {"type","function_call_output"}, {"call_id", output.back().get_or_null("call_id")},
+            {"output", "result_" + std::to_string(turn)}})});
+    }
+
+    // A plain string resembling a reference cannot enable a deferred tool.
+    auto discovery = json(R"({
+        "messages":[{"role":"user","content":"probe"},
+            {"role":"assistant","content":[{"type":"tool_use","id":"t","name":"ToolSearch","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":[
+                {"type":"tool_reference","tool_name":"Unknown"},
+                {"type":"text","text":"Tool reference: Deferred"}]}]}],
+        "tools":[{"name":"ToolSearch","input_schema":{}},
+                 {"name":"Deferred","defer_loading":true,"input_schema":{}}]
+    })");
+    post(messages, discovery);
+    S16_CHECK(policy().get_or_null("tools").size() == 1u);
+    S16_CHECK(policy().dump_compact().find("Unknown") == std::string::npos);
+    discovery.set("tool_choice", json(R"({"type":"tool","name":"Deferred"})"));
+    eng.enqueue_xtml_reply("plan", "", "Deferred");
+    post(messages, discovery);
+    S16_CHECK(policy().get_or_null("tools").size() == 2u);
+    discovery.erase("tool_choice");
+    discovery.find_mut("messages")->push_back(json(R"({"role":"assistant",
+        "tool_calls":[{"id":"prior","type":"function","function":{"name":"Deferred","arguments":"{}"}}]})"));
+    discovery.find_mut("messages")->push_back(json(R"({"role":"tool","tool_call_id":"prior","content":"ok"})"));
+    post(chat, discovery);
+    S16_CHECK(policy().get_or_null("tools").size() == 2u);
+    discovery.set("messages", json(R"([{"role":"user","content":"probe"}])"));
+    discovery.set("tools", json(R"([{"name":"Deferred","defer_loading":true,"input_schema":{}}])"));
+    post(messages, discovery);
+    S16_CHECK(policy().get_or_null("tools").size() == 1u);
+    discovery.erase("tools");
+    discovery.set("tool_choice", "none");
+    post(chat, discovery);
+    S16_CHECK(policy().get_or_null("tools").is_array() && !policy().get_or_null("tools").size());
+
+    body.set("stream", false);
+    body.set("parallel_tool_calls", false);
+    body.set("tool_choice", "required");
+    parallel();
+    const auto single = json(post(chat, body));
+    S16_CHECK(single.get_or_null("choices").as_array()[0].get_or_null("message").get_or_null("tool_calls").size() == 1u);
+    S16_CHECK(!policy().get_or_null("parallel_tool_calls").as_bool(true));
+    body.set("tool_choice", "none");
+    parallel();
+    const auto suppressed = json(post(chat, body));
+    S16_CHECK(suppressed.get_or_null("choices").as_array()[0].get_or_null("finish_reason").as_string() == "stop");
+    S16_CHECK(!suppressed.get_or_null("choices").as_array()[0].get_or_null("message").contains("tool_calls"));
+    body.set("tool_choice", json(R"({"type":"tool","name":"Ping","disable_parallel_tool_use":true})"));
+    eng.enqueue_xtml_reply("go", "", "Ping");
+    const auto pong = json(post(messages, body));
+    S16_CHECK(pong.get_or_null("stop_reason").as_string() == "tool_use");
+    S16_CHECK(pong.get_or_null("content").as_array().back().get_or_null("input") == JsonValue::make_object());
+    body.set("tool_choice", json(R"({"type":"function","function":{"name":"Read"}})"));
+    eng.enqueue_xtml_reply("", "", "Read", "path", "sample");
+    S16_CHECK(json(post(chat, body)).get_or_null("choices").as_array()[0].get_or_null("finish_reason").as_string() == "tool_calls");
+    eng.enqueue_xtml_reply("", "", "Read"); // missing required parameter
+    post(chat, body, 500);
+    eng.enqueue_xtml_reply("", "", "Ping"); // wrong tool
+    post(chat, body, 500);
+    eng.enqueue_xtml_reply("", "no calls"); // missing forced tool
+    post(chat, body, 500);
+    body.set("tool_choice", json(R"({"type":"tool","name":"hosted_fetch"})"));
+    post(messages, body, 400);
+    body.set("tool_choice", "required");
+    body.set("tools", JsonValue::make_array());
+    post(chat, body, 400);
+    // A request being uploaded is work even before an engine slot exists.
+    const int uploading = connect_local(port);
+    const std::string headers = "POST /v1/tokenize HTTP/1.1\r\nHost: localhost\r\n"
+                                "Expect: 100-continue\r\nContent-Length: 2\r\nConnection: close\r\n\r\n";
+    S16_CHECK(::send(uploading, headers.data(), headers.size(), 0) == static_cast<ssize_t>(headers.size()));
+    constexpr std::string_view ready = "HTTP/1.1 100 Continue\r\n\r\n";
+    char interim[ready.size()];
+    pollfd wait{uploading, POLLIN, 0};
+    S16_CHECK(::poll(&wait, 1, 5000) == 1);
+    S16_CHECK(::recv(uploading, interim, sizeof(interim), MSG_WAITALL) == static_cast<ssize_t>(sizeof(interim)));
+    S16_CHECK(std::string_view(interim, sizeof(interim)) == ready);
+    auto pending = [&]() {
+        const auto stats = json(http_request_raw(port, "GET", "/metrics?format=json").body);
+        return stats.get_or_null("pending_requests").as_int64(-1);
+    };
+    S16_CHECK(pending() == 1);
+    ::close(uploading);
+    for (int i = 0; i < 50 && pending(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    S16_CHECK(pending() == 0);
     srv.stop();
 }
 
@@ -1206,6 +1538,7 @@ int main() {
     S16_RUN_TEST(test_remote_bind_guardrail_and_worker_mode);
     S16_RUN_TEST(test_openai_chat_sync_sse_lru_grammar_and_vision);
     S16_RUN_TEST(test_openai_responses_and_anthropic_messages_e2e);
+    S16_RUN_TEST(test_agent_tool_policy_streams_and_history);
     S16_RUN_TEST(test_live_dlopen_16rank_cluster_http_sse_e2e);
     std::printf("=== ALL %d LIVE HTTP/SSE E2E TESTS PASSED ===\n", g_tests_run);
     return 0;

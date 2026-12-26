@@ -14,7 +14,7 @@ namespace s16 {
  * 1. 64-Byte Fail-Closed Cluster StartupAgreement + Worst-Rank UMA Voter
  * ============================================================================ */
 
-inline constexpr uint16_t kStartupProtocolRev = 3u;
+inline constexpr uint16_t kStartupProtocolRev = 4u; // Compact per-node vocabulary masks
 
 enum StartupFlags : uint16_t {
     kStartupFlagOwnerCache8   = (1u << 0), /* 8-way intra-switch MLA OwnerCache */
@@ -29,7 +29,7 @@ enum StartupFlags : uint16_t {
 };
 
 struct StartupAgreement {
-    uint16_t protocol_rev;        /*  0..2  : kStartupProtocolRev (3) */
+    uint16_t protocol_rev;        /*  0..2  : kStartupProtocolRev (4) */
     uint8_t  abi_version;         /*  2..3  : S16_ABI_VERSION (1) */
     uint8_t  world_size;          /*  3..4  : 1..64 (16 on Spark16) */
     uint8_t  ep_size;             /*  4..5  : 8 or 16 */

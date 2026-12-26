@@ -887,10 +887,138 @@ void test_per_node_deferred_json_schema_spec_tree_and_fail_closed() {
     s16_engine_destroy(eng);
 }
 
+void test_xtml_tool_policy() {
+    using namespace s16;
+    using State = engine::EngineDeferredGrammarState;
+    const auto cfg = S16ModelConfig::micro_16rank();
+    engine::EngineVocabTable vocab;
+    vocab.init_synthetic_for_model(cfg);
+    auto init = [&](std::string mode, bool parallel, bool thinking) {
+        std::string envelope = "{\"s16_tool_choice\":\"" + mode +
+           "\",\"name\":\"edit\",\"parallel_tool_calls\":" + (parallel ? "true" : "false") +
+           R"(,"tools":[{"function":{"name":"ping","parameters":{}}},
+              {"function":{"name":"edit","parameters":{"type":"object","required":["code","opts"],
+              "properties":{"opts":{"type":"object","required":["x"],"additionalProperties":false,
+              "properties":{"x":{"oneOf":[{"type":"integer"},{"type":"boolean"}]}}},
+              "code":{"type":"string"},"mode":{"enum":["a","b"]}}}}}]})";
+        auto plan = engine::EngineJsonSchemaGrammar::compile_utf8(envelope);
+        S16_CHECK(plan);
+        return State::make(plan, thinking);
+    };
+    auto allowed = [&](const State& s, int32_t id) {
+        std::vector<uint8_t> mask;
+        S16_CHECK(s.compute_allowed_mask(cfg, vocab, mask));
+        return mask.at(id) != 0;
+    };
+    auto token = [&](State& s, int32_t id) {
+        S16_CHECK(allowed(s, id));
+        S16_CHECK(s.advance_token(cfg, vocab, id));
+    };
+    auto text = [&](State& s, std::string_view v) {
+        for (unsigned char c : v) token(s, c);
+    };
+    const auto open = cfg.xtml_open_token_id, close = cfg.xtml_close_token_id;
+    auto tag = [&](State& s, int32_t begin, std::string_view hdr) {
+        token(s, begin);
+        text(s, hdr);
+        token(s, cfg.xtml_sep_token_id);
+    };
+    auto none = init("none", true, false);
+    text(none, "ok");
+    tag(none, close, "response");
+    S16_CHECK(!allowed(none, open));
+    token(none, cfg.eos_token_id);
+    auto automatic = init("auto", true, false);
+    tag(automatic, close, "response");
+    S16_CHECK(allowed(automatic, open) && allowed(automatic, close));
+    auto single = init("required", false, false);
+    tag(single, close, "response");
+    S16_CHECK(!allowed(single, close) && !allowed(single, cfg.eos_token_id));
+    tag(single, open, "tools");
+    S16_CHECK(!allowed(single, close));
+    tag(single, open, R"(call tool="ping" index="1")");
+    tag(single, close, "call");
+    S16_CHECK(!allowed(single, open));
+    tag(single, close, "tools");
+    token(single, cfg.eos_token_id);
+
+    auto named = init("named", true, true);
+    text(named, "arbitrary { text");
+    S16_CHECK(named.phase == State::Phase::kDormantInThink);
+    tag(named, close, "think");
+    S16_CHECK(named.phase == State::Phase::kAwaitingResponseOpen);
+    tag(named, open, "response");
+    text(named, "preamble");
+    tag(named, close, "response");
+    tag(named, open, "tools");
+    token(named, open);
+    text(named, "call tool=\"");
+    S16_CHECK(!allowed(named, 'p'));
+    text(named, R"(edit" index="1")");
+    token(named, cfg.xtml_sep_token_id);
+    S16_CHECK(!allowed(named, close));
+    tag(named, open, R"(argument key="mode" type="string")");
+    S16_CHECK(!allowed(named, 'z'));
+    auto sibling = named.clone();
+    text(sibling, "a");
+    text(named, "b");
+    tag(named, close, "argument");
+    tag(named, open, R"(argument key="code" type="string")");
+    text(named, "x=\"中\"\n");
+    tag(named, close, "argument");
+    S16_CHECK(!allowed(named, close));
+    tag(named, open, R"(argument key="opts" type="object")");
+    S16_CHECK(!allowed(named, '['));
+    text(named, "{\"x\":");
+    S16_CHECK(!allowed(named, close) && !allowed(named, '"'));
+    text(named, "true}");
+    tag(named, close, "argument");
+    tag(named, close, "call");
+    S16_CHECK(allowed(named, open) && allowed(named, close));
+    auto multi = named.clone();
+    tag(multi, open, R"(call tool="edit" index="2")");
+    S16_CHECK(!allowed(multi, close));
+    tag(named, close, "tools");
+    tag(named, close, "message");
+    token(named, cfg.eos_token_id);
+    S16_CHECK(named.phase == State::Phase::kCompletedResponse);
+
+    auto constrained = engine::EngineJsonSchemaGrammar::compile_utf8(
+        R"({"s16_tool_choice":"required","tools":[{"function":{"name":"limit",
+           "parameters":{"type":"object","required":["a"],"maxProperties":1,
+           "properties":{"a":{"anyOf":[{"type":"string"},{"type":"null"}]},"b":{}}}}},
+           {"function":{"name":"dict","parameters":{"type":"object","minProperties":2,
+           "properties":{"k":{"type":"string"}},"additionalProperties":true}}}]})");
+    S16_CHECK(constrained);
+    auto limit = State::make(constrained, false);
+    tag(limit, close, "response");
+    tag(limit, open, "tools");
+    tag(limit, open, R"(call tool="limit" index="1")");
+    token(limit, open);
+    text(limit, "argument key=\"");
+    S16_CHECK(!allowed(limit, 'b'));
+    text(limit, R"(a" type="string")");
+    token(limit, cfg.xtml_sep_token_id);
+    text(limit, "nullable \"value\"\n");
+    tag(limit, close, "argument");
+    S16_CHECK(!allowed(limit, open));
+    tag(limit, close, "call");
+    tag(limit, open, R"(call tool="dict" index="2")");
+    tag(limit, open, R"(json type="object")");
+    text(limit, R"({"k":"a\"b")");
+    S16_CHECK(!allowed(limit, '}'));
+    text(limit, R"(,"more":["x\\y"]})");
+    tag(limit, close, "json");
+    tag(limit, close, "call");
+    tag(limit, close, "tools");
+    token(limit, cfg.eos_token_id);
+}
+
 } // namespace
 
 int main() {
     std::printf("=== spark16-fast Phase 3 Speculative Tree, Chi^2 & JSON Grammar Suite ===\n");
+    S16_RUN_TEST(test_xtml_tool_policy);
     S16_RUN_TEST(test_canonical_buckets_and_tree_cost_v2);
     S16_RUN_TEST(test_baker_skeleton_sam_and_4gram_pld);
     S16_RUN_TEST(test_dspark_ragged_batches);

@@ -73,6 +73,9 @@ struct ChatMessage {
     std::string               tool_name{};         /* Explicit tool name on role=="tool" */
     JsonValue                 dynamic_tools{};     /* Optional dynamic system tools */
 
+    bool                      is_error = false;    /* Failed tool result, distinct from plain text */
+    std::vector<std::string>  tool_references{};   /* Structured ToolSearch results only */
+
     std::string flattened_text() const;
 };
 
@@ -138,6 +141,7 @@ struct XtmlEncodeOptions {
     std::string named_tool_choice     = "";
     std::string response_format_type  = "text";  /* "text" | "json_object" | "json_schema" */
     JsonValue   response_json_schema  = nullptr;
+    bool        parallel_tool_calls   = true;
 };
 
 struct XtmlEncodedPrompt {
@@ -160,6 +164,13 @@ bool encode_xtml_prompt(
     const XtmlEncodeOptions& opts,
     ThinkLruCache* think_cache,
     XtmlEncodedPrompt& out_prompt,
+    std::string* out_err = nullptr);
+
+/* Shared chat, Messages and Responses content decoder. Tool output can also
+ * be a JSON value instead of a string or multimodal block list. */
+bool parse_message_content(
+    const JsonValue& content,
+    ChatMessage& message,
     std::string* out_err = nullptr);
 
 /* Helper parsing OpenAI /v1/chat/completions JSON request messages & tools into ChatMessage */
@@ -215,7 +226,8 @@ public:
     XtmlStreamParser(
         const TiktokenTokenizer& tokenizer,
         bool prompt_opened_think = true,
-        std::string call_id_prefix = "call_");
+        std::string call_id_prefix = "call_",
+        const XtmlEncodeOptions* opts = nullptr);
 
     /* Feeds a single generated token with its `s16_step_token_t::token_flags` */
     XtmlStreamStepOutput push_token(int32_t token_id, uint32_t token_flags);
@@ -226,6 +238,10 @@ public:
     Channel current_channel() const noexcept { return channel_; }
     bool is_in_response_channel() const noexcept { return channel_ == Channel::kResponse; }
     bool has_entered_response() const noexcept { return has_entered_response_; }
+
+    /* Malformed or undeclared calls fail closed. A suppressed call (none,
+     * parallel_tool_calls=false) is distinct from a decoding failure. */
+    bool tool_violation() const noexcept { return tool_violation_; }
 
     const std::string& accumulated_reasoning() const noexcept { return full_reasoning_; }
     const std::string& accumulated_content() const noexcept { return full_content_; }
@@ -243,6 +259,10 @@ private:
     void handle_completed_open_tag(std::string_view header, XtmlStreamStepOutput& out);
     void handle_completed_close_tag(std::string_view tag_name, XtmlStreamStepOutput& out);
     void emit_ordinary_bytes(std::string_view bytes, XtmlStreamStepOutput& out);
+    void append_argument_fragment(std::string_view fragment, XtmlStreamStepOutput& out);
+    void end_call(XtmlStreamStepOutput& out);
+    void abort_call();
+    void emit_text(std::string_view bytes, bool flush, XtmlStreamStepOutput& out);
 
     const TiktokenTokenizer&  tokenizer_;
     SpecialTokenConfig        specials_;
@@ -251,6 +271,14 @@ private:
     TagReadMode               tag_mode_ = TagReadMode::kNone;
     std::string               tag_buf_{};
     bool                      has_entered_response_ = false;
+    bool                      enforce_http_policy_ = false;
+    std::string               marker_prefix_{};
+    bool                      tool_violation_ = false;
+    bool                      suppress_tools_ = false;
+    bool                      parallel_tools_ = true;
+    bool                      force_tools_ = false;
+    std::string               required_name_{};
+    std::unordered_map<std::string, JsonValue> tool_schemas_{};
 
     Utf8StreamBuffer          think_utf8_{};
     Utf8StreamBuffer          resp_utf8_{};
@@ -267,14 +295,13 @@ private:
         std::string name{};
         std::string json_accum{};
         uint32_t    arg_count     = 0u;
-        bool        skip_nameless = false;
+        bool        suppressed    = false;
+        bool        raw_json      = false;
     };
     bool                      has_active_call_ = false;
     InFlightCall              active_call_{};
-    std::string               active_arg_key_{};
     std::string               active_arg_type_{};
     std::string               non_string_arg_buf_{};
-    size_t                    next_tool_idx_ = 0u;
     std::vector<XtmlToolCall> completed_calls_{};
 };
 

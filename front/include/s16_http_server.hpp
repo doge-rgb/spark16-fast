@@ -164,6 +164,7 @@ private:
         std::shared_ptr<PaceStreamHandle>& out_stream);
 
     s16_metrics_t snapshot_metrics() const;
+    uint64_t pending_requests();
 
     s16_api_table_t     api_{};
     s16_engine_t*       engine_ = nullptr;
@@ -199,6 +200,7 @@ private:
 
     /* Atomic telemetry counters */
     std::atomic<uint64_t> next_request_id_{1ULL};
+    std::atomic<uint64_t> unfinished_posts_{0ULL};
     std::atomic<uint64_t> http_requests_total_{0ULL};
     std::atomic<uint64_t> grammar_requests_total_{0ULL};
 };

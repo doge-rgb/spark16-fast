@@ -1000,18 +1000,15 @@ s16_status_t scheduler_driver_step(
                         }
                     }
                     for (uint16_t u = 0u; u < tr.num_nodes; ++u) {
-                        if (ng[u].phase == EngineDeferredGrammarState::Phase::kDormantInThink) {
-                            mt.node_grammar_armed[u]       = 0u;
-                            mt.node_grammar_any_allowed[u] = 1u;
-                        } else {
-                            mt.node_grammar_armed[u] = 1u;
-                            const uint32_t n_ok =
-                                ng[u].compute_allowed_mask(eng->model_cfg, eng->vocab_table, gmask);
-                            mt.node_grammar_any_allowed[u] = (n_ok > 0u) ? 1u : 0u;
-                            uint32_t* dst_b = mt.global_grammar_bits.data() + static_cast<size_t>(u) * glob_words;
-                            for (uint32_t v = 0u; v < V && v < gmask.size(); ++v) {
-                                if (gmask[v] != 0u) dst_b[v >> 5u] |= (1u << (v & 31u));
-                            }
+                        // The dormant mask permits free-form BPE text and the think
+                        // terminator. Do not let a GPU sibling bypass that boundary.
+                        mt.node_grammar_armed[u] = 1u;
+                        const uint32_t n_ok =
+                            ng[u].compute_allowed_mask(eng->model_cfg, eng->vocab_table, gmask);
+                        mt.node_grammar_any_allowed[u] = (n_ok > 0u) ? 1u : 0u;
+                        uint32_t* dst_b = mt.global_grammar_bits.data() + static_cast<size_t>(u) * glob_words;
+                        for (uint32_t v = 0u; v < V && v < gmask.size(); ++v) {
+                            if (gmask[v] != 0u) dst_b[v >> 5u] |= (1u << (v & 31u));
                         }
                     }
                 } else if (sl.grammar_allowed_vocab.size() == V) {

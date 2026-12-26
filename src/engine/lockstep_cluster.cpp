@@ -31,7 +31,7 @@ inline void append_bytes(std::vector<uint8_t>& buf, const void* src, size_t n) {
 }
 
 inline bool read_bytes(const uint8_t* buf, size_t cap, size_t& cursor, void* dst, size_t n) noexcept {
-    if (cursor + n > cap) return false;
+    if (cursor > cap || n > cap - cursor) return false;
     if (n > 0u) std::memcpy(dst, buf + cursor, n);
     cursor += n;
     return true;
@@ -151,17 +151,98 @@ inline bool apply_deserialized_truncates(
     return true;
 }
 
-inline void serialize_gpu_verify_metas(
+// Protocol 4. Each armed row starts with a 2-bit reference and a 14-bit
+// exception count. Exceptions are ordered (uint16 word index, uint32 word)
+// pairs. The previous row is always the last *armed* row of this same tree.
+// Arbitrary high-entropy masks use the original raw representation.
+constexpr uint16_t kMaskOnes     = 0x4000u;
+constexpr uint16_t kMaskPrevious = 0x8000u;
+constexpr uint16_t kMaskRaw      = 0xc000u;
+constexpr uint16_t kMaskCount    = 0x3fffu;
+constexpr size_t kExceptionBytes = sizeof(uint16_t) + sizeof(uint32_t);
+
+void append_mask_row(std::vector<uint8_t>& out, const uint32_t* row,
+                     const uint32_t* previous, uint32_t words) {
+    const size_t bytes = size_t(words) * sizeof(uint32_t);
+    if (previous && std::memcmp(row, previous, bytes) == 0) {
+        append_bytes(out, &kMaskPrevious, sizeof(kMaskPrevious));
+        return;
+    }
+    uint32_t changed = 0, nonzero = 0, nonfull = 0;
+    for (uint32_t i = 0; i < words; ++i) {
+        nonzero += row[i] != 0u;
+        nonfull += row[i] != UINT32_MAX;
+        changed += previous && row[i] != previous[i];
+    }
+    uint16_t base = nonfull < nonzero ? kMaskOnes : 0u;
+    uint32_t count = std::min(nonzero, nonfull);
+    if (previous && changed < count) {
+        base = kMaskPrevious;
+        count = changed;
+    }
+    if (words > UINT16_MAX || count > kMaskCount || count * kExceptionBytes >= bytes) {
+        append_bytes(out, &kMaskRaw, sizeof(kMaskRaw));
+        append_bytes(out, row, bytes);
+        return;
+    }
+    const uint16_t header = static_cast<uint16_t>(base | count);
+    append_bytes(out, &header, sizeof(header));
+    if (!count) return;
+    const size_t start = out.size();
+    out.resize(start + count * kExceptionBytes);
+    uint8_t* dst = out.data() + start;
+    for (uint16_t i = 0; i < words; ++i) {
+        const auto ref = base == kMaskPrevious ? previous[i] : (base == kMaskOnes ? UINT32_MAX : 0u);
+        if (row[i] == ref) continue;
+        std::memcpy(dst, &i, sizeof(i));
+        std::memcpy(dst + sizeof(i), &row[i], sizeof(row[i]));
+        dst += kExceptionBytes;
+    }
+}
+
+bool read_mask_row(const uint8_t* data, size_t cap, size_t& cursor,
+                   uint32_t* row, const uint32_t* previous, uint32_t words) {
+    uint16_t header = 0;
+    if (!read_bytes(data, cap, cursor, &header, sizeof(header))) return false;
+    const uint16_t base = header & kMaskRaw;
+    const uint16_t count = header & kMaskCount;
+    const size_t bytes = size_t(words) * sizeof(uint32_t);
+    if (base == kMaskRaw) return !count && read_bytes(data, cap, cursor, row, bytes);
+    if (count > words || count * kExceptionBytes > cap - cursor) return false;
+    if (base == kMaskPrevious) {
+        if (!previous) return false;
+        std::memcpy(row, previous, bytes);
+    } else {
+        std::fill_n(row, words, base == kMaskOnes ? UINT32_MAX : 0u);
+    }
+    uint16_t last = 0;
+    for (uint16_t i = 0; i < count; ++i) {
+        uint16_t index = 0;
+        if (!read_bytes(data, cap, cursor, &index, sizeof(index)) ||
+            index >= words || (i && index <= last) ||
+            !read_bytes(data, cap, cursor, &row[index], sizeof(row[index]))) return false;
+        last = index;
+    }
+    return true;
+}
+
+} // namespace
+
+bool serialize_gpu_verify_metas(
     const WireTreeCmd* trees,
     const gpu_engine::GpuVerifyTreeSamplingMeta* metas,
     uint32_t num_trees,
     uint32_t vocab_size,
-    std::vector<uint8_t>& out)
+    std::vector<uint8_t>& out,
+    size_t budget)
 {
-    const uint32_t glob_words = (vocab_size + 31u) / 32u;
+    if (!trees || !metas || !num_trees || num_trees > S16_MAX_SLOTS || !vocab_size) return false;
+    const uint32_t glob_words = 1u + (vocab_size - 1u) / 32u;
     for (uint32_t t = 0u; t < num_trees; ++t) {
         const auto& tr = trees[t];
         const auto& mt = metas[t];
+        if (!tr.num_nodes || tr.num_nodes > kMaxWireTreeNodes || mt.has_grammar > 1u ||
+            mt.sparse_gen_counts.size() > vocab_size) return false;
         append_bytes(out, &mt.top_k, sizeof(mt.top_k));
         append_bytes(out, &mt.presence_penalty, sizeof(mt.presence_penalty));
         append_bytes(out, &mt.frequency_penalty, sizeof(mt.frequency_penalty));
@@ -175,25 +256,27 @@ inline void serialize_gpu_verify_metas(
             append_bytes(out, &kv.second, sizeof(kv.second));
         }
 
-        if (mt.has_grammar != 0u &&
-            mt.node_grammar_armed.size() >= tr.num_nodes &&
-            mt.node_grammar_any_allowed.size() >= tr.num_nodes &&
-            mt.global_grammar_bits.size() >= static_cast<size_t>(tr.num_nodes) * glob_words) {
-            append_bytes(out, mt.node_grammar_armed.data(), tr.num_nodes * sizeof(uint8_t));
-            append_bytes(out, mt.node_grammar_any_allowed.data(), tr.num_nodes * sizeof(uint8_t));
-            /* Serialize full bitmask ONLY for nodes where grammar is armed (dormant <think> nodes take 0 B!) */
-            for (uint16_t u = 0u; u < tr.num_nodes; ++u) {
-                if (mt.node_grammar_armed[u] != 0u) {
-                    append_bytes(out,
-                                 mt.global_grammar_bits.data() + static_cast<size_t>(u) * glob_words,
-                                 glob_words * sizeof(uint32_t));
-                }
-            }
+        if (out.size() > budget) return false;
+        if (!mt.has_grammar) continue;
+        if (mt.node_grammar_armed.size() < tr.num_nodes ||
+            mt.node_grammar_any_allowed.size() < tr.num_nodes ||
+            mt.global_grammar_bits.size() < static_cast<size_t>(tr.num_nodes) * glob_words) return false;
+        append_bytes(out, mt.node_grammar_armed.data(), tr.num_nodes);
+        append_bytes(out, mt.node_grammar_any_allowed.data(), tr.num_nodes);
+        const uint32_t* previous = nullptr;
+        for (uint16_t u = 0; u < tr.num_nodes; ++u) {
+            if (mt.node_grammar_armed[u] > 1u || mt.node_grammar_any_allowed[u] > 1u) return false;
+            if (!mt.node_grammar_armed[u]) continue;
+            const auto* row = mt.global_grammar_bits.data() + size_t(u) * glob_words;
+            append_mask_row(out, row, previous, glob_words);
+            if (out.size() > budget) return false;
+            previous = row;
         }
     }
+    return out.size() <= budget;
 }
 
-inline bool deserialize_gpu_verify_metas(
+bool deserialize_gpu_verify_metas(
     const uint8_t* payload,
     size_t cap,
     size_t& cursor,
@@ -202,7 +285,8 @@ inline bool deserialize_gpu_verify_metas(
     uint32_t vocab_size,
     std::vector<gpu_engine::GpuVerifyTreeSamplingMeta>& out_metas)
 {
-    const uint32_t glob_words = (vocab_size + 31u) / 32u;
+    if (!payload || !trees || !num_trees || num_trees > S16_MAX_SLOTS || !vocab_size) return false;
+    const uint32_t glob_words = 1u + (vocab_size - 1u) / 32u;
     out_metas.assign(num_trees, gpu_engine::GpuVerifyTreeSamplingMeta{});
     for (uint32_t t = 0u; t < num_trees; ++t) {
         const auto& tr = trees[t];
@@ -216,6 +300,8 @@ inline bool deserialize_gpu_verify_metas(
             !read_bytes(payload, cap, cursor, &ncnt, sizeof(ncnt))) {
             return false;
         }
+        if (!tr.num_nodes || tr.num_nodes > kMaxWireTreeNodes || mt.has_grammar > 1u ||
+            ncnt > vocab_size || ncnt > (cap - cursor) / (sizeof(int32_t) + sizeof(uint32_t))) return false;
         mt.sparse_gen_counts.resize(ncnt);
         for (uint32_t i = 0u; i < ncnt; ++i) {
             if (!read_bytes(payload, cap, cursor, &mt.sparse_gen_counts[i].first, sizeof(int32_t)) ||
@@ -231,21 +317,18 @@ inline bool deserialize_gpu_verify_metas(
                 !read_bytes(payload, cap, cursor, mt.node_grammar_any_allowed.data(), tr.num_nodes * sizeof(uint8_t))) {
                 return false;
             }
-            for (uint16_t u = 0u; u < tr.num_nodes; ++u) {
-                if (mt.node_grammar_armed[u] != 0u) {
-                    if (!read_bytes(payload, cap, cursor,
-                                    mt.global_grammar_bits.data() + static_cast<size_t>(u) * glob_words,
-                                    glob_words * sizeof(uint32_t))) {
-                        return false;
-                    }
-                }
+            const uint32_t* previous = nullptr;
+            for (uint16_t u = 0; u < tr.num_nodes; ++u) {
+                if (mt.node_grammar_armed[u] > 1u || mt.node_grammar_any_allowed[u] > 1u) return false;
+                if (!mt.node_grammar_armed[u]) continue;
+                auto* row = mt.global_grammar_bits.data() + size_t(u) * glob_words;
+                if (!read_mask_row(payload, cap, cursor, row, previous, glob_words)) return false;
+                previous = row;
             }
         }
     }
-    return true;
+    return cursor == cap;
 }
-
-} // namespace
 
 /* ============================================================================
  * 1. Four-Phase Fail-Closed Cluster Startup Handshake
@@ -990,10 +1073,14 @@ bool cluster_worker_step_once(s16_engine_s* eng) {
                 !read_bytes(payload.data(), cap, cursor, &pr, sizeof(pr))) {
                 return fail("command");
             }
+            if (!ntrees || ntrees != hdr.count || ntrees > eng->slots.size()) return fail("tree_count");
             std::vector<WireTreeCmd> trees(ntrees);
             if (!read_bytes(payload.data(), cap, cursor, trees.data(),
                             static_cast<size_t>(ntrees) * sizeof(WireTreeCmd))) {
                 return fail("command");
+            }
+            for (const auto& tree : trees) {
+                if (!tree.num_nodes || tree.num_nodes > kMaxWireTreeNodes) return fail("tree_size");
             }
             std::vector<gpu_engine::GpuVerifyTreeSamplingMeta> metas;
             const bool do_sharded_verify = ((hdr.flags & gpu_engine::kStepFlagGpuShardedVerify) != 0u);
@@ -1113,13 +1200,15 @@ bool cluster_bcast_tree_verify_gpu(
         (metas != nullptr) && (out_gpu_results != nullptr);
 
     if (can_use_sharded) {
-        engine::serialize_gpu_verify_metas(
-            trees, metas, num_trees, eng->model_cfg.vocab_size, meta_bytes);
         /* Keep total control frame strictly within a single 320 KiB RDMA control slot */
         const size_t est_hdr =
             64u + eng->pending_truncates.size() * (sizeof(CoalescedTruncateItem) + sizeof(WireTreeCmd) + 8u) +
             static_cast<size_t>(num_trees) * sizeof(WireTreeCmd);
-        if (est_hdr + meta_bytes.size() > RdmaCtrlRingConfig::kSlotBytes - 8192u) {
+        constexpr size_t limit = RdmaCtrlRingConfig::kSlotBytes - 8192u;
+        // Very large penalty lists or many distinct high-entropy rows can
+        // still overflow the budget. Preserve the exact full-logit fallback.
+        if (est_hdr >= limit || !engine::serialize_gpu_verify_metas(
+                trees, metas, num_trees, eng->model_cfg.vocab_size, meta_bytes, limit - est_hdr)) {
             can_use_sharded = false;
             meta_bytes.clear();
         }

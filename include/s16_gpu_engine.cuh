@@ -228,6 +228,19 @@ bool cluster_bcast_tree_verify_gpu(
 
 } // namespace s16::gpu_engine
 
+namespace s16::engine {
+
+// Host-only sampling metadata at the tail of CMD_TREE_VERIFY. Discard the
+// complete frame if serialization exceeds the remaining control-slot budget.
+bool serialize_gpu_verify_metas(
+    const WireTreeCmd* trees, const gpu_engine::GpuVerifyTreeSamplingMeta* metas,
+    uint32_t num_trees, uint32_t vocab_size, std::vector<uint8_t>& out, size_t budget);
+bool deserialize_gpu_verify_metas(
+    const uint8_t* payload, size_t cap, size_t& cursor, const WireTreeCmd* trees,
+    uint32_t num_trees, uint32_t vocab_size, std::vector<gpu_engine::GpuVerifyTreeSamplingMeta>& out);
+
+} // namespace s16::engine
+
 extern "C" const s16::gpu_engine::GpuBackendVtable* s16_get_cuda_gpu_backend_vtable(void);
 
 /* ============================================================================

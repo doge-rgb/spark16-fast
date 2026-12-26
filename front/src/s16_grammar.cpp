@@ -944,10 +944,47 @@ int32_t JsonSchemaGrammar::compile_node_recursive(
 
             std::vector<int32_t> branches;
             branches.reserve(opts->size());
+            // Tool inputs often use anyOf/oneOf only to select required
+            // keys. Each alternative must also satisfy the enclosing object.
+            const bool object_type = node_json.get_or_null("type").as_string() == "object";
+            const bool object_union = object_type || node_json.contains("properties") ||
+                node_json.contains("required") || node_json.contains("additionalProperties");
+            JsonValue common;
+            if (object_union) {
+                common = node_json;
+                common.erase(kw);
+            }
             for (const auto& opt : opts->as_array()) {
-                const int32_t cidx = compile_node_recursive(opt, root_json, depth + 1u, out_err);
+                const JsonValue* arm = &opt;
+                JsonValue merged;
+                if (object_union) {
+                    if (const auto* ref = opt.find("$ref"); ref && ref->is_string()) {
+                        arm = resolve_json_pointer_ref(ref->as_string(), root_json);
+                        if (!arm) {
+                            if (out_err) *out_err = "Unresolvable object union reference";
+                            return -1;
+                        }
+                    }
+                    if (arm->is_bool() && !arm->as_bool()) continue;
+                    const auto& branch_type = arm->get_or_null("type");
+                    if (object_type && branch_type.is_string() && branch_type.as_string() != "object") continue;
+                    if (!arm->is_object() && !arm->is_bool()) {
+                        if (out_err) *out_err = "Invalid object union branch";
+                        return -1;
+                    }
+                    merged = common;
+                    JsonValue all = merged.get_or_null("allOf");
+                    all.push_back(*arm);
+                    merged.set("allOf", std::move(all));
+                    arm = &merged;
+                }
+                const int32_t cidx = compile_node_recursive(*arm, root_json, depth + 1u, out_err);
                 if (cidx < 0) return -1;
                 branches.push_back(cidx);
+            }
+            if (branches.empty()) {
+                if (out_err) *out_err = "No compatible object union branch";
+                return -1;
             }
             nodes_[static_cast<size_t>(my_idx)].branch_indices = std::move(branches);
             return my_idx;
@@ -970,8 +1007,13 @@ int32_t JsonSchemaGrammar::compile_node_recursive(
                 for (const auto& kv : resolved->as_object()) {
                     if (kv.first == "properties" && merged.contains("properties")) {
                         JsonValue props = merged.get_or_null("properties");
-                        for (const auto& pkv : kv.second.as_object()) {
-                            props.set(pkv.first, pkv.second);
+                        for (const auto& [name, value] : kv.second.as_object()) {
+                            if (const auto* prior = props.find(name); prior && prior->is_object() && value.is_object()) {
+                                // Refine overlapping properties recursively, preserving the outer type.
+                                props.set(name, JsonValue::make_object({{"allOf", JsonValue::Array{*prior, value}}}));
+                            } else {
+                                props.set(name, value);
+                            }
                         }
                         merged.set("properties", std::move(props));
                     } else if (kv.first == "required" && merged.contains("required")) {
@@ -980,8 +1022,14 @@ int32_t JsonSchemaGrammar::compile_node_recursive(
                             reqs.push_back(rv);
                         }
                         merged.set("required", std::move(reqs));
-                    } else if (!merged.contains(kv.first)) {
+                    } else if (!merged.contains(kv.first) ||
+                               (kv.first == "additionalProperties" && kv.second.is_bool() && !kv.second.as_bool())) {
                         merged.set(kv.first, kv.second);
+                    } else if (kv.second.is_number()) {
+                        const double before = merged.get_or_null(kv.first).as_double();
+                        const double after = kv.second.as_double();
+                        if ((kv.first.starts_with("min") && after > before) ||
+                            (kv.first.starts_with("max") && after < before)) merged.set(kv.first, kv.second);
                     }
                 }
             }

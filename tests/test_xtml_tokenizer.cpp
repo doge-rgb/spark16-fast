@@ -521,6 +521,189 @@ void test_xtml_streaming_parser_and_provenance() {
     S16_CHECK(parsed_c1.get_or_null("n").as_int64() == 99);
 }
 
+void test_agent_history_and_midturn_tool_updates() {
+    const auto tok = TiktokenTokenizer::build_synthetic();
+    JsonValue turns;
+    S16_CHECK(JsonValue::parse(R"([
+      {"role":"user","content":[{"type":"text","text":"check"}]},
+      {"role":"assistant","content":[
+        {"type":"redacted_thinking","data":"opaque-blob"},
+        {"type":"thinking","thinking":"plan"},
+        {"type":"text","text":"first"},
+        {"type":"tool_use","id":"opaque-a","name":"Query","input":{"args":{"x":[1,2]}}},
+        {"type":"tool_use","id":"opaque-b","name":"Ping","input":{}}
+      ]},
+      {"role":"user","content":[
+        {"type":"tool_result","tool_use_id":"opaque-b","content":[{"type":"tool_reference","tool_name":"Read"}]},
+        {"type":"tool_result","tool_use_id":"opaque-a","is_error":true,
+         "content":[{"type":"text","text":"bad "},{"type":"text","text":"input"}]},
+        {"type":"text","text":"retry"}
+      ]},
+      {"role":"system","content":[{"type":"text","text":"tool update"}]},
+      {"role":"developer","content":"extra instruction"}
+    ])", turns));
+    std::vector<ChatMessage> history;
+    S16_CHECK(parse_openai_chat_messages(turns, history));
+    S16_CHECK(history.size() == 7u && history[4].role == "user" && history[6].role == "system");
+    S16_CHECK(history[1].reasoning_content == "plan" && history[1].tool_calls.size() == 2u);
+    S16_CHECK(history[2].tool_references == std::vector<std::string>{"Read"});
+
+    XtmlEncodeOptions opts;
+    S16_CHECK(JsonValue::parse(R"([
+      {"type":"function","function":{"name":"Ping","parameters":{}}},
+      {"type":"function","function":{"name":"Query","parameters":{"type":"object","required":["args"],
+       "properties":{"args":{"anyOf":[{"enum":["red","blue"]},{"type":"object"}]}}}}},
+      {"type":"web_search_20250305","name":"hosted"},
+      {"type":"web_fetch_20250910","name":"hosted"},
+      {"type":"tool_search_tool_regex","name":"hosted"}
+    ])", opts.tools));
+    for (size_t n = 2u; n < 45u; ++n) {
+        JsonValue function = JsonValue::make_object({{"name", "Tool" + std::to_string(n)},
+            {"parameters", JsonValue::make_object({{"type", "object"}})}});
+        opts.tools.push_back(JsonValue::make_object({{"type", "function"}, {"function", function}}));
+    }
+
+    // Repeated calls can share name, arguments and prose. Match the unique
+    // call IDs before falling back to the content signature on stripped turns.
+    ThinkLruCache cache(64);
+    for (int i = 1; i <= 6; ++i) {
+        const auto id = "opaque-repeat-" + std::to_string(i);
+        ChatMessage assistant;
+        assistant.role = "assistant";
+        assistant.tool_calls.push_back({id, "Ping", "{}", {}, 8});
+        cache.remember("", assistant.tool_calls, "round-" + std::to_string(i));
+        history.push_back(std::move(assistant));
+        ChatMessage tool;
+        tool.role = "tool";
+        tool.tool_call_id = id;
+        S16_CHECK(parse_message_content(JsonValue::make_object({{"result", i}}), tool));
+        history.push_back(std::move(tool));
+    }
+
+    XtmlEncodedPrompt encoded;
+    S16_CHECK(encode_xtml_prompt(tok, history, opts, &cache, encoded));
+    S16_CHECK(encoded.think_lru_restored == 6u);
+    const auto& wire = encoded.wire_debug_str;
+    S16_CHECK(wire.find("hosted") == std::string::npos && wire.find("opaque-blob") == std::string::npos);
+    S16_CHECK(wire.find(R"("name":"Tool44")") != std::string::npos);
+    S16_CHECK(wire.find(R"("args":{"anyOf":[{"enum":["red","blue"]},{"type":"object"}]})") != std::string::npos);
+    S16_CHECK(wire.find(R"(argument key="args" type="object"<|sep|>{"x": [1, 2]})") != std::string::npos);
+    const auto first = wire.find(R"(role="tool" tool="Query" index="1"<|sep|>Error: bad input)");
+    const auto second = wire.find(R"(role="tool" tool="Ping" index="2"<|sep|>Tool reference: Read)");
+    S16_CHECK(first < second && second < wire.find("retry") && wire.find("retry") < wire.find("tool update"));
+    S16_CHECK(wire.find("extra instruction") != std::string::npos);
+
+    size_t cursor = second;
+    for (int i = 1; i <= 6; ++i) {
+        const std::string check = "think<|sep|>round-" + std::to_string(i) + "<|close|>think";
+        cursor = wire.find(check, cursor);
+        S16_CHECK(cursor != std::string::npos);
+        cursor = wire.find(R"(call tool="Ping" index="1"<|sep|><|close|>call)", cursor);
+        S16_CHECK(cursor != std::string::npos);
+        cursor = wire.find(R"(tool="Ping" index="1"<|sep|>{"result":)" + std::to_string(i) + "}", cursor);
+        S16_CHECK(cursor != std::string::npos);
+    }
+    ChatMessage json;
+    json.role = "tool";
+    S16_CHECK(parse_message_content(JsonValue::Array{1, true, nullptr}, json));
+    S16_CHECK(json.content == "[1,true,null]");
+    S16_CHECK(parse_message_content("Tool reference: Run", json));
+    S16_CHECK(json.tool_references.empty());
+}
+
+void test_agent_streaming_policy_and_arguments() {
+    const auto tok = TiktokenTokenizer::build_synthetic();
+    const auto& sp = tok.specials();
+    XtmlEncodeOptions policy;
+    S16_CHECK(JsonValue::parse(R"([
+        {"type":"function","function":{"name":"Run","parameters":{
+          "type":"object","properties":{
+            "code":{"type":"string"},
+            "config":{"oneOf":[{"type":"object"},{"type":"null"}]}
+          },"required":["code","config"],"additionalProperties":false}}},
+        {"type":"function","function":{"name":"Ping","parameters":{}}}
+    ])", policy.tools));
+    const std::string code = "std::cout << \"你好🚀\";\nprint('\\\\')\n# <|open|>example";
+    const std::string nested = R"({"args": [null, true, 1e2, {"quote":"\""}]})";
+
+    auto run = [&](std::string mode, bool parallel, size_t expected, bool violation,
+                   std::string_view raw_json = {}, bool truncate = false) {
+        policy.tool_choice_mode = mode;
+        policy.named_tool_choice = mode == "named" ? "Run" : "";
+        policy.parallel_tool_calls = parallel;
+        XtmlStreamParser parser(tok, true, "call_fixture_", &policy);
+        std::vector<std::string> args(expected);
+        size_t starts = 0u, ends = 0u;
+        std::string reasoning, answer;
+        auto collect = [&](const XtmlStreamStepOutput& out) {
+            reasoning += out.reasoning_delta;
+            answer += out.content_delta;
+            for (const auto& d : out.tool_deltas) {
+                S16_CHECK(d.tool_index < args.size());
+                S16_CHECK(d.call_id == "call_fixture_" + std::to_string(d.tool_index + 1u));
+                if (d.is_call_start) S16_CHECK(d.tool_index == starts++);
+                if (d.is_call_end) S16_CHECK(d.tool_index == ends++);
+                args[d.tool_index] += d.arguments_delta;
+            }
+        };
+        auto special = [&](int32_t id) { collect(parser.push_token(id, S16_TOK_FLAG_IS_SPECIAL)); };
+        auto ordinary = [&](std::string_view bytes) {
+            for (int32_t id : tok.encode_ordinary(bytes, 1u)) collect(parser.push_token(id, 0u));
+        };
+        auto open = [&](std::string_view tag) { special(sp.xtml_open); ordinary(tag); special(sp.xtml_sep); };
+        auto close = [&](std::string_view tag) { special(sp.xtml_close); ordinary(tag); special(sp.xtml_sep); };
+
+        ordinary("plan<|open|><|close|>中文<|sep|>");
+        S16_CHECK(parser.current_channel() == XtmlStreamParser::Channel::kThink);
+        close("think");
+        open("response"); ordinary("prefix<|end_of_msg|> x < 3"); close("response");
+        open("think"); ordinary("more"); close("think");
+        open("tools");
+        open(R"(call tool="Run" index="1")");
+        if (!raw_json.empty()) {
+            open(R"(json type="object")"); ordinary(raw_json); close("json");
+        } else {
+            open(R"(argument key="code" type="string")"); ordinary(code); close("argument");
+            open(R"(argument key="config" type="object")"); ordinary(nested); close("argument");
+        }
+        if (!truncate) {
+            close("call");
+            if (mode != "named") {
+                open(R"(call tool="Ping" index="2")"); close("call");
+                open(R"(call tool="Ping" index="3")"); close("call");
+            }
+            close("tools"); close("message"); special(sp.eos);
+        }
+        collect(parser.finish());
+        S16_CHECK(parser.tool_violation() == violation);
+        S16_CHECK(reasoning == "plan中文more" && answer == "prefix x < 3");
+        S16_CHECK(starts == expected && ends == expected && parser.completed_tool_calls().size() == expected);
+        for (size_t i = 0; i < expected; ++i) {
+            const auto& call = parser.completed_tool_calls()[i];
+            S16_CHECK(call.arguments_json == args[i]);
+            S16_CHECK(call.index_1based == static_cast<int32_t>(i + 1u));
+            if (i == 0u) {
+                S16_CHECK(call.name == "Run");
+                S16_CHECK(call.arguments_obj.get_or_null("code").as_string() == code);
+                S16_CHECK(call.arguments_obj.get_or_null("config").get_or_null("args").size() == 4u);
+            } else {
+                S16_CHECK(call.name == "Ping" && args[i] == "{}");
+            }
+        }
+    };
+    run("auto", true, 3, false);
+    run("none", true, 0, false);
+    run("required", false, 1, false);
+    run("any", true, 3, false);
+    run("named", true, 1, false);
+    run("named", true, 1, false, "{\"code\":" + JsonValue(code).dump_compact() + ",\"config\":" + nested + "}");
+    run("named", true, 0, true, R"({"code":"missing required property"})");
+    run("named", true, 0, true, R"([1,2])");
+    run("named", true, 0, true, "{}", true);
+    policy.tools = JsonValue::make_array();
+    run("auto", true, 0, false);
+}
+
 /* ============================================================================
  * 6. </think>-Deferred JSON Schema Constrained-Decoding Grammar Engine Tests
  * ============================================================================ */
@@ -749,6 +932,8 @@ int main() {
     S16_RUN_TEST(test_tiktoken_bpe_and_anti_injection_provenance);
     S16_RUN_TEST(test_xtml_wire_encoder_and_think_lru);
     S16_RUN_TEST(test_xtml_streaming_parser_and_provenance);
+    S16_RUN_TEST(test_agent_history_and_midturn_tool_updates);
+    S16_RUN_TEST(test_agent_streaming_policy_and_arguments);
     S16_RUN_TEST(test_deferred_json_schema_grammar_engine);
     S16_RUN_TEST(test_image_decoders_and_moonvit_patchifier);
     std::printf("=== ALL %d XTML/TOKENIZER/GRAMMAR/VISION UNIT TESTS PASSED ===\n", g_tests_run);

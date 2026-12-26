@@ -470,6 +470,7 @@ struct PdaFrame {
         kUnicode = 2u
     };
     StrEsc      str_esc       = StrEsc::kNormal;
+    bool        unrestricted_string = false;
     uint8_t     utf8_cont_rem = 0u;
     uint32_t    char_len      = 0u;
     std::string str_decoded{};
@@ -761,6 +762,7 @@ void step_pda_byte(
                 if (!is_any && (!nd || nd->kind != SchemaNode::Kind::kString)) return;
                 if (nd && nd->has_enum_strings && nd->enum_strings.empty()) return;
                 f.kind = PdaFrame::Kind::kString;
+                f.unrestricted_string = !nd || (!nd->has_enum_strings && nd->max_length == UINT32_MAX);
                 out.push_back(std::move(th));
                 return;
             }
@@ -1552,12 +1554,73 @@ void EngineVocabTable::init_for_model(
  * 4. EngineJsonSchemaGrammar & EngineDeferredGrammarState Implementation
  * ============================================================================ */
 
+// The HTTP layer supplies the same normalized function descriptors for all APIs.
+// A call is a sequence of XTML headers and separately constrained JSON values.
+// Branch-local cursors share this immutable plan across speculative siblings.
+using SchemaPtr = std::shared_ptr<const EngineJsonSchemaGrammar>;
+
+struct ToolPlan {
+    struct Field {
+        std::string attr;
+        bool required;
+        SchemaPtr schema;
+        std::vector<std::string> types;
+    };
+    struct Function {
+        std::string attr;
+        std::vector<Field> fields;
+        SchemaPtr object;
+        bool raw_object = false;
+        size_t min_fields = 0;
+        size_t max_fields = SIZE_MAX;
+    };
+    std::vector<Function> functions;
+    bool required = false;
+    bool parallel = true;
+};
+
+static std::string tool_attr(std::string_view name) {
+    std::string out;
+    for (char c : name) {
+        if (c == '&') out += "&amp;";
+        else if (c == '"') out += "&quot;";
+        else out += c;
+    }
+    return out;
+}
+
+struct ToolCursor {
+    enum class Step { Text, AfterText, Calls, Fields, Value, AfterObject, AfterTools, Done };
+    struct Tag {
+        std::string header;
+        Step next;
+        size_t index = 0;
+        std::string type{};
+    };
+    std::shared_ptr<const ToolPlan> plan;
+    Step step = Step::Text;
+    size_t calls = 0, function = 0;
+    std::vector<bool> used;
+    std::vector<Tag> headers;
+    std::string prefix, type;
+    SchemaPtr schema;
+    std::shared_ptr<EngineJsonSchemaGrammar::PdaState> value;
+    bool started = false;
+
+    bool can_close_value() const;
+    std::vector<Tag> tags(bool open) const;
+    bool consume(const S16ModelConfig&, const EngineVocabTable&, int32_t);
+    uint32_t mask(const S16ModelConfig&, const EngineVocabTable&, std::vector<uint8_t>&) const;
+};
+
 struct EngineJsonSchemaGrammar::PdaState {
+    ToolCursor tool{};
     std::vector<PdaThread> threads{};
     bool                   is_root_one_of = false;
 };
 
 struct EngineJsonSchemaGrammar::Impl {
+    std::shared_ptr<const ToolPlan> tools;
     std::vector<SchemaNode> nodes{};
     int32_t                 root_idx = -1;
 
@@ -1609,10 +1672,51 @@ struct EngineJsonSchemaGrammar::Impl {
                               : SchemaNode::Kind::kAnyOf;
                 nodes.push_back(std::move(ch));
                 std::vector<int32_t> br;
+                // Match the HTTP validator. An object union's alternatives
+                // inherit the common property schemas and required keys.
+                const auto* type = nj.find("type");
+                const bool object_type = type && type->is_string() && type->str_val == "object";
+                const bool object_union = object_type || nj.contains("properties") ||
+                    nj.contains("required") || nj.contains("additionalProperties");
+                SchemaJson common;
+                if (object_union) {
+                    common = nj;
+                    common.erase(kw);
+                }
                 for (const auto& opt : opts->arr_val) {
-                    const int32_t ci = compile_node(opt, root, depth + 1u, out_err);
+                    const SchemaJson* arm = &opt;
+                    SchemaJson merged;
+                    if (object_union) {
+                        if (const auto* ref = opt.find("$ref"); ref && ref->is_string()) {
+                            arm = resolve_ref(ref->str_val, root);
+                            if (!arm) {
+                                if (out_err) *out_err = "Unresolvable object union reference";
+                                return -1;
+                            }
+                        }
+                        if (arm->is_bool() && !arm->b_val) continue;
+                        const auto* branch_type = arm->find("type");
+                        if (object_type && branch_type && branch_type->is_string() &&
+                            branch_type->str_val != "object") continue;
+                        if (!arm->is_object() && !arm->is_bool()) {
+                            if (out_err) *out_err = "Invalid object union branch";
+                            return -1;
+                        }
+                        merged = common;
+                        SchemaJson all;
+                        if (const auto* prev = merged.find("allOf")) all = *prev;
+                        all.type = SchemaJson::Type::kArray;
+                        all.arr_val.push_back(*arm);
+                        merged.set("allOf", std::move(all));
+                        arm = &merged;
+                    }
+                    const int32_t ci = compile_node(*arm, root, depth + 1u, out_err);
                     if (ci < 0) return -1;
                     br.push_back(ci);
+                }
+                if (br.empty()) {
+                    if (out_err) *out_err = "No compatible object union branch";
+                    return -1;
                 }
                 nodes[static_cast<size_t>(my_idx)].branch_indices = std::move(br);
                 return my_idx;
@@ -1633,14 +1737,31 @@ struct EngineJsonSchemaGrammar::Impl {
                     for (const auto& kv : res->obj_val) {
                         if (kv.first == "properties" && merged.contains("properties")) {
                             SchemaJson props = *merged.find("properties");
-                            for (const auto& pkv : kv.second.obj_val) props.set(pkv.first, pkv.second);
+                            for (const auto& [name, value] : kv.second.obj_val) {
+                                const auto* prior = props.find(name);
+                                if (prior && prior->is_object() && value.is_object()) {
+                                    SchemaJson all, refinement;
+                                    all.type = SchemaJson::Type::kArray;
+                                    all.arr_val = {*prior, value};
+                                    refinement.set("allOf", std::move(all));
+                                    props.set(name, std::move(refinement));
+                                } else {
+                                    props.set(name, value);
+                                }
+                            }
                             merged.set("properties", std::move(props));
                         } else if (kv.first == "required" && merged.contains("required")) {
                             SchemaJson reqs = *merged.find("required");
                             for (const auto& rv : kv.second.arr_val) reqs.arr_val.push_back(rv);
                             merged.set("required", std::move(reqs));
-                        } else if (!merged.contains(kv.first)) {
+                        } else if (!merged.contains(kv.first) ||
+                                   (kv.first == "additionalProperties" && kv.second.is_bool() && !kv.second.b_val)) {
                             merged.set(kv.first, kv.second);
+                        } else if (kv.second.is_number()) {
+                            const double before = merged.find(kv.first)->num_val;
+                            const double after = kv.second.num_val;
+                            if ((kv.first.starts_with("min") && after > before) ||
+                                (kv.first.starts_with("max") && after < before)) merged.set(kv.first, kv.second);
                         }
                     }
                 }
@@ -1893,7 +2014,7 @@ struct EngineJsonSchemaGrammar::Impl {
 };
 
 EngineJsonSchemaGrammar::EngineJsonSchemaGrammar(std::shared_ptr<Impl> impl) noexcept
-    : impl_(std::move(impl))
+    : impl_(std::move(impl)), root_(impl_ ? impl_->root_idx : -1)
 {}
 
 std::shared_ptr<const EngineJsonSchemaGrammar> EngineJsonSchemaGrammar::compile_utf8(
@@ -1905,6 +2026,65 @@ std::shared_ptr<const EngineJsonSchemaGrammar> EngineJsonSchemaGrammar::compile_
         return nullptr;
     }
     auto impl = std::make_shared<Impl>();
+    if (const auto* mode = parsed.find("s16_tool_choice"); mode && mode->is_string()) {
+        const auto* functions = parsed.find("tools");
+        if (!functions || !functions->is_array()) return nullptr;
+        auto policy = std::make_shared<ToolPlan>();
+        const auto* name = parsed.find("name");
+        const auto* parallel = parsed.find("parallel_tool_calls");
+        policy->required = mode->str_val == "named" || mode->str_val == "required";
+        policy->parallel = !parallel || !parallel->is_bool() || parallel->b_val;
+        for (const auto& entry : functions->arr_val) {
+            if (mode->str_val == "none") break;
+            const auto* fn = entry.find("function");
+            const auto* id = fn ? fn->find("name") : nullptr;
+            if (!id || !id->is_string() || id->str_val.empty()) return nullptr;
+            if (mode->str_val == "named" && (!name || name->str_val != id->str_val)) continue;
+            auto& spec = policy->functions.emplace_back();
+            spec.attr = tool_attr(id->str_val);
+            const auto* params = fn->find("parameters");
+            if (!params || params->is_null()) continue;
+            auto obj = std::make_shared<Impl>();
+            obj->root_idx = obj->compile_node(*params, *params, 0u, out_err);
+            if (obj->root_idx < 0) return nullptr;
+            spec.object = std::make_shared<EngineJsonSchemaGrammar>(obj);
+            const auto& root = obj->nodes[obj->root_idx];
+            // Union roots and open dictionaries need a whole-object PDA.
+            spec.raw_object = (root.kind != SchemaNode::Kind::kObject &&
+                               root.kind != SchemaNode::Kind::kAny) ||
+                              (root.allow_additional && root.min_properties > root.properties.size()) ||
+                              (root.properties.empty() && (root.min_properties ||
+                                 root.additional_schema_idx >= 0 || (root.allow_additional && params->find("additionalProperties"))));
+            spec.min_fields = root.min_properties;
+            spec.max_fields = root.max_properties;
+            for (const auto& prop : root.properties) {
+                auto schema = std::make_shared<EngineJsonSchemaGrammar>(obj);
+                schema->root_ = prop.schema_idx;
+                ToolPlan::Field field{tool_attr(prop.name), prop.required, schema, {}};
+                const auto initial = schema->initial_state();
+                auto add = [&](const char* type, std::string_view starters) {
+                    for (auto c : starters) {
+                        if (schema->can_accept_byte(*initial, c)) {
+                            field.types.emplace_back(type);
+                            break;
+                        }
+                    }
+                };
+                add("string", "\"");
+                add("number", "-0123456789");
+                add("boolean", "tf");
+                add("null", "n");
+                add("array", "[");
+                add("object", "{");
+                spec.fields.push_back(std::move(field));
+            }
+        }
+        if (policy->required && policy->functions.empty()) return nullptr;
+        impl->tools = std::move(policy);
+        impl->nodes.emplace_back();
+        impl->root_idx = 0;
+        return std::make_shared<EngineJsonSchemaGrammar>(std::move(impl));
+    }
     impl->root_idx = impl->compile_node(parsed, parsed, 0u, out_err);
     if (impl->root_idx < 0) {
         return nullptr;
@@ -1913,20 +2093,21 @@ std::shared_ptr<const EngineJsonSchemaGrammar> EngineJsonSchemaGrammar::compile_
 }
 
 bool EngineJsonSchemaGrammar::valid() const noexcept {
-    return impl_ && impl_->root_idx >= 0 && !impl_->nodes.empty();
+    return impl_ && root_ >= 0 && static_cast<size_t>(root_) < impl_->nodes.size();
 }
 
 std::shared_ptr<EngineJsonSchemaGrammar::PdaState> EngineJsonSchemaGrammar::initial_state() const {
     auto st = std::make_shared<PdaState>();
     if (!valid()) return st;
 
+    st->tool.plan = impl_->tools;
     st->is_root_one_of =
-        (impl_->nodes[static_cast<size_t>(impl_->root_idx)].kind == SchemaNode::Kind::kOneOf);
+        (impl_->nodes[static_cast<size_t>(root_)].kind == SchemaNode::Kind::kOneOf);
 
     PdaThread init{};
     PdaFrame rf{};
     rf.kind     = PdaFrame::Kind::kDispatch;
-    rf.node_idx = impl_->root_idx;
+    rf.node_idx = root_;
     init.stack.push_back(std::move(rf));
     st->threads.push_back(std::move(init));
     expand_top_choices(impl_->nodes, st->threads);
@@ -2029,6 +2210,224 @@ bool EngineJsonSchemaGrammar::validate_document(
     return true;
 }
 
+static std::string string_body(std::string_view raw) {
+    SchemaJson j;
+    j.type = SchemaJson::Type::kString;
+    j.str_val = raw;
+    std::string quoted = j.dump_sorted_compact();
+    return quoted.substr(1, quoted.size() - 2);
+}
+
+bool ToolCursor::can_close_value() const {
+    if (!schema || !value) return false;
+    if (type != "string") return schema->is_complete(*value);
+    auto end = schema->clone_state(*value);
+    return schema->advance_bytes(*end, "\"", true) && schema->is_complete(*end);
+}
+
+std::vector<ToolCursor::Tag> ToolCursor::tags(bool open) const {
+    std::vector<Tag> out;
+    switch (step) {
+        case Step::Text:
+            if (!open) out.push_back({"response", Step::AfterText});
+            break;
+        case Step::AfterText:
+            if (open && !plan->functions.empty()) out.push_back({"tools", Step::Calls});
+            if (!open && !plan->required) out.push_back({"message", Step::Done});
+            break;
+        case Step::Calls:
+            if (open && (!calls || plan->parallel)) {
+                for (size_t i = 0; i < plan->functions.size(); ++i)
+                    out.push_back({"call tool=\"" + plan->functions[i].attr + "\" index=\"" +
+                                    std::to_string(calls + 1) + "\"", Step::Fields, i});
+            }
+            if (!open && calls) out.push_back({"tools", Step::AfterTools});
+            break;
+        case Step::Fields: {
+            const auto& fn = plan->functions[function];
+            if (fn.raw_object) {
+                if (open) out.push_back({"json type=\"object\"", Step::Value, 0, "json"});
+                break;
+            }
+            const size_t count = std::count(used.begin(), used.end(), true);
+            size_t missing = 0;
+            for (size_t i = 0; i < fn.fields.size(); ++i)
+                if (!used[i] && fn.fields[i].required) ++missing;
+            const bool can_close = !missing && count >= fn.min_fields;
+            for (size_t i = 0; i < fn.fields.size(); ++i) {
+                if (used[i]) continue;
+                const auto& f = fn.fields[i];
+                // Optional arguments must leave room for every required argument.
+                if (open && count < fn.max_fields && (f.required || count + missing < fn.max_fields)) {
+                    for (const auto& t : f.types)
+                        out.push_back({"argument key=\"" + f.attr + "\" type=\"" + t + "\"",
+                                       Step::Value, i, t});
+                }
+            }
+            if (!open && can_close) out.push_back({"call", Step::Calls});
+            break;
+        }
+        case Step::Value:
+            if (!open && can_close_value()) {
+                if (type == "json") out.push_back({"json", Step::AfterObject});
+                else out.push_back({"argument", Step::Fields});
+            }
+            break;
+        case Step::AfterObject:
+            if (!open) out.push_back({"call", Step::Calls});
+            break;
+        case Step::AfterTools:
+            if (!open) out.push_back({"message", Step::Done});
+            break;
+        case Step::Done: break;
+    }
+    return out;
+}
+
+static bool value_start(std::string_view type, char c) {
+    if (type == "json" || type == "object") return c == '{';
+    if (type == "array") return c == '[';
+    if (type == "number") return c == '-' || (c >= '0' && c <= '9');
+    if (type == "boolean") return c == 't' || c == 'f';
+    if (type == "null") return c == 'n';
+    return type == "string";
+}
+
+bool ToolCursor::consume(const S16ModelConfig& cfg, const EngineVocabTable& vocab, int32_t id) {
+    if (headers.empty()) {
+        if (id == cfg.xtml_open_token_id || id == cfg.xtml_close_token_id) {
+            headers = tags(id == cfg.xtml_open_token_id);
+            return !headers.empty();
+        }
+        if (id == cfg.eos_token_id)
+            return step == Step::Done || (step == Step::AfterText && !plan->required)
+                   || step == Step::AfterTools;
+        if (!vocab.is_valid_ordinary_token(id)) return false;
+        if (step == Step::Text) return true;
+        if (step != Step::Value) return false;
+        auto bytes = vocab.token_bytes(id);
+        if (bytes.empty() || (!started && !value_start(type, bytes[0]))) return false;
+        started = true;
+        if (value.use_count() > 1) value = schema->clone_state(*value);
+        if (type == "string") return schema->advance_bytes(*value, string_body(bytes), true);
+        return schema->advance_bytes(*value, bytes, true);
+    }
+
+    if (id != cfg.xtml_sep_token_id) {
+        if (!vocab.is_valid_ordinary_token(id)) return false;
+        prefix += vocab.token_bytes(id);
+        std::erase_if(headers, [&](const Tag& t) { return !t.header.starts_with(prefix); });
+        return !headers.empty();
+    }
+    for (const auto& tag : headers) {
+        if (tag.header != prefix) continue;
+        if (step == Step::Calls && tag.next == Step::Fields) {
+            function = tag.index;
+            used.assign(plan->functions[function].fields.size(), false);
+            ++calls;
+        } else if (tag.next == Step::Value) {
+            const auto& fn = plan->functions[function];
+            type = tag.type;
+            started = false;
+            if (type == "json") schema = fn.object;
+            else {
+                used[tag.index] = true;
+                schema = fn.fields[tag.index].schema;
+            }
+            value = schema->initial_state();
+            if (type == "string" && !schema->advance_bytes(*value, "\"", true)) return false;
+        } else if (step == Step::Value) {
+            value.reset();
+            schema.reset();
+        }
+        step = tag.next;
+        prefix.clear();
+        headers.clear();
+        return true;
+    }
+    return false;
+}
+
+// Unquoted XTML string bodies are escaped before PDA ingestion. For unrestricted
+// strings only UTF-8 continuation state varies, even across BPE boundaries.
+static bool utf8_prefix(std::string_view piece, unsigned left) {
+    for (unsigned char c : piece) {
+        if (left) {
+            if ((c & 0xc0) != 0x80) return false;
+            --left;
+        } else if (c >= 0x80) {
+            if (c < 0xc2 || c > 0xf4) return false;
+            left = c < 0xe0 ? 1 : (c < 0xf0 ? 2 : 3);
+        }
+    }
+    return true;
+}
+
+uint32_t ToolCursor::mask(const S16ModelConfig& cfg, const EngineVocabTable& vocab,
+                          std::vector<uint8_t>& allowed) const {
+    uint32_t count = 0;
+    auto allow = [&](int32_t id) {
+        if (id >= 0 && size_t(id) < allowed.size() && !allowed[id]) {
+            allowed[id] = 1;
+            ++count;
+        }
+    };
+    bool first[256]{};
+    // Inspect the surviving PDA branch after dispatch. A nullable string, or
+    // a string nested in an array/object, can now take the same fast path.
+    const PdaFrame* plain = nullptr;
+    if (headers.empty() && step == Step::Value && value->threads.size() == 1) {
+        const auto& stack = value->threads.front().stack;
+        if (!stack.empty() && stack.back().kind == PdaFrame::Kind::kString &&
+            stack.back().unrestricted_string && stack.back().str_esc == PdaFrame::StrEsc::kNormal)
+            plain = &stack.back();
+    }
+    if (!headers.empty()) {
+        for (const auto& tag : headers) {
+            if (prefix == tag.header) allow(cfg.xtml_sep_token_id);
+            else first[uint8_t(tag.header[prefix.size()])] = true;
+        }
+    } else {
+        if (!tags(true).empty()) allow(cfg.xtml_open_token_id);
+        if (!tags(false).empty()) allow(cfg.xtml_close_token_id);
+        if (step == Step::Done || (step == Step::AfterText && !plan->required)
+                || step == Step::AfterTools) allow(cfg.eos_token_id);
+        if (step != Step::Text && step != Step::Value) return count;
+        if (step == Step::Value && (!plain || type != "string")) {
+            for (unsigned b = 0; b < 256; ++b) {
+                const char c = static_cast<char>(b);
+                if (!started && !value_start(type, c)) continue;
+                first[b] = type == "string"
+                    ? schema->can_accept_bytes(*value, string_body({&c, 1}), true)
+                    : schema->can_accept_byte(*value, b, true);
+            }
+        }
+    }
+    for (uint32_t i = 0; i < vocab.base_bpe_vocab(); ++i) {
+        if (!vocab.is_valid_ordinary_token(i)) continue;
+        auto piece = vocab.token_bytes(i);
+        if (piece.empty()) continue;
+        if (!headers.empty()) {
+            if (!first[uint8_t(piece[0])]) continue;
+            for (const auto& t : headers) {
+                if (std::string_view(t.header).substr(prefix.size()).starts_with(piece)) {
+                    allow(i);
+                    break;
+                }
+            }
+        } else if (step == Step::Text) allow(i);
+        else if (plain && (type == "string" ||
+                 std::none_of(piece.begin(), piece.end(), [](unsigned char b) {
+                     return b < 0x20 || b == '"' || b == '\\';
+                 }))) {
+            if (utf8_prefix(piece, plain->utf8_cont_rem)) allow(i);
+        } else if (first[uint8_t(piece[0])] && (piece.size() == 1 ||
+                    (type == "string" ? schema->can_accept_bytes(*value, string_body(piece), true)
+                                      : schema->can_accept_bytes(*value, piece, true)))) allow(i);
+    }
+    return count;
+}
+
 /* ============================================================================
  * 5. EngineDeferredGrammarState (Per-Slot & Per-Speculative-Tree-Node Lifecycle)
  * ============================================================================ */
@@ -2071,63 +2470,27 @@ bool EngineDeferredGrammarState::advance_token(
     const uint32_t base_v = model_base_bpe_vocab(cfg);
     const bool is_special =
         (static_cast<uint32_t>(token_id) >= base_v);
-    const int32_t legacy_eos =
-        (S16_TOK_LEGACY_EOS < static_cast<int32_t>(cfg.vocab_size))
-            ? S16_TOK_LEGACY_EOS
-            : (cfg.bos_token_id + 1);
-
-    /* 1. Dormant inside `<|open|>think ... <|close|>think<|sep|>`:
-     *    Allow ordinary BPE tokens and XTML structural tags; forbid premature EOS/undefined specials! */
+    // The channel is unconstrained text. Only a complete close tag can
+    // transition to the response, even halfway down a speculative branch.
     if (phase == Phase::kDormantInThink) {
-        if (is_special) {
-            if (token_id == cfg.eos_token_id || token_id == legacy_eos ||
-                token_id == cfg.bos_token_id || token_id == cfg.pad_token_id) {
-                phase = Phase::kDead;
-                return false;
-            }
+        if (hdr_state == TagHdrState::kNone) {
+            if (vocab.is_valid_ordinary_token(token_id)) return true;
             if (token_id == cfg.xtml_close_token_id) {
                 hdr_state = TagHdrState::kInClose;
                 hdr_buf.clear();
                 return true;
             }
-            if (token_id == cfg.xtml_open_token_id) {
-                if (hdr_state == TagHdrState::kInClose && hdr_buf == "think") {
-                    phase     = Phase::kAwaitingResponseOpen;
-                    hdr_state = TagHdrState::kInOpen;
-                    hdr_buf.clear();
-                    return true;
-                }
-                hdr_state = TagHdrState::kNone;
-                hdr_buf.clear();
-                return true;
-            }
-            if (token_id == cfg.xtml_sep_token_id) {
-                if (hdr_state == TagHdrState::kInClose && hdr_buf == "think") {
-                    phase     = Phase::kAwaitingResponseOpen;
-                    hdr_state = TagHdrState::kNone;
-                    hdr_buf.clear();
-                    return true;
-                }
-                hdr_state = TagHdrState::kNone;
-                hdr_buf.clear();
-                return true;
-            }
-            phase = Phase::kDead;
-            return false;
-        }
-
-        if (!vocab.is_valid_ordinary_token(token_id)) {
-            phase = Phase::kDead;
-            return false;
-        }
-        if (hdr_state == TagHdrState::kInClose) {
+        } else if (token_id == cfg.xtml_sep_token_id && hdr_buf == "think") {
+            phase = Phase::kAwaitingResponseOpen;
+            hdr_state = TagHdrState::kNone;
+            hdr_buf.clear();
+            return true;
+        } else if (vocab.is_valid_ordinary_token(token_id)) {
             hdr_buf.append(vocab.token_bytes(token_id));
-            if (hdr_buf.size() > 16u) {
-                hdr_state = TagHdrState::kNone;
-                hdr_buf.clear();
-            }
+            if (std::string_view("think").starts_with(hdr_buf)) return true;
         }
-        return true;
+        phase = Phase::kDead;
+        return false;
     }
 
     /* 2. Awaiting `<|open|>response<|sep|>` after `</think>` to strictly arm JSON Schema! */
@@ -2175,6 +2538,17 @@ bool EngineDeferredGrammarState::advance_token(
         }
         phase = Phase::kDead;
         return false;
+    }
+
+    if (pda_state && pda_state->tool.plan) {
+        auto& cursor = pda_state->tool;
+        if (!cursor.consume(cfg, vocab, token_id)) {
+            phase = Phase::kDead;
+            return false;
+        }
+        if (cursor.step == ToolCursor::Step::Done || token_id == cfg.eos_token_id)
+            phase = Phase::kCompletedResponse;
+        return true;
     }
 
     /* 3. Active inside `<|open|>response<|sep|>`: strict JSON Schema PDA enforcement! */
@@ -2295,17 +2669,29 @@ uint32_t EngineDeferredGrammarState::compute_allowed_mask(
     };
 
     const uint32_t base_v = std::min<uint32_t>(model_base_bpe_vocab(cfg), V);
-    if (phase == Phase::kDormantInThink) {
-        for (uint32_t tid = 0u; tid < base_v; ++tid) {
-            if (vocab.is_valid_ordinary_token(static_cast<int32_t>(tid))) {
-                allow_id(static_cast<int32_t>(tid));
+    if (phase == Phase::kDormantInThink || phase == Phase::kAwaitingResponseOpen) {
+        const bool thinking = phase == Phase::kDormantInThink;
+        if (hdr_state == TagHdrState::kNone) {
+            if (thinking) {
+                for (uint32_t i = 0; i < base_v; ++i)
+                    if (vocab.is_valid_ordinary_token(i)) allow_id(i);
+            }
+            allow_id(thinking ? cfg.xtml_close_token_id : cfg.xtml_open_token_id);
+        } else {
+            const std::string_view target = thinking ? "think" : "response";
+            if (hdr_buf == target) allow_id(cfg.xtml_sep_token_id);
+            else if (target.starts_with(hdr_buf)) {
+                const auto suffix = target.substr(hdr_buf.size());
+                for (uint32_t i = 0; i < base_v; ++i)
+                    if (vocab.is_valid_ordinary_token(i) && suffix.starts_with(vocab.token_bytes(i)))
+                        allow_id(i);
             }
         }
-        allow_id(cfg.xtml_close_token_id);
-        allow_id(cfg.xtml_sep_token_id);
-        allow_id(cfg.xtml_open_token_id);
         return count;
     }
+
+    if (pda_state && pda_state->tool.plan)
+        return pda_state->tool.mask(cfg, vocab, out_allowed);
 
     if (phase == Phase::kActiveInResponse && hdr_state == TagHdrState::kNone) {
         if (!grammar || !pda_state || pda_state->threads.empty()) return 0u;

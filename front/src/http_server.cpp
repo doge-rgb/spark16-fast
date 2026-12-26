@@ -232,8 +232,15 @@ private:
     bool finished_ = false;
 };
 
+struct PendingPost {
+    std::atomic<uint64_t>& count;
+    bool active = false;
+    ~PendingPost() { if (active) --count; }
+};
+
 /* Reads one complete HTTP/1.1 request (supports Content-Length and Transfer-Encoding: chunked) */
-bool read_http_request(int fd, std::string& rx_buf, HttpRequest& out_req, int timeout_ms) {
+bool read_http_request(int fd, std::string& rx_buf, HttpRequest& out_req, int timeout_ms,
+                       PendingPost& post) {
     out_req = HttpRequest{};
 
     auto recv_more = [&](int wait_ms) -> bool {
@@ -295,6 +302,10 @@ bool read_http_request(int fd, std::string& rx_buf, HttpRequest& out_req, int ti
 
     rx_buf.erase(0u, hdr_end + 4u);
 
+    if (out_req.method == "POST") {
+        ++post.count;
+        post.active = true;
+    }
     if (to_lower(out_req.header("expect")) == "100-continue") {
         (void)send_all_str(fd, "HTTP/1.1 100 Continue\r\n\r\n");
     }
@@ -386,38 +397,142 @@ void extract_openai_thinking_controls(
     }
 }
 
-void extract_tool_choice_opts(
-    const JsonValue& tc_val,
-    XtmlEncodeOptions& inout_opts)
-{
-    if (tc_val.is_string()) {
-        const std::string s = tc_val.as_string();
-        if (s == "none" || s == "required" || s == "auto") {
-            inout_opts.tool_choice_mode = s;
-        } else if (s == "any") {
-            inout_opts.tool_choice_mode = "required";
+/* All three wire formats share one declaration and one generation policy. */
+bool parse_tool_options(const JsonValue& body, const std::vector<ChatMessage>& history,
+                        XtmlEncodeOptions& opts, std::string* err) {
+    auto fail = [&](const char* what) {
+        if (err) *err = what;
+        return false;
+    };
+    const auto& tools = body.get_or_null("tools");
+    if (!tools.is_null() && !tools.is_array()) return fail("Expected a tools array");
+    opts.tools = JsonValue::make_array();
+    std::unordered_set<std::string> declared, deferred;
+    for (const auto& item : tools.as_array()) {
+        const auto& kind = item.get_or_null("type");
+        // Hosted services are unavailable locally. Only the client's functions
+        // confer capabilities, never a discovery result in message history.
+        if (kind.as_string().starts_with("web_search") ||
+            kind.as_string().starts_with("web_fetch") ||
+            kind.as_string().starts_with("tool_search_tool_")) continue;
+        if (!item.is_object() || (!kind.is_null() && kind.as_string() != "function" &&
+                                  kind.as_string() != "custom")) {
+            return fail("Expected a function tool declaration");
         }
-    } else if (tc_val.is_object()) {
-        const std::string tp = tc_val.get_or_null("type").as_string();
-        if (tp == "none") {
-            inout_opts.tool_choice_mode = "none";
-        } else if (tp == "any" || tp == "required") {
-            inout_opts.tool_choice_mode = "required";
-        } else if (tp == "function") {
-            const std::string nm =
-                tc_val.get_or_null("function").get_or_null("name").as_string();
-            if (!nm.empty()) {
-                inout_opts.tool_choice_mode  = "named";
-                inout_opts.named_tool_choice = nm;
-            }
-        } else if (tp == "tool") {
-            const std::string nm = tc_val.get_or_null("name").as_string();
-            if (!nm.empty()) {
-                inout_opts.tool_choice_mode  = "named";
-                inout_opts.named_tool_choice = nm;
-            }
+        JsonValue fn = item.contains("function") ? item.get_or_null("function") : item;
+        const auto name = fn.get_or_null("name").as_string();
+        if (trim_sv(name).empty() || !declared.insert(name).second) {
+            return fail("Each tool must have a distinct, nonempty name");
         }
+        if (fn.get_or_null("defer_loading").as_bool() || item.get_or_null("defer_loading").as_bool()) {
+            deferred.insert(name);
+        }
+        fn.erase("defer_loading");
+        fn.erase("type");
+        fn.erase("cache_control");
+        if (fn.contains("input_schema")) {
+            fn.set("parameters", fn.get_or_null("input_schema"));
+            fn.erase("input_schema");
+        }
+        if (fn.get_or_null("parameters").is_null()) {
+            fn.set("parameters", JsonValue::make_object({{"type", "object"}}));
+        }
+        if (!fn.get_or_null("parameters").is_object()) return fail("Expected a tool schema object");
+        opts.tools.push_back(JsonValue::make_object({
+            {"type", "function"}, {"function", std::move(fn)}}));
     }
+
+    const auto& choice = body.get_or_null("tool_choice");
+    const auto& parallel = body.get_or_null("parallel_tool_calls");
+    const auto& disable = choice.get_or_null("disable_parallel_tool_use");
+    if ((!parallel.is_null() && !parallel.is_bool()) || (!disable.is_null() && !disable.is_bool())) {
+        return fail("Parallel tool controls must be boolean");
+    }
+    opts.parallel_tool_calls = parallel.as_bool(true) && !disable.as_bool();
+    const auto mode = choice.is_null() ? "auto" : choice.is_string() ?
+                      choice.as_string() : choice.get_or_null("type").as_string();
+    if (mode == "auto" || mode == "none") {
+        opts.tool_choice_mode = mode;
+    } else if (mode == "any" || mode == "required") {
+        if (declared.empty()) return fail("Required tool choice needs at least one tool");
+        opts.tool_choice_mode = "required";
+    } else if (mode == "function" || mode == "tool") {
+        const auto& fn = choice.contains("function") ? choice.get_or_null("function") : choice;
+        opts.named_tool_choice = fn.get_or_null("name").as_string();
+        if (!declared.count(opts.named_tool_choice)) return fail("Named tool is not declared");
+        opts.tool_choice_mode = "named";
+    } else {
+        return fail("Invalid tool_choice");
+    }
+
+    // Discovery narrows an existing client allowlist. Plain clients without a
+    // callable ToolSearch must still see every declared function.
+    if (declared.contains("ToolSearch") && !deferred.contains("ToolSearch") && !deferred.empty()) {
+        deferred.erase(opts.named_tool_choice);
+        for (const auto& message : history) {
+            if (message.role == "assistant") {
+                for (const auto& call : message.tool_calls) deferred.erase(call.name);
+            } else if (message.role == "tool") {
+                for (const auto& name : message.tool_references) deferred.erase(name);
+            }
+        }
+        std::erase_if(opts.tools.mutable_array(), [&](const JsonValue& item) {
+            return deferred.contains(item.get_or_null("function").get_or_null("name").as_string());
+        });
+    }
+    return true;
+}
+
+/* Clients can append system updates between a call and its result. Keep
+ * the result adjacent to the assistant, without moving dynamic declarations. */
+void fold_system_messages(std::vector<ChatMessage>& messages) {
+    std::string instructions;
+    std::erase_if(messages, [&](const ChatMessage& message) {
+        if (message.role != "system" || message.dynamic_tools.size() || !message.name.empty()) {
+            return false;
+        }
+        if (!instructions.empty()) instructions += '\n';
+        instructions += message.flattened_text();
+        return true;
+    });
+    if (!instructions.empty()) {
+        ChatMessage system;
+        system.role = "system";
+        system.content = std::move(instructions);
+        messages.insert(messages.begin(), std::move(system));
+    }
+}
+
+bool requires_call(const XtmlEncodeOptions& opts) {
+    return opts.tool_choice_mode == "required" || opts.tool_choice_mode == "named";
+}
+
+bool invalid_tool_turn(const XtmlEncodeOptions& opts, const XtmlStreamParser& parser, bool length) {
+    return parser.tool_violation() ||
+           (!length && requires_call(opts) && parser.completed_tool_calls().empty());
+}
+
+bool request_grammar(const XtmlEncodeOptions& opts, std::string& grammar, std::string& err) {
+    if (opts.response_format_type == "json_schema" || opts.response_format_type == "json_object") {
+        if (requires_call(opts)) {
+            err = "Cannot force a tool and a structured response in the same turn";
+            return false;
+        }
+        JsonSchemaGrammar compiled;
+        JsonValue schema = opts.response_format_type == "json_object"
+                         ? JsonValue::make_object({{"type", "object"}}) : opts.response_json_schema;
+        if (!JsonSchemaGrammar::compile(schema, compiled, &err)) return false;
+        grammar = compiled.canonical_schema_json();
+    } else if (opts.tools.size() || opts.tool_choice_mode != "auto") {
+        grammar = JsonValue::make_object({
+            {"s16_tool_choice", opts.tool_choice_mode},
+            {"name", opts.named_tool_choice},
+            {"tools", opts.tools},
+            {"parallel_tool_calls", opts.parallel_tool_calls},
+            {"response_schema", nullptr}
+        }).dump_compact();
+    }
+    return true;
 }
 
 bool populate_common_submit_opts(
@@ -1095,7 +1210,8 @@ void HttpServer::handle_client_connection(int client_fd) {
     while (keep_alive && !stop_flag_.load(std::memory_order_acquire)) {
         HttpRequest req;
         const int wait_ms = (reqs_on_conn == 0u) ? 10000 : 2000;
-        if (!read_http_request(client_fd, rx_buf, req, wait_ms)) {
+        PendingPost post{unfinished_posts_};
+        if (!read_http_request(client_fd, rx_buf, req, wait_ms, post)) {
             break;
         }
         ++reqs_on_conn;
@@ -1146,7 +1262,7 @@ bool HttpServer::dispatch_http_request(
     if (req.method == "GET" && req.path == "/metrics") {
         return handle_get_metrics(client_fd, req, inout_keep_alive);
     }
-    if (req.method == "POST" && req.path == "/v1/chat/completions") {
+    if (req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/v1/tokenize")) {
         return handle_post_chat_completions(client_fd, req, inout_keep_alive);
     }
     if (req.method == "POST" && req.path == "/v1/responses") {
@@ -1169,6 +1285,13 @@ bool HttpServer::dispatch_http_request(
         inout_keep_alive, is_anthropic);
 }
 
+uint64_t HttpServer::pending_requests() {
+    // Include unclaimed sockets and the entire POST lifecycle, from parsing
+    // through the final SSE write. A slot may be idle during either boundary.
+    std::lock_guard<std::mutex> lk(conn_mu_);
+    return conn_queue_.size() + unfinished_posts_.load();
+}
+
 s16_metrics_t HttpServer::snapshot_metrics() const {
     std::lock_guard<std::mutex> lk(metrics_mu_);
     return cached_metrics_;
@@ -1182,6 +1305,10 @@ s16_status_t HttpServer::submit_to_driver(
     bool smooth_sse,
     std::shared_ptr<PaceStreamHandle>& out_stream)
 {
+    if (!grammar_schema_utf8.empty() && (!api_.set_request_grammar ||
+        (engine_info_.capabilities & S16_CAP_JSON_GRAMMAR) == 0ULL)) {
+        return S16_ERR_INVALID_ARG;
+    }
     PacedStreamConfig pcfg{};
     pcfg.smooth_sse_bursts = smooth_sse && cfg_.smooth_sse_pacing;
     out_stream = pace_hub_.register_stream(req_id, pcfg);
@@ -1226,6 +1353,7 @@ bool HttpServer::handle_get_health(int client_fd, bool keep_alive) {
     obj.set("model", std::string(engine_info_.model_id));
     obj.set("world_size", static_cast<uint64_t>(engine_info_.world_size));
     obj.set("rank", static_cast<uint64_t>(engine_info_.rank));
+    obj.set("pending_requests", pending_requests());
     obj.set("active_slots", static_cast<uint64_t>(m.active_slots));
     obj.set("rdma_fault_code", static_cast<uint64_t>(m.rdma_fault_code));
     obj.set("max_vrm_acpitz_c", static_cast<double>(m.max_vrm_acpitz_c));
@@ -1277,6 +1405,7 @@ bool HttpServer::handle_get_metrics(
         j.set("rdma_bytes_rx_total", m.rdma_bytes_rx_total);
         j.set("uma_allocated_bytes", m.uma_allocated_bytes);
         j.set("uma_available_bytes", m.uma_available_bytes);
+        j.set("pending_requests", pending_requests());
         j.set("active_slots", static_cast<uint64_t>(m.active_slots));
         j.set("kv_used_pages", static_cast<uint64_t>(m.kv_used_pages));
         j.set("kv_free_pages", static_cast<uint64_t>(m.kv_free_pages));
@@ -1318,6 +1447,7 @@ bool HttpServer::handle_get_metrics(
     gauge_u64("s16_rdma_bytes_rx_total",       "counter", m.rdma_bytes_rx_total);
     gauge_u64("s16_uma_allocated_bytes",       "gauge",   m.uma_allocated_bytes);
     gauge_u64("s16_uma_available_bytes",       "gauge",   m.uma_available_bytes);
+    gauge_u64("s16_pending_requests",          "gauge",   pending_requests());
     gauge_u64("s16_active_slots",              "gauge",   m.active_slots);
     gauge_u64("s16_kv_used_pages",             "gauge",   m.kv_used_pages);
     gauge_u64("s16_kv_free_pages",             "gauge",   m.kv_free_pages);
@@ -1360,11 +1490,8 @@ bool HttpServer::handle_post_chat_completions(
 
     XtmlEncodeOptions xopts{};
     extract_openai_thinking_controls(body, xopts.thinking, xopts.thinking_effort);
-    if (const JsonValue* tools = body.find("tools"); tools && tools->is_array()) {
-        xopts.tools = *tools;
-    }
-    if (const JsonValue* tc = body.find("tool_choice"); tc != nullptr) {
-        extract_tool_choice_opts(*tc, xopts);
+    if (!parse_tool_options(body, messages, xopts, &parse_err)) {
+        return send_json_error(client_fd, 400, "invalid_request_error", parse_err, keep_alive);
     }
     if (const JsonValue* rf = body.find("response_format"); rf != nullptr) {
         if (!extract_json_schema_from_format(
@@ -1373,30 +1500,23 @@ bool HttpServer::handle_post_chat_completions(
         }
     }
 
-    std::unique_ptr<DeferredGrammarController> grammar_ctrl;
     std::string grammar_schema_str;
-    if (xopts.response_format_type == "json_schema" && !xopts.response_json_schema.is_null()) {
-        JsonSchemaGrammar compiled;
-        if (!JsonSchemaGrammar::compile(xopts.response_json_schema, compiled, &parse_err)) {
-            return send_json_error(
-                client_fd, 400, "invalid_request_error",
-                "Invalid response_format json_schema: " + parse_err, keep_alive);
-        }
-        grammar_schema_str = compiled.canonical_schema_json();
-        grammar_requests_total_.fetch_add(1ULL, std::memory_order_relaxed);
-        /* Note: effective_thinking is finalized inside encode_xtml_prompt below */
+    if (!request_grammar(xopts, grammar_schema_str, parse_err)) {
+        return send_json_error(client_fd, 400, "invalid_request_error", parse_err, keep_alive);
     }
 
+    fold_system_messages(messages);
     XtmlEncodedPrompt encoded;
     if (!encode_xtml_prompt(tokenizer_, messages, xopts, &think_cache_, encoded, &parse_err)) {
         return send_json_error(client_fd, 400, "invalid_request_error", parse_err, keep_alive);
     }
 
-    if (!grammar_schema_str.empty()) {
-        JsonSchemaGrammar compiled;
-        (void)JsonSchemaGrammar::compile(xopts.response_json_schema, compiled, nullptr);
-        grammar_ctrl = std::make_unique<DeferredGrammarController>(
-            tokenizer_, std::move(compiled), encoded.effective_thinking);
+    /* Token counting on the adapter's translated Chat request uses the exact
+     * same prompt and never submits an inference job. */
+    if (req.path == "/v1/tokenize") {
+        auto count = JsonValue::make_object({{"count", encoded.reported_prompt_tokens}});
+        return send_http_response(client_fd, 200, "application/json; charset=utf-8",
+                                  count.dump_compact(), keep_alive);
     }
 
     const uint64_t req_id = next_request_id_.fetch_add(1ULL, std::memory_order_relaxed);
@@ -1413,13 +1533,14 @@ bool HttpServer::handle_post_chat_completions(
         return send_json_error(client_fd, 400, "invalid_request_error", parse_err, keep_alive);
     }
     if (!grammar_schema_str.empty()) {
+        grammar_requests_total_.fetch_add(1ULL, std::memory_order_relaxed);
         sopts.req_flags |= S16_REQ_FLAG_GRAMMAR_ACTIVE;
     }
 
     const uint32_t reported_prompt_toks = encoded.reported_prompt_tokens;
     std::shared_ptr<PaceStreamHandle> stream;
     const s16_status_t sub_st = submit_to_driver(
-        req_id, std::move(encoded), sopts, grammar_schema_str, is_stream, stream);
+        req_id, std::move(encoded), sopts, std::move(grammar_schema_str), is_stream, stream);
     if (sub_st != S16_OK) {
         const int http_code = (sub_st == S16_ERR_SLOT_FULL) ? 503 : 400;
         return send_json_error(
@@ -1438,7 +1559,7 @@ bool HttpServer::handle_post_chat_completions(
     XtmlStreamParser xparser(
         tokenizer_,
         (sopts.req_flags & S16_REQ_FLAG_THINKING_ON) != 0u,
-        "call_s16_" + std::to_string(req_id) + "_");
+        "call_s16_" + std::to_string(req_id) + "_", &xopts);
 
     uint32_t completion_toks = 0u;
     uint32_t reasoning_toks  = 0u;
@@ -1503,9 +1624,6 @@ bool HttpServer::handle_post_chat_completions(
             if (xparser.current_channel() == XtmlStreamParser::Channel::kThink) {
                 ++reasoning_toks;
             }
-            if (grammar_ctrl) {
-                (void)grammar_ctrl->accept_token(st_tok.token_id, st_tok.token_flags);
-            }
             (void)xparser.push_token(st_tok.token_id, st_tok.token_flags);
 
             if ((st_tok.token_flags & S16_TOK_FLAG_FINISHED_LENGTH) != 0u) {
@@ -1516,6 +1634,9 @@ bool HttpServer::handle_post_chat_completions(
             }
         }
         (void)xparser.finish();
+        if (invalid_tool_turn(xopts, xparser, hit_length)) {
+            return send_json_error(client_fd, 500, "engine_error", "Invalid tool turn", keep_alive);
+        }
 
         /* Remember assistant reasoning in SHA-256 ThinkLruCache for Turn 2+! */
         think_cache_.remember(
@@ -1550,8 +1671,7 @@ bool HttpServer::handle_post_chat_completions(
         }
 
         const char* finish_reason =
-            hit_length ? "length"
-                       : (!xparser.completed_tool_calls().empty() ? "tool_calls" : "stop");
+            !xparser.completed_tool_calls().empty() ? "tool_calls" : (hit_length ? "length" : "stop");
 
         JsonValue choice = JsonValue::make_object();
         choice.set("index", static_cast<int64_t>(0));
@@ -1597,6 +1717,7 @@ bool HttpServer::handle_post_chat_completions(
         env.set("created", created_ts);
         env.set("model", model_name);
         env.set("choices", JsonValue::Array{std::move(ch)});
+        if (include_usage) env.set("usage", nullptr);
         return env.dump_compact();
     };
 
@@ -1669,9 +1790,6 @@ bool HttpServer::handle_post_chat_completions(
         if (xparser.current_channel() == XtmlStreamParser::Channel::kThink) {
             ++reasoning_toks;
         }
-        if (grammar_ctrl) {
-            (void)grammar_ctrl->accept_token(st_tok.token_id, st_tok.token_flags);
-        }
         const XtmlStreamStepOutput step_out = xparser.push_token(st_tok.token_id, st_tok.token_flags);
         if (!emit_step_out(step_out)) {
             pace_hub_.cancel_stream(req_id);
@@ -1688,6 +1806,9 @@ bool HttpServer::handle_post_chat_completions(
     }
 
     const XtmlStreamStepOutput final_out = xparser.finish();
+    if (invalid_tool_turn(xopts, xparser, hit_length)) {
+        return sse.write_data_only(R"({"error":{"message":"Invalid tool turn"}})") && sse.finish();
+    }
     if (!emit_step_out(final_out)) return false;
 
     think_cache_.remember(
@@ -1696,8 +1817,7 @@ bool HttpServer::handle_post_chat_completions(
         xparser.accumulated_reasoning());
 
     const char* finish_reason =
-        hit_length ? "length"
-                   : (!xparser.completed_tool_calls().empty() ? "tool_calls" : "stop");
+        !xparser.completed_tool_calls().empty() ? "tool_calls" : (hit_length ? "length" : "stop");
     if (!sse.write_data_only(make_chunk_envelope(JsonValue::make_object(), finish_reason))) {
         return false;
     }
@@ -1778,18 +1898,6 @@ bool HttpServer::handle_post_responses(
         history = std::move(prev.conversation_history);
     }
 
-    const std::string instructions = body.get_or_null("instructions").as_string();
-    if (!instructions.empty()) {
-        if (!history.empty() && history.front().role == "system") {
-            history.front().content = instructions;
-        } else {
-            ChatMessage sys_msg;
-            sys_msg.role    = "system";
-            sys_msg.content = instructions;
-            history.insert(history.begin(), std::move(sys_msg));
-        }
-    }
-
     /* Parse `input`: string or array of Responses API items */
     const JsonValue& input = body.get_or_null("input");
     if (input.is_string()) {
@@ -1806,19 +1914,44 @@ bool HttpServer::handle_post_responses(
                 history.push_back(std::move(um));
                 continue;
             }
-            if (!item.is_object()) continue;
+            if (!item.is_object()) {
+                return send_json_error(client_fd, 400, "invalid_request_error",
+                                       "Invalid response input item", keep_alive);
+            }
             const std::string itype = item.get_or_null("type").as_string();
-            if (itype == "function_call_output") {
+            if (itype == "reasoning") {
+                const auto& parts = item.get_or_null("content").size()
+                    ? item.get_or_null("content") : item.get_or_null("summary");
+                std::string reasoning;
+                for (const auto& part : parts.as_array()) reasoning += part.get_or_null("text").as_string();
+                if (!reasoning.empty()) {
+                    if (history.empty() || history.back().role != "assistant") {
+                        history.emplace_back().role = "assistant";
+                    }
+                    history.back().reasoning_content += reasoning;
+                }
+            } else if (itype == "function_call_output") {
                 ChatMessage tm;
                 tm.role         = "tool";
                 tm.tool_call_id = item.get_or_null("call_id").as_string();
-                tm.content      = item.get_or_null("output").as_string();
+                tm.is_error = item.get_or_null("is_error").as_bool() ||
+                              item.get_or_null("status").as_string() == "failed";
+                if (tm.tool_call_id.empty() || !item.contains("output") ||
+                    !parse_message_content(item.get_or_null("output"), tm, &parse_err)) {
+                    return send_json_error(client_fd, 400, "invalid_request_error",
+                                           "Invalid function_call_output", keep_alive);
+                }
                 history.push_back(std::move(tm));
             } else if (itype == "function_call") {
                 XtmlToolCall tc;
                 tc.id             = item.get_or_null("call_id").as_string();
                 tc.name           = item.get_or_null("name").as_string();
-                tc.arguments_json = item.get_or_null("arguments").as_string();
+                const auto& args = item.get_or_null("arguments");
+                if (tc.id.empty() || tc.name.empty() || (!args.is_string() && !args.is_object())) {
+                    return send_json_error(client_fd, 400, "invalid_request_error",
+                                           "Invalid function_call", keep_alive);
+                }
+                tc.arguments_json = args.is_string() ? args.as_string() : args.dump_compact();
                 if (!history.empty() && history.back().role == "assistant") {
                     tc.index_1based = static_cast<int32_t>(history.back().tool_calls.size() + 1u);
                     history.back().tool_calls.push_back(std::move(tc));
@@ -1839,6 +1972,13 @@ bool HttpServer::handle_post_responses(
                 }
                 for (auto& sm : sub) {
                     if (sm.role.empty()) sm.role = "user";
+                    // A returned reasoning item and following message are one assistant turn.
+                    if (sm.role == "assistant" && !history.empty() && history.back().role == "assistant" &&
+                        !history.back().reasoning_content.empty() && history.back().content.empty() &&
+                        history.back().parts.empty() && history.back().tool_calls.empty()) {
+                        sm.reasoning_content = history.back().reasoning_content + sm.reasoning_content;
+                        history.pop_back();
+                    }
                     history.push_back(std::move(sm));
                 }
             }
@@ -1851,11 +1991,8 @@ bool HttpServer::handle_post_responses(
 
     XtmlEncodeOptions xopts{};
     extract_openai_thinking_controls(body, xopts.thinking, xopts.thinking_effort);
-    if (const JsonValue* tools = body.find("tools"); tools && tools->is_array()) {
-        xopts.tools = *tools;
-    }
-    if (const JsonValue* tc = body.find("tool_choice"); tc != nullptr) {
-        extract_tool_choice_opts(*tc, xopts);
+    if (!parse_tool_options(body, history, xopts, &parse_err)) {
+        return send_json_error(client_fd, 400, "invalid_request_error", parse_err, keep_alive);
     }
     if (const JsonValue* txt = body.find("text"); txt && txt->is_object()) {
         if (const JsonValue* fmt = txt->find("format"); fmt != nullptr) {
@@ -1868,21 +2005,26 @@ bool HttpServer::handle_post_responses(
     }
 
     std::string grammar_schema_str;
-    if (xopts.response_format_type == "json_schema" && !xopts.response_json_schema.is_null()) {
-        JsonSchemaGrammar compiled;
-        if (!JsonSchemaGrammar::compile(xopts.response_json_schema, compiled, &parse_err)) {
-            return send_json_error(
-                client_fd, 400, "invalid_request_error",
-                "Invalid text.format json_schema: " + parse_err, keep_alive);
-        }
-        grammar_schema_str = compiled.canonical_schema_json();
-        grammar_requests_total_.fetch_add(1ULL, std::memory_order_relaxed);
+    if (!request_grammar(xopts, grammar_schema_str, parse_err)) {
+        return send_json_error(client_fd, 400, "invalid_request_error", parse_err, keep_alive);
     }
 
+    fold_system_messages(history);
+    // Responses instructions apply only to this request, even when a caller
+    // later links to it using previous_response_id.
+    const auto& instructions = body.get_or_null("instructions").as_string();
+    if (!instructions.empty()) {
+        ChatMessage system;
+        system.role = "system";
+        system.content = instructions;
+        history.insert(history.begin(), std::move(system));
+    }
     XtmlEncodedPrompt encoded;
     if (!encode_xtml_prompt(tokenizer_, history, xopts, &think_cache_, encoded, &parse_err)) {
         return send_json_error(client_fd, 400, "invalid_request_error", parse_err, keep_alive);
     }
+
+    if (!instructions.empty()) history.erase(history.begin());
 
     const uint64_t req_id = next_request_id_.fetch_add(1ULL, std::memory_order_relaxed);
     const std::string resp_id  = "resp_s16_" + std::to_string(req_id);
@@ -1897,12 +2039,13 @@ bool HttpServer::handle_post_responses(
         return send_json_error(client_fd, 400, "invalid_request_error", parse_err, keep_alive);
     }
     if (!grammar_schema_str.empty()) {
+        grammar_requests_total_.fetch_add(1ULL, std::memory_order_relaxed);
         sopts.req_flags |= S16_REQ_FLAG_GRAMMAR_ACTIVE;
     }
 
     std::shared_ptr<PaceStreamHandle> stream;
     const s16_status_t sub_st = submit_to_driver(
-        req_id, std::move(encoded), sopts, grammar_schema_str, is_stream, stream);
+        req_id, std::move(encoded), sopts, std::move(grammar_schema_str), is_stream, stream);
     if (sub_st != S16_OK) {
         const int http_code = (sub_st == S16_ERR_SLOT_FULL) ? 503 : 400;
         return send_json_error(
@@ -1921,244 +2064,183 @@ bool HttpServer::handle_post_responses(
     XtmlStreamParser xparser(
         tokenizer_,
         (sopts.req_flags & S16_REQ_FLAG_THINKING_ON) != 0u,
-        "call_s16_" + std::to_string(req_id) + "_");
+        "call_s16_" + std::to_string(req_id) + "_", &xopts);
 
     uint32_t completion_toks = 0u;
     uint32_t reasoning_toks  = 0u;
     uint32_t cached_toks     = 0u;
 
-    auto build_final_response_obj = [&]() -> JsonValue {
-        JsonValue::Array out_items;
-        if (!xparser.accumulated_reasoning().empty()) {
-            JsonValue rtext = JsonValue::make_object();
-            rtext.set("type", "reasoning_text");
-            rtext.set("text", xparser.accumulated_reasoning());
-
-            JsonValue r_item = JsonValue::make_object();
-            r_item.set("type", "reasoning");
-            r_item.set("id", "rs_s16_" + std::to_string(req_id));
-            r_item.set("summary", JsonValue::make_array());
-            r_item.set("content", JsonValue::Array{std::move(rtext)});
-            out_items.push_back(std::move(r_item));
-        }
-
-        if (!xparser.accumulated_content().empty() || xparser.completed_tool_calls().empty()) {
-            JsonValue otext = JsonValue::make_object();
-            otext.set("type", "output_text");
-            otext.set("text", xparser.accumulated_content());
-            otext.set("annotations", JsonValue::make_array());
-
-            JsonValue m_item = JsonValue::make_object();
-            m_item.set("type", "message");
-            m_item.set("id", "msg_s16_" + std::to_string(req_id));
-            m_item.set("status", "completed");
-            m_item.set("role", "assistant");
-            m_item.set("content", JsonValue::Array{std::move(otext)});
-            out_items.push_back(std::move(m_item));
-        }
-
-        for (size_t i = 0u; i < xparser.completed_tool_calls().size(); ++i) {
-            const auto& tc = xparser.completed_tool_calls()[i];
-            JsonValue fc = JsonValue::make_object();
-            fc.set("type", "function_call");
-            fc.set("id", "fc_s16_" + std::to_string(req_id) + "_" + std::to_string(i + 1u));
-            fc.set("call_id", tc.id);
-            fc.set("name", tc.name);
-            fc.set("arguments", tc.arguments_json);
-            fc.set("status", "completed");
-            out_items.push_back(std::move(fc));
-        }
-
-        JsonValue in_det = JsonValue::make_object();
-        in_det.set("cached_tokens", static_cast<uint64_t>(std::min(cached_toks, prompt_toks)));
-        JsonValue out_det = JsonValue::make_object();
-        out_det.set("reasoning_tokens", static_cast<uint64_t>(reasoning_toks));
-
-        JsonValue usage = JsonValue::make_object();
-        usage.set("input_tokens", static_cast<uint64_t>(prompt_toks));
-        usage.set("input_tokens_details", std::move(in_det));
-        usage.set("output_tokens", static_cast<uint64_t>(completion_toks));
-        usage.set("output_tokens_details", std::move(out_det));
-        usage.set("total_tokens", static_cast<uint64_t>(prompt_toks + completion_toks));
-
-        JsonValue resp = JsonValue::make_object();
-        resp.set("id", resp_id);
-        resp.set("object", "response");
-        resp.set("created_at", created_ts);
-        resp.set("status", "completed");
-        resp.set("model", model_nm);
-        if (!prev_id.empty()) resp.set("previous_response_id", prev_id);
-        else resp.set("previous_response_id", nullptr);
-        resp.set("output", JsonValue(std::move(out_items)));
-        resp.set("output_text", xparser.accumulated_content());
-        resp.set("usage", std::move(usage));
-        return resp;
-    };
-
-    auto persist_turn = [&](const JsonValue& resp_json) {
-        think_cache_.remember(
-            xparser.accumulated_content(),
-            xparser.completed_tool_calls(),
-            xparser.accumulated_reasoning());
-        if (!should_store) return;
-
-        ChatMessage assistant_turn;
-        assistant_turn.role              = "assistant";
-        assistant_turn.content           = xparser.accumulated_content();
-        assistant_turn.reasoning_content = xparser.accumulated_reasoning();
-        assistant_turn.tool_calls        = xparser.completed_tool_calls();
-        history.push_back(std::move(assistant_turn));
-
-        StoredResponseEntry entry;
-        entry.response_id          = resp_id;
-        entry.created_at           = created_ts;
-        entry.model                = model_nm;
-        entry.conversation_history = std::move(history);
-        entry.response_json        = resp_json;
-        response_store_.store(std::move(entry));
-    };
-
-    if (!is_stream) {
-        while (true) {
-            if (is_client_socket_disconnected(client_fd)) {
-                pace_hub_.cancel_stream(req_id);
-                driver_cv_.notify_one();
-                return false;
-            }
-            s16_step_token_t st_tok{};
-            const auto pop_res = stream->pop_next(st_tok, 200u);
-            if (pop_res == PaceStreamHandle::PopStatus::kTimeout) continue;
-            if (pop_res != PaceStreamHandle::PopStatus::kToken) break;
-
-            if (st_tok.cached_prefix_tokens > cached_toks) {
-                cached_toks = st_tok.cached_prefix_tokens;
-            }
-            ++completion_toks;
-            if (xparser.current_channel() == XtmlStreamParser::Channel::kThink) {
-                ++reasoning_toks;
-            }
-            (void)xparser.push_token(st_tok.token_id, st_tok.token_flags);
-            if ((st_tok.token_flags & kTerminalTokFlags) != 0u) break;
-        }
-        (void)xparser.finish();
-
-        JsonValue resp_obj = build_final_response_obj();
-        persist_turn(resp_obj);
-        return send_http_response(
-            client_fd, 200, "application/json; charset=utf-8", resp_obj.dump_compact(), keep_alive);
-    }
-
-    /* Streaming Responses API SSE */
-    keep_alive = false;
+    // One ordered item list backs both incremental SSE and the final response.
+    // In particular, function indices are not output indices when a turn has
+    // reasoning or a visible preamble.
     ChunkedSseWriter sse(client_fd);
-    if (!sse.begin_headers()) {
+    uint64_t sequence = 0;
+    auto event = [&](std::string_view type, JsonValue fields) {
+        if (!is_stream) return true;
+        fields.set("type", type);
+        fields.set("sequence_number", sequence++);
+        return sse.write_typed_event(type, fields.dump_compact());
+    };
+    auto cancel = [&]() {
         pace_hub_.cancel_stream(req_id);
         driver_cv_.notify_one();
         return false;
-    }
-
-    {
-        JsonValue init_r = JsonValue::make_object();
-        init_r.set("id", resp_id);
-        init_r.set("object", "response");
-        init_r.set("created_at", created_ts);
-        init_r.set("status", "in_progress");
-        init_r.set("model", model_nm);
-        init_r.set("output", JsonValue::make_array());
-
-        JsonValue ev = JsonValue::make_object();
-        ev.set("type", "response.created");
-        ev.set("response", init_r);
-        if (!sse.write_typed_event("response.created", ev.dump_compact())) return false;
-
-        ev.set("type", "response.in_progress");
-        if (!sse.write_typed_event("response.in_progress", ev.dump_compact())) return false;
-    }
-
-    auto emit_resp_step = [&](const XtmlStreamStepOutput& step_out) -> bool {
-        if (!step_out.reasoning_delta.empty()) {
-            JsonValue ev = JsonValue::make_object();
-            ev.set("type", "response.reasoning_text.delta");
-            ev.set("item_id", "rs_s16_" + std::to_string(req_id));
-            ev.set("delta", step_out.reasoning_delta);
-            if (!sse.write_typed_event("response.reasoning_text.delta", ev.dump_compact())) {
-                return false;
-            }
+    };
+    JsonValue resp = JsonValue::make_object({
+        {"id", resp_id}, {"object", "response"}, {"created_at", created_ts},
+        {"status", "in_progress"}, {"model", model_nm}, {"output", JsonValue::make_array()},
+        {"previous_response_id", body.get_or_null("previous_response_id")},
+        {"parallel_tool_calls", xopts.parallel_tool_calls}, {"error", nullptr},
+        {"incomplete_details", nullptr}, {"usage", nullptr}});
+    if (is_stream) {
+        keep_alive = false;
+        if (!sse.begin_headers() ||
+            !event("response.created", JsonValue::make_object({{"response", resp}})) ||
+            !event("response.in_progress", JsonValue::make_object({{"response", resp}}))) {
+            return cancel();
         }
-        if (!step_out.content_delta.empty()) {
-            JsonValue ev = JsonValue::make_object();
-            ev.set("type", "response.output_text.delta");
-            ev.set("item_id", "msg_s16_" + std::to_string(req_id));
-            ev.set("delta", step_out.content_delta);
-            if (!sse.write_typed_event("response.output_text.delta", ev.dump_compact())) {
-                return false;
-            }
+    }
+    auto fail = [&](const char* message) {
+        if (!is_stream) {
+            return send_json_error(client_fd, 500, "engine_error", message, keep_alive);
         }
-        for (const auto& td : step_out.tool_deltas) {
+        return event("error", JsonValue::make_object({
+            {"code", "engine_error"}, {"message", message}, {"param", nullptr}})) && sse.finish();
+    };
+
+    JsonValue::Array output;
+    std::string kind, item_id, buffer;
+    JsonValue item, part;
+    auto item_event = [&](std::string_view type) {
+        return event(type, JsonValue::make_object({
+            {"output_index", static_cast<uint64_t>(output.size())}, {"item", item}}));
+    };
+    auto detail_event = [&](std::string_view type, std::string_view key, const JsonValue& value) {
+        if (!is_stream) return true;
+        auto fields = JsonValue::make_object({
+            {"output_index", static_cast<uint64_t>(output.size())}, {"item_id", item_id}, {std::string(key), value}});
+        if (kind == "function_call") {
+            fields.set("call_id", item.get_or_null("call_id"));
+            fields.set("name", item.get_or_null("name"));
+        } else {
+            fields.set("content_index", 0u);
+        }
+        return event(type, std::move(fields));
+    };
+    auto close_item = [&](bool incomplete = false) {
+        if (kind.empty()) return true;
+        if (kind == "function_call") {
+            item.set("arguments", buffer);
+            if (!detail_event("response.function_call_arguments.done", "arguments", buffer)) return false;
+        } else {
+            const bool text = kind == "message";
+            part.set("text", buffer);
+            item.set("content", JsonValue::Array{part});
+            if (!detail_event(text ? "response.output_text.done" : "response.reasoning_text.done",
+                              "text", buffer)) return false;
+            if (text && !detail_event("response.content_part.done", "part", part)) return false;
+        }
+        item.set("status", incomplete ? "incomplete" : "completed");
+        if (!item_event("response.output_item.done")) return false;
+        output.push_back(std::move(item));
+        buffer.clear();
+        kind.clear();
+        return true;
+    };
+    auto start_item = [&](std::string_view type, const ToolCallStreamDelta* tool) {
+        if (!close_item()) return false;
+        kind = type;
+        const bool text = kind == "message";
+        item_id = (tool ? "fc_s16_" : text ? "msg_s16_" : "rs_s16_") +
+                  std::to_string(req_id) + "_" + std::to_string(output.size());
+        item = JsonValue::make_object({{"type", type}, {"id", item_id}, {"status", "in_progress"}});
+        if (tool) {
+            item.set("name", tool->name);
+            item.set("call_id", tool->call_id);
+            item.set("arguments", "");
+        } else {
+            item.set("content", JsonValue::make_array());
+            if (text) item.set("role", "assistant");
+            else item.set("summary", JsonValue::make_array());
+            part = JsonValue::make_object({{"type", text ? "output_text" : "reasoning_text"}, {"text", ""}});
+            if (text) part.set("annotations", JsonValue::make_array());
+        }
+        return item_event("response.output_item.added") &&
+               (!text || detail_event("response.content_part.added", "part", part));
+    };
+    auto emit = [&](const XtmlStreamStepOutput& step) {
+        if (!step.reasoning_delta.empty()) {
+            if (kind != "reasoning" && !start_item("reasoning", nullptr)) return false;
+            buffer += step.reasoning_delta;
+            if (!detail_event("response.reasoning_text.delta", "delta", step.reasoning_delta)) return false;
+        }
+        if (!step.content_delta.empty()) {
+            if (kind != "message" && !start_item("message", nullptr)) return false;
+            buffer += step.content_delta;
+            if (!detail_event("response.output_text.delta", "delta", step.content_delta)) return false;
+        }
+        for (const auto& td : step.tool_deltas) {
+            if (td.is_call_start && !start_item("function_call", &td)) return false;
             if (!td.arguments_delta.empty()) {
-                JsonValue ev = JsonValue::make_object();
-                ev.set("type", "response.function_call_arguments.delta");
-                ev.set("call_id", td.call_id);
-                if (td.is_call_start) ev.set("name", td.name);
-                ev.set("delta", td.arguments_delta);
-                if (!sse.write_typed_event(
-                        "response.function_call_arguments.delta", ev.dump_compact())) {
+                buffer += td.arguments_delta;
+                if (!detail_event("response.function_call_arguments.delta", "delta", td.arguments_delta)) {
                     return false;
                 }
             }
+            if (td.is_call_end && !close_item()) return false;
         }
         return true;
     };
 
+    bool hit_length = false;
     while (true) {
-        if (is_client_socket_disconnected(client_fd)) {
-            pace_hub_.cancel_stream(req_id);
-            driver_cv_.notify_one();
-            return false;
-        }
-        s16_step_token_t st_tok{};
-        const auto pop_res = stream->pop_next(st_tok, 200u);
-        if (pop_res == PaceStreamHandle::PopStatus::kTimeout) continue;
-        if (pop_res != PaceStreamHandle::PopStatus::kToken) break;
-
-        if (st_tok.cached_prefix_tokens > cached_toks) {
-            cached_toks = st_tok.cached_prefix_tokens;
-        }
+        if (is_client_socket_disconnected(client_fd)) return cancel();
+        s16_step_token_t tok{};
+        const auto pop = stream->pop_next(tok, 200u);
+        if (pop == PaceStreamHandle::PopStatus::kTimeout) continue;
+        if (pop != PaceStreamHandle::PopStatus::kToken) return fail("Engine stream closed early");
+        cached_toks = std::max(cached_toks, tok.cached_prefix_tokens);
         ++completion_toks;
-        if (xparser.current_channel() == XtmlStreamParser::Channel::kThink) {
-            ++reasoning_toks;
-        }
-        const XtmlStreamStepOutput step_out = xparser.push_token(st_tok.token_id, st_tok.token_flags);
-        if (!emit_resp_step(step_out)) {
-            pace_hub_.cancel_stream(req_id);
-            driver_cv_.notify_one();
-            return false;
-        }
-        if ((st_tok.token_flags & kTerminalTokFlags) != 0u) break;
+        if (xparser.current_channel() == XtmlStreamParser::Channel::kThink) ++reasoning_toks;
+        if (!emit(xparser.push_token(tok.token_id, tok.token_flags))) return cancel();
+        hit_length = (tok.token_flags & S16_TOK_FLAG_FINISHED_LENGTH) != 0u;
+        if ((tok.token_flags & kTerminalTokFlags) != 0u) break;
     }
+    const auto tail = xparser.finish();
+    if (invalid_tool_turn(xopts, xparser, hit_length)) return fail("Invalid tool turn");
+    if (!emit(tail)) return false;
+    const bool incomplete = hit_length && xparser.completed_tool_calls().empty();
+    if (kind == "function_call") return fail("Incomplete function call");
+    if (!close_item(incomplete)) return false;
 
-    const XtmlStreamStepOutput tail = xparser.finish();
-    if (!emit_resp_step(tail)) return false;
+    resp.set("status", incomplete ? "incomplete" : "completed");
+    if (incomplete) resp.set("incomplete_details", JsonValue::make_object({{"reason", "max_output_tokens"}}));
+    resp.set("output", JsonValue(std::move(output)));
+    resp.set("output_text", xparser.accumulated_content());
+    resp.set("usage", JsonValue::make_object({
+        {"input_tokens", prompt_toks},
+        {"input_tokens_details", JsonValue::make_object({{"cached_tokens", std::min(cached_toks, prompt_toks)}})},
+        {"output_tokens", completion_toks},
+        {"output_tokens_details", JsonValue::make_object({{"reasoning_tokens", reasoning_toks}})},
+        {"total_tokens", prompt_toks + completion_toks}}));
 
-    if (!xparser.accumulated_content().empty()) {
-        JsonValue done_ev = JsonValue::make_object();
-        done_ev.set("type", "response.output_text.done");
-        done_ev.set("item_id", "msg_s16_" + std::to_string(req_id));
-        done_ev.set("text", xparser.accumulated_content());
-        if (!sse.write_typed_event("response.output_text.done", done_ev.dump_compact())) {
-            return false;
-        }
+    think_cache_.remember(xparser.accumulated_content(), xparser.completed_tool_calls(),
+                          xparser.accumulated_reasoning());
+    if (should_store) {
+        ChatMessage assistant;
+        assistant.role = "assistant";
+        assistant.content = xparser.accumulated_content();
+        assistant.reasoning_content = xparser.accumulated_reasoning();
+        assistant.tool_calls = xparser.completed_tool_calls();
+        history.push_back(std::move(assistant));
+        response_store_.store({resp_id, created_ts, model_nm, std::move(history), resp});
     }
-
-    JsonValue final_resp = build_final_response_obj();
-    persist_turn(final_resp);
-
-    JsonValue comp_ev = JsonValue::make_object();
-    comp_ev.set("type", "response.completed");
-    comp_ev.set("response", std::move(final_resp));
-    if (!sse.write_typed_event("response.completed", comp_ev.dump_compact())) return false;
-
-    return sse.finish();
+    if (!is_stream) {
+        return send_http_response(client_fd, 200, "application/json; charset=utf-8",
+                                  resp.dump_compact(), keep_alive);
+    }
+    return event(incomplete ? "response.incomplete" : "response.completed",
+                 JsonValue::make_object({{"response", std::move(resp)}})) && sse.finish();
 }
 
 /* ============================================================================
@@ -2215,125 +2297,19 @@ bool convert_anthropic_request_to_xtml(
     }
 
     /* 3. Tools (`[{name, description, input_schema}]`) & `tool_choice` */
-    if (const JsonValue* tools = body.find("tools"); tools && tools->is_array()) {
-        out_xopts.tools = *tools;
+    const auto& output_config = body.get_or_null("output_config");
+    if (const auto* effort = output_config.find("effort"); effort && effort->is_string()) {
+        out_xopts.thinking_effort = effort->as_string();
     }
-    if (const JsonValue* tc = body.find("tool_choice"); tc != nullptr) {
-        extract_tool_choice_opts(*tc, out_xopts);
-    }
+    if (!extract_json_schema_from_format(output_config.get_or_null("format"),
+            out_xopts.response_format_type, out_xopts.response_json_schema, out_err)) return false;
 
-    /* 4. Messages (`user` / `assistant` with content blocks:
-     *    `thinking`, `text`, `image`, `tool_use`, `tool_result`) */
-    const JsonValue& msgs = body.get_or_null("messages");
-    if (!msgs.is_array()) {
-        if (out_err) *out_err = "Anthropic 'messages' must be a JSON array";
-        return false;
-    }
-
-    for (const auto& jm : msgs.as_array()) {
-        if (!jm.is_object()) {
-            if (out_err) *out_err = "Each Anthropic message must be a JSON object";
-            return false;
-        }
-        const std::string role = jm.get_or_null("role").as_string();
-        const JsonValue& content = jm.get_or_null("content");
-
-        if (content.is_string()) {
-            ChatMessage cm;
-            cm.role    = role;
-            cm.content = content.as_string();
-            out_messages.push_back(std::move(cm));
-            continue;
-        }
-
-        if (!content.is_array()) {
-            if (out_err) *out_err = "Anthropic message 'content' must be string or block array";
-            return false;
-        }
-
-        if (role == "assistant") {
-            ChatMessage am;
-            am.role = "assistant";
-            for (const auto& blk : content.as_array()) {
-                if (!blk.is_object()) continue;
-                const std::string btype = blk.get_or_null("type").as_string();
-                if (btype == "thinking") {
-                    if (!am.reasoning_content.empty()) am.reasoning_content.push_back('\n');
-                    am.reasoning_content.append(blk.get_or_null("thinking").as_string());
-                } else if (btype == "text") {
-                    am.content.append(blk.get_or_null("text").as_string());
-                } else if (btype == "tool_use") {
-                    XtmlToolCall tc;
-                    tc.id            = blk.get_or_null("id").as_string();
-                    tc.name          = blk.get_or_null("name").as_string();
-                    tc.index_1based  = static_cast<int32_t>(am.tool_calls.size() + 1u);
-                    const JsonValue& inp = blk.get_or_null("input");
-                    if (inp.is_object()) {
-                        tc.arguments_obj  = inp;
-                        tc.arguments_json = inp.dump_compact();
-                    } else if (inp.is_string()) {
-                        tc.arguments_json = inp.as_string();
-                    } else {
-                        tc.arguments_json = "{}";
-                    }
-                    am.tool_calls.push_back(std::move(tc));
-                }
-            }
-            out_messages.push_back(std::move(am));
-        } else if (role == "user") {
-            /* Split `tool_result` blocks into preceding XTML `role="tool"` turns (which
-             * `encode_xtml_prompt` automatically sorts into ascending assistant 1-based index!),
-             * followed by any accompanying user text/image content! */
-            ChatMessage user_msg;
-            user_msg.role = "user";
-            bool has_user_parts = false;
-
-            for (const auto& blk : content.as_array()) {
-                if (!blk.is_object()) continue;
-                const std::string btype = blk.get_or_null("type").as_string();
-                if (btype == "tool_result") {
-                    ChatMessage tm;
-                    tm.role         = "tool";
-                    tm.tool_call_id = blk.get_or_null("tool_use_id").as_string();
-                    const JsonValue& trc = blk.get_or_null("content");
-                    if (trc.is_string()) {
-                        tm.content = trc.as_string();
-                    } else if (trc.is_array()) {
-                        for (const auto& sub : trc.as_array()) {
-                            if (sub.is_object() && sub.get_or_null("type").as_string() == "text") {
-                                if (!tm.content.empty()) tm.content.push_back('\n');
-                                tm.content.append(sub.get_or_null("text").as_string());
-                            }
-                        }
-                    }
-                    out_messages.push_back(std::move(tm));
-                } else if (btype == "text") {
-                    user_msg.parts.push_back(
-                        ContentPart::text(blk.get_or_null("text").as_string()));
-                    has_user_parts = true;
-                } else if (btype == "image") {
-                    const JsonValue& src = blk.get_or_null("source");
-                    const std::string mtype =
-                        src.get_or_null("media_type").as_string_or("image/png");
-                    const std::string b64 = src.get_or_null("data").as_string();
-                    if (b64.empty()) {
-                        if (out_err) *out_err = "Anthropic image block missing base64 data";
-                        return false;
-                    }
-                    user_msg.parts.push_back(
-                        ContentPart::image("data:" + mtype + ";base64," + b64));
-                    has_user_parts = true;
-                }
-            }
-            if (has_user_parts) {
-                out_messages.push_back(std::move(user_msg));
-            }
-        } else {
-            if (out_err) *out_err = "Unsupported Anthropic message role: " + role;
-            return false;
-        }
-    }
-    return true;
+    // Share all history decoding with Chat and Responses. This includes
+    // system/developer updates, redacted thinking and ToolSearch references.
+    std::vector<ChatMessage> messages;
+    if (!parse_openai_chat_messages(body.get_or_null("messages"), messages, out_err)) return false;
+    for (auto& message : messages) out_messages.push_back(std::move(message));
+    return parse_tool_options(body, out_messages, out_xopts, out_err);
 }
 
 } // namespace
@@ -2357,6 +2333,7 @@ bool HttpServer::handle_post_anthropic_count_tokens(
             client_fd, 400, "invalid_request_error", err, keep_alive, true);
     }
 
+    fold_system_messages(messages);
     XtmlEncodedPrompt encoded;
     if (!encode_xtml_prompt(tokenizer_, messages, xopts, &think_cache_, encoded, &err)) {
         return send_json_error(
@@ -2388,6 +2365,7 @@ bool HttpServer::handle_post_anthropic_messages(
             client_fd, 400, "invalid_request_error", err, keep_alive, true);
     }
 
+    fold_system_messages(messages);
     XtmlEncodedPrompt encoded;
     if (!encode_xtml_prompt(tokenizer_, messages, xopts, &think_cache_, encoded, &err)) {
         return send_json_error(
@@ -2406,9 +2384,18 @@ bool HttpServer::handle_post_anthropic_messages(
             client_fd, 400, "invalid_request_error", err, keep_alive, true);
     }
 
+    std::string grammar_schema_str;
+    if (!request_grammar(xopts, grammar_schema_str, err)) {
+        return send_json_error(client_fd, 400, "invalid_request_error", err, keep_alive, true);
+    }
+    if (!grammar_schema_str.empty()) {
+        grammar_requests_total_.fetch_add(1ULL, std::memory_order_relaxed);
+        sopts.req_flags |= S16_REQ_FLAG_GRAMMAR_ACTIVE;
+    }
+
     std::shared_ptr<PaceStreamHandle> stream;
-    const s16_status_t sub_st =
-        submit_to_driver(req_id, std::move(encoded), sopts, {}, is_stream, stream);
+    const s16_status_t sub_st = submit_to_driver(
+        req_id, std::move(encoded), sopts, std::move(grammar_schema_str), is_stream, stream);
     if (sub_st != S16_OK) {
         const int http_code = (sub_st == S16_ERR_SLOT_FULL) ? 503 : 400;
         return send_json_error(
@@ -2427,7 +2414,7 @@ bool HttpServer::handle_post_anthropic_messages(
     XtmlStreamParser xparser(
         tokenizer_,
         (sopts.req_flags & S16_REQ_FLAG_THINKING_ON) != 0u,
-        "toolu_s16_" + std::to_string(req_id) + "_");
+        "toolu_s16_" + std::to_string(req_id) + "_", &xopts);
 
     uint32_t output_toks = 0u;
     uint32_t cached_toks = 0u;
@@ -2435,8 +2422,8 @@ bool HttpServer::handle_post_anthropic_messages(
     bool     hit_stop    = false;
 
     auto anthropic_stop_reason = [&]() -> const char* {
-        if (hit_length) return "max_tokens";
         if (!xparser.completed_tool_calls().empty()) return "tool_use";
+        if (hit_length) return "max_tokens";
         if (hit_stop) return "stop_sequence";
         return "end_turn";
     };
@@ -2451,7 +2438,9 @@ bool HttpServer::handle_post_anthropic_messages(
             s16_step_token_t st_tok{};
             const auto pop_res = stream->pop_next(st_tok, 200u);
             if (pop_res == PaceStreamHandle::PopStatus::kTimeout) continue;
-            if (pop_res != PaceStreamHandle::PopStatus::kToken) break;
+            if (pop_res != PaceStreamHandle::PopStatus::kToken) {
+                return send_json_error(client_fd, 500, "api_error", "Engine stream closed early", keep_alive, true);
+            }
 
             if (st_tok.cached_prefix_tokens > cached_toks) {
                 cached_toks = st_tok.cached_prefix_tokens;
@@ -2464,6 +2453,9 @@ bool HttpServer::handle_post_anthropic_messages(
             if ((st_tok.token_flags & kTerminalTokFlags) != 0u) break;
         }
         (void)xparser.finish();
+        if (invalid_tool_turn(xopts, xparser, hit_length)) {
+            return send_json_error(client_fd, 500, "api_error", "Invalid tool turn", keep_alive, true);
+        }
 
         think_cache_.remember(
             xparser.accumulated_content(),
@@ -2504,7 +2496,7 @@ bool HttpServer::handle_post_anthropic_messages(
         }
 
         JsonValue usage = JsonValue::make_object();
-        usage.set("input_tokens", static_cast<uint64_t>(input_toks));
+        usage.set("input_tokens", input_toks - std::min(cached_toks, input_toks));
         usage.set("cache_creation_input_tokens", static_cast<uint64_t>(0));
         usage.set("cache_read_input_tokens",
                   static_cast<uint64_t>(std::min(cached_toks, input_toks)));
@@ -2553,7 +2545,11 @@ bool HttpServer::handle_post_anthropic_messages(
         JsonValue ev = JsonValue::make_object();
         ev.set("type", "message_start");
         ev.set("message", std::move(m));
-        if (!sse.write_typed_event("message_start", ev.dump_compact())) return false;
+        if (!sse.write_typed_event("message_start", ev.dump_compact())) {
+            pace_hub_.cancel_stream(req_id);
+            driver_cv_.notify_one();
+            return false;
+        }
     }
 
     enum class OpenBlockKind : uint8_t {
@@ -2602,6 +2598,7 @@ bool HttpServer::handle_post_anthropic_messages(
         if (kind == OpenBlockKind::kThinking) {
             cb.set("type", "thinking");
             cb.set("thinking", "");
+            cb.set("signature", "");
         } else if (kind == OpenBlockKind::kText) {
             cb.set("type", "text");
             cb.set("text", "");
@@ -2680,7 +2677,10 @@ bool HttpServer::handle_post_anthropic_messages(
         s16_step_token_t st_tok{};
         const auto pop_res = stream->pop_next(st_tok, 200u);
         if (pop_res == PaceStreamHandle::PopStatus::kTimeout) continue;
-        if (pop_res != PaceStreamHandle::PopStatus::kToken) break;
+        if (pop_res != PaceStreamHandle::PopStatus::kToken) {
+            return sse.write_typed_event("error",
+                R"({"type":"error","error":{"type":"api_error","message":"Engine stream closed early"}})") && sse.finish();
+        }
 
         if (st_tok.cached_prefix_tokens > cached_toks) {
             cached_toks = st_tok.cached_prefix_tokens;
@@ -2698,6 +2698,10 @@ bool HttpServer::handle_post_anthropic_messages(
     }
 
     const XtmlStreamStepOutput tail = xparser.finish();
+    if (invalid_tool_turn(xopts, xparser, hit_length)) {
+        return sse.write_typed_event("error",
+            R"({"type":"error","error":{"type":"api_error","message":"Invalid tool turn"}})") && sse.finish();
+    }
     if (!emit_anth_step(tail)) return false;
     if (!close_active_block()) return false;
 
@@ -2712,6 +2716,7 @@ bool HttpServer::handle_post_anthropic_messages(
         delta.set("stop_sequence", nullptr);
 
         JsonValue u = JsonValue::make_object();
+        u.set("input_tokens", input_toks - std::min(cached_toks, input_toks));
         u.set("output_tokens", static_cast<uint64_t>(output_toks));
         u.set("cache_read_input_tokens",
               static_cast<uint64_t>(std::min(cached_toks, input_toks)));

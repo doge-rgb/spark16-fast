@@ -744,6 +744,7 @@ public:
 
 private:
     std::shared_ptr<Impl> impl_;
+    int32_t root_ = -1;  // field grammars share the function schema tree
 };
 
 /* `</think>`-Deferred XTML + JSON Schema grammar state propagated along `root -> node` paths! */

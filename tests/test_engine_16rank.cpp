@@ -13,6 +13,7 @@
 
 #include "s16_cpu_ref.hpp"
 #include "s16_fast.h"
+#include "s16_gpu_engine.cuh"
 #include "s16_pack_loader.hpp"
 #include "s16_rdma.hpp"
 #include "s16_spec_planner.hpp"
@@ -748,10 +749,114 @@ void test_s16p_16rank_pack_path_and_moonvit_parity() {
     (void)::rmdir(base_dir);
 }
 
+void test_verify_metadata_wire() {
+    using namespace s16;
+    using Meta = gpu_engine::GpuVerifyTreeSamplingMeta;
+    constexpr uint32_t vocab = S16_K31_VOCAB_SIZE;
+    constexpr uint32_t words = (vocab + 31u) / 32u;
+    constexpr size_t budget = RdmaCtrlRingConfig::kSlotBytes - 8192u;
+    static_assert(16u * words * sizeof(uint32_t) > budget);
+
+    StartupAgreement current{};
+    current.protocol_rev = kStartupProtocolRev;
+    current.max_slots = 1;
+    auto old = current;
+    old.protocol_rev = 3;
+    S16_CHECK(!verify_startup_agreement(current, old, 1));
+
+    // Three slots, including a non-grammar slot. Masks cover dense free
+    // text, sparse control tags, dead branches, raw data and previous-row
+    // exceptions across an unarmed node. A new tree resets the reference.
+    constexpr uint32_t ntrees = 3;
+    WireTreeCmd trees[ntrees]{};
+    Meta meta[ntrees];
+    for (uint32_t t = 0; t < ntrees; ++t) {
+        trees[t].num_nodes = t == 0 ? 32 : 16;
+        auto& m = meta[t];
+        m.top_k = 3 + t;
+        m.return_logprobs = t % 2;
+        m.frequency_penalty = 0.25f;
+        m.presence_penalty = -0.5f;
+        m.sparse_gen_counts = {{1, 3}, {int32_t(vocab - 1), 2}};
+        if (t == 1) continue;
+        m.has_grammar = 1;
+        m.node_grammar_armed.assign(trees[t].num_nodes, 1);
+        m.node_grammar_any_allowed.assign(trees[t].num_nodes, 1);
+        m.global_grammar_bits.assign(size_t(trees[t].num_nodes) * words, UINT32_MAX);
+        auto row = [&](unsigned u) { return m.global_grammar_bits.data() + size_t(u) * words; };
+        for (uint32_t i = 0; i < words; ++i) row(0)[i] = 0x9e3779b9u * (i + 1);
+        m.node_grammar_armed[1] = 0;
+        std::copy_n(row(0), words, row(2));
+        row(2)[words - 1] ^= 0xffu;
+        std::copy_n(row(2), words, row(3));
+        std::fill_n(row(4), words, 0u);
+        m.node_grammar_any_allowed[4] = 0;
+        for (unsigned u = 5; u < trees[t].num_nodes; ++u) {
+            if (u % 2) std::fill_n(row(u), words, 0u);
+            row(u)[u] = 1u << (u % 32);
+        }
+    }
+    // Use a nonaligned prefix to model a coalesced truncate frame.
+    std::vector<uint8_t> bytes(7, 0u);
+    S16_CHECK(engine::serialize_gpu_verify_metas(trees, meta, ntrees, vocab, bytes, budget));
+    S16_CHECK(bytes.size() < 3u * words * sizeof(uint32_t));
+    std::vector<Meta> decoded;
+    auto decode = [&](size_t cap) {
+        size_t pos = 7;
+        return engine::deserialize_gpu_verify_metas(bytes.data(), cap, pos, trees, ntrees, vocab, decoded);
+    };
+    S16_CHECK(decode(bytes.size()));
+    for (unsigned t = 0; t < ntrees; ++t) {
+        const auto& a = meta[t];
+        const auto& b = decoded[t];
+        S16_CHECK(a.top_k == b.top_k && a.has_grammar == b.has_grammar);
+        S16_CHECK(a.return_logprobs == b.return_logprobs);
+        S16_CHECK(a.frequency_penalty == b.frequency_penalty && a.presence_penalty == b.presence_penalty);
+        S16_CHECK(a.sparse_gen_counts == b.sparse_gen_counts);
+        S16_CHECK(a.node_grammar_armed == b.node_grammar_armed);
+        S16_CHECK(a.node_grammar_any_allowed == b.node_grammar_any_allowed);
+        S16_CHECK(a.global_grammar_bits == b.global_grammar_bits);
+    }
+    S16_CHECK(!decode(bytes.size() - 1));
+    bytes.push_back(0);
+    S16_CHECK(!decode(bytes.size()));
+
+    // Distinct incompressible masks must fall back at the slot boundary.
+    auto& big = meta[0];
+    for (size_t i = 0; i < big.global_grammar_bits.size(); ++i) {
+        big.global_grammar_bits[i] = static_cast<uint32_t>(i + 1u);
+    }
+    bytes.clear();
+    S16_CHECK(!engine::serialize_gpu_verify_metas(trees, meta, 1, vocab, bytes, budget));
+
+    // Reject corrupt sparse records: previous at row zero, index past
+    // the end and duplicate index. The final two exceptions cost 12 B.
+    trees[0].num_nodes = 1;
+    std::fill_n(big.global_grammar_bits.data(), words, 0u);
+    big.global_grammar_bits[1] = 1u;
+    big.global_grammar_bits[words - 1u] = 8u;
+    bytes.assign(7, 0u);
+    S16_CHECK(engine::serialize_gpu_verify_metas(trees, meta, 1, vocab, bytes, budget));
+    auto single = [&]() {
+        size_t pos = 7;
+        return engine::deserialize_gpu_verify_metas(bytes.data(), bytes.size(), pos, trees, 1, vocab, decoded);
+    };
+    S16_CHECK(single());
+    for (const uint16_t invalid : {uint16_t(1), static_cast<uint16_t>(words)}) {
+        std::memcpy(bytes.data() + bytes.size() - 6u, &invalid, sizeof(invalid));
+        S16_CHECK(!single());
+    }
+    const uint16_t previous = 0x8000u;
+    bytes.resize(bytes.size() - 12u);
+    std::memcpy(bytes.data() + bytes.size() - 2u, &previous, sizeof(previous));
+    S16_CHECK(!single());
+}
+
 } // namespace
 
 int main() {
     std::printf("=== spark16-fast Phase 2B 16-Rank Lockstep Engine Verification ===\n");
+    S16_RUN_TEST(test_verify_metadata_wire);
     S16_RUN_TEST(test_1rank_vs_16rank_oracle_parity);
     S16_RUN_TEST(test_16thread_spec_tree_and_delta_log_kda_exactness);
     S16_RUN_TEST(test_hybrid_radix_kda_snapshot_parity_and_dlopen);

@@ -48,6 +48,14 @@ $(BUILD_DIR)/test_xtml_tokenizer: tests/test_xtml_tokenizer.cpp $(FRONT_OBJS) $(
 $(BUILD_DIR)/test_http_e2e: tests/test_http_e2e.cpp $(FRONT_OBJS) $(FRONT_HEADERS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(FRONT_INC) tests/test_http_e2e.cpp $(FRONT_OBJS) $(RPATH_FLAGS) -o $@ $(HOST_LIBS)
 
+# Schema constraints must agree between generation and HTTP tool validation.
+$(BUILD_DIR)/test_grammar: tests/test_grammar.cpp $(FRONT_OBJS) $(FRONT_HEADERS) $(ENGINE_HEADERS) $(BUILD_DIR)/libs16_cpu.$(SHLIB_EXT) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(FRONT_INC) $< $(FRONT_OBJS) $(BUILD_DIR)/libs16_cpu.$(SHLIB_EXT) $(RPATH_FLAGS) -o $@ $(HOST_LIBS)
+
+.PHONY: run-test-grammar
+run-test-grammar: $(BUILD_DIR)/test_grammar
+	./$(BUILD_DIR)/test_grammar
+
 .PHONY: s16-serve run-test-xtml-tokenizer run-test-http-e2e run-test-front-asan run-test-front-tsan
 
 s16-serve: $(BUILD_DIR)/s16-serve
@@ -89,6 +97,6 @@ run-test-front-tsan: $(BUILD_DIR)/test_xtml_tokenizer_tsan $(BUILD_DIR)/test_htt
 		./$(BUILD_DIR)/test_http_e2e_tsan; \
 	fi
 
-MODULE_TESTS      += s16-serve run-test-xtml-tokenizer run-test-http-e2e
+MODULE_TESTS      += s16-serve run-test-xtml-tokenizer run-test-grammar run-test-http-e2e
 MODULE_ASAN_TESTS += run-test-front-asan
 MODULE_TSAN_TESTS += run-test-front-tsan

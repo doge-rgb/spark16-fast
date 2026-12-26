@@ -1,4 +1,5 @@
 #include "s16_xtml.hpp"
+#include "s16_grammar.hpp"
 #include "s16_sha256.hpp"
 
 #include <algorithm>
@@ -33,7 +34,7 @@ inline std::string to_lower_ascii(std::string_view sv) {
 }
 
 /* Parses XTML tag header: `tag_name[ k1="v1" k2="v2"]` */
-void parse_xtml_tag_header(
+bool parse_xtml_tag_header(
     std::string_view header,
     std::string& out_tag,
     std::vector<std::pair<std::string, std::string>>& out_attrs)
@@ -59,25 +60,21 @@ void parse_xtml_tag_header(
         while (i < header.size() && header[i] != '=' && header[i] != ' ' && header[i] != '\t') {
             ++i;
         }
-        if (i >= header.size() || header[i] != '=' || i == k_start) {
-            break;
-        }
+        if (i >= header.size() || header[i] != '=' || i == k_start) return false;
         std::string key(header.substr(k_start, i - k_start));
         ++i; /* '=' */
-        if (i >= header.size() || header[i] != '"') {
-            break;
-        }
+        if (i >= header.size() || header[i] != '"') return false;
         ++i; /* opening '"' */
         const size_t v_start = i;
         while (i < header.size() && header[i] != '"') {
             ++i;
         }
         std::string val = unescape_xtml_attr(header.substr(v_start, i - v_start));
-        if (i < header.size() && header[i] == '"') {
-            ++i;
-        }
+        if (i >= header.size()) return false;
+        ++i;
         out_attrs.emplace_back(std::move(key), std::move(val));
     }
+    return !out_tag.empty();
 }
 
 std::string find_attr(
@@ -109,6 +106,9 @@ JsonValue normalize_tools_for_declare(const JsonValue& tools) {
     out.reserve(tools.size());
     for (const auto& item : tools.as_array()) {
         if (item.is_object()) {
+            const std::string_view type = item.get_or_null("type").as_string();
+            if (type.starts_with("web_search") || type.starts_with("web_fetch") ||
+                type.starts_with("tool_search_tool_")) continue;
             /* Anthropic `{name, description, input_schema}` -> `{name, description, parameters}` */
             const JsonValue* in_schema = item.find("input_schema");
             if (in_schema && !item.contains("parameters")) {
@@ -321,11 +321,9 @@ bool ThinkLruCache::lookup(const ChatMessage& assistant_msg, std::string& out_re
     const std::string k2 = compute_tools_fallback_key(assistant_msg.tool_calls);
 
     std::lock_guard<std::mutex> lk(mu_);
-    if (get_locked(k1, out_reasoning)) {
-        hits_.fetch_add(1u, std::memory_order_relaxed);
-        return true;
-    }
-    if (!k2.empty() && get_locked(k2, out_reasoning)) {
+    // Multiple turns can have identical assistant text and arguments but
+    // different results. Prefer the opaque call ID before matching by value.
+    if ((!k2.empty() && get_locked(k2, out_reasoning)) || get_locked(k1, out_reasoning)) {
         hits_.fetch_add(1u, std::memory_order_relaxed);
         return true;
     }
@@ -487,6 +485,7 @@ bool encode_xtml_prompt(
 
     auto emit_tool_declare = [&](const JsonValue& tools_val, bool dynamic) {
         const JsonValue unwrapped = normalize_tools_for_declare(tools_val);
+        if (unwrapped.size() == 0u) return;
         const std::string json_str = unwrapped.dump_sorted_compact();
         std::string body;
         if (dynamic) {
@@ -578,16 +577,16 @@ bool encode_xtml_prompt(
         } else if (m.role == "system") {
             if (m.dynamic_tools.is_array() && m.dynamic_tools.size() > 0u) {
                 emit_tool_declare(m.dynamic_tools, true);
-            } else {
-                if (m.name.empty()) {
-                    open_tag("message", {{"role", "system"}});
-                } else {
-                    open_tag("message", {{"role", "system"}, {"name", m.name}});
-                }
-                if (!emit_content(m)) return false;
-                close_tag("message");
-                end_of_msg();
+                if (m.content.empty() && m.parts.empty()) continue;
             }
+            if (m.name.empty()) {
+                open_tag("message", {{"role", "system"}});
+            } else {
+                open_tag("message", {{"role", "system"}, {"name", m.name}});
+            }
+            if (!emit_content(m)) return false;
+            close_tag("message");
+            end_of_msg();
         } else if (m.role == "assistant") {
             /* Turn-2+ SHA-256 <think> LRU restoration or caching */
             if (think_cache) {
@@ -627,9 +626,9 @@ bool encode_xtml_prompt(
                 open_tag("tools");
                 for (size_t ci = 0u; ci < m.tool_calls.size(); ++ci) {
                     const XtmlToolCall& tc = m.tool_calls[ci];
-                    const int32_t idx_1b =
-                        (tc.index_1based > 0) ? tc.index_1based : static_cast<int32_t>(ci + 1u);
-                    open_tag("call", {{"tool", tc.name}, {"index", std::to_string(idx_1b)}});
+                    // The template numbers positions within this turn. An opaque ID
+                    // matches results, never an index provided by the caller.
+                    open_tag("call", {{"tool", tc.name}, {"index", std::to_string(ci + 1u)}});
 
                     if (tc.arguments_obj.is_object()) {
                         for (const auto& kv : tc.arguments_obj.as_object()) {
@@ -639,8 +638,9 @@ bool encode_xtml_prompt(
                                 /* String argument body is RAW UNQUOTED text! */
                                 push_ordinary(kv.second.as_string());
                             } else {
-                                /* Non-string argument body is JSON literal! */
-                                push_ordinary(kv.second.dump_compact());
+                                // Object inputs use json.dumps' default separators. String
+                                // inputs below preserve the original literal byte-for-byte.
+                                push_ordinary(kv.second.dump(JsonDumpOptions{false, false, false}));
                             }
                             close_tag("argument");
                         }
@@ -686,6 +686,7 @@ bool encode_xtml_prompt(
                 {"tool", tname},
                 {"index", std::to_string(tool_index)}
             });
+            if (m.is_error) push_ordinary("Error: ");
             if (!emit_content(m)) return false;
             close_tag("message");
             end_of_msg();
@@ -696,7 +697,7 @@ bool encode_xtml_prompt(
     }
 
     /* 4. Optional tool-choice internal system directive */
-    if (opts.tool_choice_mode == "required") {
+    if (opts.tool_choice_mode == "required" || opts.tool_choice_mode == "any") {
         emit_internal_system(
             "tool-choice",
             "The system is invoked with `tool_choice=required`.\n"
@@ -773,6 +774,85 @@ bool encode_xtml_prompt(
     return true;
 }
 
+bool parse_message_content(
+    const JsonValue& content,
+    ChatMessage& message,
+    std::string* out_err)
+{
+    message.content.clear();
+    message.parts.clear();
+    message.tool_references.clear();
+    if (content.is_null()) return true;
+    if (content.is_string()) {
+        message.content = content.as_string();
+        return true;
+    }
+    auto json_output = [&]() {
+        if (message.role != "tool") {
+            if (out_err) *out_err = "Expected text or supported content blocks";
+            return false;
+        }
+        // Arrays of objects, numbers etc. may be a JSON result rather than
+        // content blocks. Preserve the entire value, including array boundaries.
+        message.parts.clear();
+        message.tool_references.clear();
+        message.content = content.dump_compact();
+        return true;
+    };
+    if (!content.is_array()) return json_output();
+    if (message.role == "tool" && std::any_of(content.as_array().begin(), content.as_array().end(),
+            [](const auto& value) { return !value.is_object(); })) return json_output();
+    for (const auto& part : content.as_array()) {
+        if (part.is_string()) {
+            message.parts.push_back(ContentPart::text(part.as_string()));
+            continue;
+        }
+        const auto& type = part.get_or_null("type").as_string();
+        if (type == "redacted_thinking") {
+            // Opaque data from a different provider is not model-visible.
+            continue;
+        } else if (type == "thinking" && message.role == "assistant") {
+            message.reasoning_content.append(part.get_or_null("thinking").as_string());
+        } else if (type == "tool_use" && message.role == "assistant") {
+            XtmlToolCall call;
+            call.id = part.get_or_null("id").as_string();
+            call.name = part.get_or_null("name").as_string();
+            call.arguments_obj = part.get_or_null("input");
+            if (call.name.empty() || !call.arguments_obj.is_object()) {
+                if (out_err) *out_err = "Invalid tool_use block";
+                return false;
+            }
+            call.index_1based = static_cast<int32_t>(message.tool_calls.size() + 1u);
+            message.tool_calls.push_back(std::move(call));
+        } else if (type == "text" || type == "input_text" || type == "output_text") {
+            const auto& text = part.get_or_null("text");
+            if (!text.is_string()) return json_output();
+            message.parts.push_back(ContentPart::text(text.as_string()));
+        } else if (type == "image_url" || type == "input_image" || type == "image") {
+            const auto& image = part.get_or_null("image_url");
+            std::string url = image.is_string() ? image.as_string() : image.get_or_null("url").as_string();
+            if (url.empty()) url = part.get_or_null("url").as_string();
+            const auto& source = part.get_or_null("source");
+            if (url.empty() && source.get_or_null("type").as_string() == "base64") {
+                url = source.get_or_null("data").as_string();
+            }
+            if (url.empty()) {
+                if (out_err) *out_err = "Image part missing base64 data";
+                return false;
+            }
+            message.parts.push_back(ContentPart::image(std::move(url)));
+        } else if (message.role == "tool" && type == "tool_reference") {
+            const auto& name = part.get_or_null("tool_name");
+            if (!name.is_string() || name.as_string().empty()) return json_output();
+            message.tool_references.push_back(name.as_string());
+            message.parts.push_back(ContentPart::text("Tool reference: " + name.as_string()));
+        } else {
+            return json_output();
+        }
+    }
+    return true;
+}
+
 bool parse_openai_chat_messages(
     const JsonValue& messages_arr,
     std::vector<ChatMessage>& out_messages,
@@ -811,55 +891,52 @@ bool parse_openai_chat_messages(
             cm.dynamic_tools = *dtools;
         }
 
-        const JsonValue& content = jm.get_or_null("content");
-        if (content.is_string()) {
-            cm.content = content.as_string();
-        } else if (content.is_array()) {
-            for (const auto& part : content.as_array()) {
-                if (part.is_string()) {
-                    cm.parts.push_back(ContentPart::text(part.as_string()));
-                } else if (part.is_object()) {
-                    const std::string ptype = part.get_or_null("type").as_string();
-                    if (ptype == "text" || ptype == "input_text" || ptype == "output_text") {
-                        cm.parts.push_back(
-                            ContentPart::text(part.get_or_null("text").as_string()));
-                    } else if (ptype == "image_url" || ptype == "input_image" || ptype == "image") {
-                        const JsonValue& iu = part.get_or_null("image_url");
-                        std::string url;
-                        if (iu.is_string()) {
-                            url = iu.as_string();
-                        } else if (iu.is_object()) {
-                            url = iu.get_or_null("url").as_string();
-                        } else if (part.get_or_null("url").is_string()) {
-                            url = part.get_or_null("url").as_string();
-                        }
-                        if (url.empty()) {
-                            if (out_err) *out_err = "image_url part missing base64 data URI";
-                            return false;
-                        }
-                        cm.parts.push_back(ContentPart::image(std::move(url)));
-                    }
+        cm.is_error = jm.get_or_null("is_error").as_bool();
+        const auto& content = jm.get_or_null("content");
+        if (cm.role == "user" && content.is_array()) {
+            JsonValue::Array other;
+            for (const auto& block : content.as_array()) {
+                if (block.get_or_null("type").as_string() != "tool_result") {
+                    other.push_back(block);
+                    continue;
                 }
+                ChatMessage result;
+                result.role = "tool";
+                result.tool_call_id = block.get_or_null("tool_use_id").as_string();
+                result.is_error = block.get_or_null("is_error").as_bool();
+                if (!parse_message_content(block.get_or_null("content"), result, out_err)) return false;
+                out_messages.push_back(std::move(result));
             }
+            if (other.empty() && content.size()) continue;
+            if (!parse_message_content(JsonValue(std::move(other)), cm, out_err)) return false;
+        } else if (!parse_message_content(content, cm, out_err)) {
+            return false;
         }
 
         const JsonValue& tcs = jm.get_or_null("tool_calls");
         if (tcs.is_array()) {
             for (size_t ti = 0u; ti < tcs.size(); ++ti) {
                 const JsonValue& tc = tcs.as_array()[ti];
-                if (!tc.is_object()) continue;
                 XtmlToolCall xtc;
                 xtc.id = tc.get_or_null("id").as_string();
-                xtc.index_1based = static_cast<int32_t>(ti + 1u);
+                if (xtc.id.empty()) xtc.id = tc.get_or_null("call_id").as_string();
+                xtc.index_1based = static_cast<int32_t>(cm.tool_calls.size() + 1u);
                 const JsonValue& fn = tc.get_or_null("function");
                 const JsonValue& src = fn.is_object() ? fn : tc;
                 xtc.name = src.get_or_null("name").as_string();
+                if (xtc.name.empty()) {
+                    if (out_err) *out_err = "Assistant tool call missing function name";
+                    return false;
+                }
                 const JsonValue& args = src.get_or_null("arguments");
                 if (args.is_string()) {
                     xtc.arguments_json = args.as_string();
                 } else if (args.is_object()) {
                     xtc.arguments_obj  = args;
                     xtc.arguments_json = args.dump_compact();
+                } else if (!args.is_null()) {
+                    if (out_err) *out_err = "Assistant arguments must be an object or JSON string";
+                    return false;
                 }
                 cm.tool_calls.push_back(std::move(xtc));
             }
@@ -877,393 +954,312 @@ bool parse_openai_chat_messages(
 XtmlStreamParser::XtmlStreamParser(
     const TiktokenTokenizer& tokenizer,
     bool prompt_opened_think,
-    std::string call_id_prefix)
+    std::string call_id_prefix,
+    const XtmlEncodeOptions* opts)
     : tokenizer_(tokenizer),
       specials_(tokenizer.specials()),
       call_id_prefix_(std::move(call_id_prefix)),
       channel_(prompt_opened_think ? Channel::kThink : Channel::kResponse),
       has_entered_response_(!prompt_opened_think)
-{}
-
-void XtmlStreamParser::emit_ordinary_bytes(
-    std::string_view bytes,
-    XtmlStreamStepOutput& out)
 {
-    if (bytes.empty()) return;
+    if (!opts) return;
+    enforce_http_policy_ = true;
+    suppress_tools_ = opts->tool_choice_mode == "none";
+    parallel_tools_ = opts->parallel_tool_calls;
+    force_tools_ = opts->tool_choice_mode == "required" || opts->tool_choice_mode == "any" ||
+                   opts->tool_choice_mode == "named";
+    if (opts->tool_choice_mode == "named") required_name_ = opts->named_tool_choice;
+    const auto tools = normalize_tools_for_declare(opts->tools);
+    for (const auto& tool : tools.as_array()) {
+        const auto& fn = tool.contains("function") ? tool.get_or_null("function") : tool;
+        const auto& name = fn.get_or_null("name").as_string();
+        if (name.empty()) continue;
+        const auto& schema = fn.get_or_null("parameters");
+        tool_schemas_.emplace(name, force_tools_ && !schema.is_null() ? schema : JsonValue::make_object());
+    }
+    if (!force_tools_ && tool_schemas_.empty()) suppress_tools_ = true;
+}
 
-    switch (channel_) {
-        case Channel::kThink: {
-            const std::string ready = think_utf8_.push_bytes(bytes);
-            if (!ready.empty()) {
-                out.reasoning_delta.append(ready);
-                full_reasoning_.append(ready);
+void XtmlStreamParser::emit_text(std::string_view bytes, bool flush, XtmlStreamStepOutput& out) {
+    if (channel_ != Channel::kThink && channel_ != Channel::kResponse) return;
+    const bool thinking = channel_ == Channel::kThink;
+    auto& decoder = thinking ? think_utf8_ : resp_utf8_;
+    auto& full = thinking ? full_reasoning_ : full_content_;
+    auto& delta = thinking ? out.reasoning_delta : out.content_delta;
+    const auto ready = flush ? decoder.flush_final() : decoder.push_bytes(bytes);
+    const size_t prior = delta.size();
+    if (!enforce_http_policy_) {
+        delta.append(ready);
+    } else {
+        // With an HTTP policy even ordinary BPE spellings of reserved markers
+        // must stay off the wire. They never change channels or create calls.
+        // Hold only a possible marker prefix, including across token boundaries.
+        static constexpr std::string_view markers[] = {
+            "<|open|>", "<|close|>", "<|sep|>", "<|end_of_msg|>",
+            "<|media_begin|>", "<|media_content|>", "<|media_pad|>", "<|media_end|>"
+        };
+        for (char c : ready) {
+            if (marker_prefix_.empty() && c != '<') {
+                delta.push_back(c);
+                continue;
             }
-            return;
-        }
-        case Channel::kResponse: {
-            const std::string ready = resp_utf8_.push_bytes(bytes);
-            if (!ready.empty()) {
-                out.content_delta.append(ready);
-                full_content_.append(ready);
-            }
-            return;
-        }
-        case Channel::kInArgument: {
-            if (!has_active_call_ || active_call_.skip_nameless) return;
-            if (active_arg_type_ == "string") {
-                /* Live incremental JSON string escaping without buffering full value! */
-                const std::string ready = arg_utf8_.push_bytes(bytes);
-                if (!ready.empty()) {
-                    std::string escaped;
-                    JsonValue::append_escaped_string(ready, escaped, false, false);
-                    active_call_.json_accum.append(escaped);
-                    ToolCallStreamDelta d;
-                    d.tool_index      = active_call_.tool_index;
-                    d.xtml_index_1b   = active_call_.xtml_index_1b;
-                    d.call_id         = active_call_.id;
-                    d.arguments_delta = std::move(escaped);
-                    out.tool_deltas.push_back(std::move(d));
+            marker_prefix_.push_back(c);
+            bool prefix = false;
+            for (auto marker : markers) {
+                if (marker.starts_with(marker_prefix_)) {
+                    prefix = true;
+                    if (marker.size() == marker_prefix_.size()) marker_prefix_.clear();
+                    break;
                 }
-            } else {
-                /* Non-string JSON literal waits for `<|close|>argument<|sep|>` validation */
-                non_string_arg_buf_.append(bytes);
             }
-            return;
-        }
-        case Channel::kInRawJsonBlock: {
-            if (has_active_call_ && !active_call_.skip_nameless) {
-                non_string_arg_buf_.append(bytes);
+            if (!prefix) {
+                delta.append(marker_prefix_, 0, marker_prefix_.size() - (c == '<' ? 1u : 0u));
+                marker_prefix_ = c == '<' ? "<" : "";
             }
-            return;
         }
-        default:
-            /* Whitespace between structural XTML tags is ignored */
-            return;
+        if (flush) {
+            delta.append(marker_prefix_);
+            marker_prefix_.clear();
+        }
+    }
+    full.append(delta, prior);
+}
+
+void XtmlStreamParser::append_argument_fragment(std::string_view fragment, XtmlStreamStepOutput& out) {
+    auto& call = active_call_;
+    if (call.suppressed || fragment.empty()) return;
+    call.json_accum.append(fragment);
+    if (!force_tools_) {
+        out.tool_deltas.push_back({call.tool_index, call.xtml_index_1b, false, false,
+                                   call.id, {}, std::string(fragment)});
     }
 }
 
-void XtmlStreamParser::handle_completed_open_tag(
-    std::string_view header,
-    XtmlStreamStepOutput& out)
-{
+void XtmlStreamParser::abort_call() {
+    if (has_active_call_ && !active_call_.suppressed) tool_violation_ = true;
+    has_active_call_ = false;
+    channel_ = Channel::kTools;
+}
+
+void XtmlStreamParser::end_call(XtmlStreamStepOutput& out) {
+    auto& call = active_call_;
+    has_active_call_ = false;
+    channel_ = Channel::kTools;
+    if (call.suppressed) return;
+    call.json_accum.push_back('}');
+    JsonValue obj;
+    if (!JsonValue::parse(call.json_accum, obj) || !obj.is_object() || obj.size() != call.arg_count) {
+        tool_violation_ = true;
+        return;
+    }
+    if (force_tools_) {
+        // Validate a complete forced call before sending any executable arguments.
+        // An invalid call cannot be retracted once an SSE client has received it.
+        JsonSchemaGrammar grammar;
+        const auto schema = tool_schemas_.find(call.name);
+        if (schema == tool_schemas_.end() || !JsonSchemaGrammar::compile(schema->second, grammar) ||
+            !grammar.validate_document(call.json_accum)) {
+            tool_violation_ = true;
+            return;
+        }
+        out.tool_deltas.push_back({call.tool_index, call.xtml_index_1b, true, false,
+                                   call.id, call.name, "{"});
+        if (call.json_accum.size() > 2u) {
+            out.tool_deltas.push_back({call.tool_index, call.xtml_index_1b, false, false,
+                                       call.id, {}, call.json_accum.substr(1u, call.json_accum.size() - 2u)});
+        }
+    }
+    out.tool_deltas.push_back({call.tool_index, call.xtml_index_1b, false, true, call.id, {}, "}"});
+    completed_calls_.push_back({std::move(call.id), std::move(call.name), std::move(call.json_accum),
+                                std::move(obj), call.xtml_index_1b});
+}
+
+void XtmlStreamParser::emit_ordinary_bytes(std::string_view bytes, XtmlStreamStepOutput& out) {
+    if (bytes.empty()) return;
+    if (!has_active_call_) {
+        emit_text(bytes, false, out);
+        return;
+    }
+    if (active_call_.suppressed) return;
+    if (channel_ == Channel::kInArgument && active_arg_type_ == "string") {
+        std::string escaped;
+        JsonValue::append_escaped_string(arg_utf8_.push_bytes(bytes), escaped, false, false);
+        append_argument_fragment(escaped, out);
+    } else if (channel_ == Channel::kInArgument || channel_ == Channel::kInRawJsonBlock) {
+        non_string_arg_buf_.append(bytes);
+    } else if (!trim_ascii(bytes).empty()) {
+        // Never silently convert unframed argument bytes to an empty call.
+        abort_call();
+    }
+}
+
+void XtmlStreamParser::handle_completed_open_tag(std::string_view header, XtmlStreamStepOutput& out) {
     std::string tag;
     std::vector<std::pair<std::string, std::string>> attrs;
-    parse_xtml_tag_header(header, tag, attrs);
+    if (!parse_xtml_tag_header(header, tag, attrs)) {
+        if (has_active_call_) abort_call();
+        if (tag == "call" && !suppress_tools_) tool_violation_ = true;
+        return;
+    }
+
+    if (has_active_call_) {
+        if (channel_ != Channel::kInCall || active_call_.raw_json) {
+            abort_call();
+            return;
+        }
+        non_string_arg_buf_.clear();
+        if (tag == "json" && active_call_.arg_count == 0u) {
+            active_call_.raw_json = true;
+            channel_ = Channel::kInRawJsonBlock;
+            return;
+        }
+        if (tag != "argument" || std::none_of(attrs.begin(), attrs.end(),
+                [](const auto& attribute) { return attribute.first == "key"; })) {
+            abort_call();
+            return;
+        }
+        active_arg_type_ = find_attr(attrs, "type", "string");
+        arg_utf8_.clear();
+        channel_ = Channel::kInArgument;
+        std::string prefix = active_call_.arg_count++ ? ", " : "";
+        JsonValue::append_escaped_string(find_attr(attrs, "key"), prefix);
+        prefix.append(": ");
+        if (active_arg_type_ == "string") prefix.push_back('"');
+        append_argument_fragment(prefix, out);
+        return;
+    }
 
     if (tag == "think") {
         channel_ = Channel::kThink;
-        return;
-    }
-
-    if (tag == "response") {
-        if (channel_ == Channel::kThink) {
-            out.exited_think_channel = true;
-        }
+    } else if (tag == "response") {
+        out.exited_think_channel = channel_ == Channel::kThink;
         channel_ = Channel::kResponse;
-        if (!has_entered_response_) {
-            has_entered_response_ = true;
-            out.entered_response_channel = true;
-        }
-        return;
-    }
-
-    if (tag == "tools") {
-        if (channel_ == Channel::kThink) {
-            out.exited_think_channel = true;
-        }
+        out.entered_response_channel = !has_entered_response_;
+        has_entered_response_ = true;
+    } else if (tag == "tools") {
+        out.exited_think_channel = channel_ == Channel::kThink;
         channel_ = Channel::kTools;
-        return;
-    }
-
-    if (tag == "call" && (channel_ == Channel::kTools || channel_ == Channel::kInCall)) {
-        const std::string tool_name = find_attr(attrs, "tool");
-        const std::string idx_str   = find_attr(attrs, "index", "1");
-        int32_t idx_1b = static_cast<int32_t>(std::strtol(idx_str.c_str(), nullptr, 10));
-        if (idx_1b <= 0) idx_1b = static_cast<int32_t>(next_tool_idx_ + 1u);
-
+    } else if (tag == "call" && channel_ == Channel::kTools) {
+        has_active_call_ = true;
+        channel_ = Channel::kInCall;
         active_call_ = InFlightCall{};
-        active_call_.xtml_index_1b = idx_1b;
-        if (tool_name.empty()) {
-            /* Nameless tool call skipped cleanly like SGLang KimiK3Detector */
-            active_call_.skip_nameless = true;
-            has_active_call_ = true;
-            channel_ = Channel::kInCall;
+        auto& call = active_call_;
+        call.suppressed = suppress_tools_ || (!parallel_tools_ && !completed_calls_.empty());
+        if (call.suppressed) return;
+        call.name = find_attr(attrs, "tool");
+        if (call.name.empty() || (!required_name_.empty() && call.name != required_name_) ||
+            (enforce_http_policy_ && !tool_schemas_.contains(call.name))) {
+            tool_violation_ = true;
+            call.suppressed = true;
             return;
         }
-
-        const size_t tidx = next_tool_idx_++;
-        active_call_.tool_index = tidx;
-        active_call_.id         = call_id_prefix_ + std::to_string(tidx + 1u);
-        active_call_.name       = tool_name;
-        active_call_.json_accum = "{";
-        active_call_.arg_count  = 0u;
-        has_active_call_        = true;
-        channel_                = Channel::kInCall;
-
-        ToolCallStreamDelta d;
-        d.tool_index      = tidx;
-        d.xtml_index_1b   = idx_1b;
-        d.is_call_start   = true;
-        d.call_id         = active_call_.id;
-        d.name            = active_call_.name;
-        d.arguments_delta = "{";
-        out.tool_deltas.push_back(std::move(d));
-        return;
-    }
-
-    if (tag == "argument" && channel_ == Channel::kInCall && has_active_call_) {
-        active_arg_key_  = find_attr(attrs, "key");
-        active_arg_type_ = find_attr(attrs, "type", "string");
-        arg_utf8_.clear();
-        non_string_arg_buf_.clear();
-        channel_ = Channel::kInArgument;
-
-        if (!active_call_.skip_nameless) {
-            std::string prefix = (active_call_.arg_count > 0u) ? ", " : "";
-            JsonValue::append_escaped_string(active_arg_key_, prefix, true, false);
-            prefix.append(": ");
-            if (active_arg_type_ == "string") {
-                prefix.push_back('"');
-            }
-            ++active_call_.arg_count;
-            active_call_.json_accum.append(prefix);
-
-            ToolCallStreamDelta d;
-            d.tool_index      = active_call_.tool_index;
-            d.xtml_index_1b   = active_call_.xtml_index_1b;
-            d.call_id         = active_call_.id;
-            d.arguments_delta = std::move(prefix);
-            out.tool_deltas.push_back(std::move(d));
+        call.tool_index = completed_calls_.size();
+        call.xtml_index_1b = static_cast<int32_t>(call.tool_index + 1u);
+        call.id = call_id_prefix_ + std::to_string(call.xtml_index_1b);
+        call.json_accum = "{";
+        if (!force_tools_) {
+            out.tool_deltas.push_back({call.tool_index, call.xtml_index_1b, true, false,
+                                       call.id, call.name, "{"});
         }
-        return;
-    }
-
-    if (tag == "json" && channel_ == Channel::kInCall && has_active_call_) {
-        non_string_arg_buf_.clear();
-        channel_ = Channel::kInRawJsonBlock;
-        return;
     }
 }
 
-void XtmlStreamParser::handle_completed_close_tag(
-    std::string_view raw_tag_name,
-    XtmlStreamStepOutput& out)
-{
-    const std::string_view tag = trim_ascii(raw_tag_name);
-
-    if (tag == "think") {
-        if (channel_ == Channel::kThink) {
-            const std::string tail = think_utf8_.flush_final();
-            if (!tail.empty()) {
-                out.reasoning_delta.append(tail);
-                full_reasoning_.append(tail);
-            }
-            out.exited_think_channel = true;
-            channel_ = Channel::kBetweenChannels;
+void XtmlStreamParser::handle_completed_close_tag(std::string_view raw_tag, XtmlStreamStepOutput& out) {
+    const auto tag = trim_ascii(raw_tag);
+    if (has_active_call_) {
+        if (tag == "call" && channel_ == Channel::kInCall) {
+            end_call(out);
+            return;
         }
-        return;
-    }
-
-    if (tag == "response") {
-        /* Note: If prompt opened `<|open|>think<|sep|>` and model skipped `<think>` directly into
-         * reply followed by `<|close|>response<|sep|>`, reclassify skipped-think reply cleanly
-         * when nothing entered response yet, or close response channel normally. */
-        if (channel_ == Channel::kResponse) {
-            const std::string tail = resp_utf8_.flush_final();
-            if (!tail.empty()) {
-                out.content_delta.append(tail);
-                full_content_.append(tail);
-            }
-            channel_ = Channel::kBetweenChannels;
-        } else if (channel_ == Channel::kThink && !has_entered_response_) {
-            const std::string tail = think_utf8_.flush_final();
-            if (!tail.empty()) {
-                out.reasoning_delta.append(tail);
-                full_reasoning_.append(tail);
-            }
-            has_entered_response_ = true;
-            channel_ = Channel::kBetweenChannels;
-        }
-        return;
-    }
-
-    if (tag == "argument" && channel_ == Channel::kInArgument && has_active_call_) {
-        if (!active_call_.skip_nameless) {
-            std::string frag;
-            if (active_arg_type_ == "string") {
-                const std::string tail = arg_utf8_.flush_final();
-                if (!tail.empty()) {
-                    JsonValue::append_escaped_string(tail, frag, false, false);
-                }
-                frag.push_back('"');
-            } else {
-                JsonValue parsed;
-                if (JsonValue::parse(non_string_arg_buf_, parsed)) {
-                    frag = parsed.dump_compact();
+        if (tag == "argument" && channel_ == Channel::kInArgument) {
+            if (!active_call_.suppressed) {
+                if (active_arg_type_ == "string") {
+                    std::string tail;
+                    JsonValue::append_escaped_string(arg_utf8_.flush_final(), tail, false, false);
+                    tail.push_back('"');
+                    append_argument_fragment(tail, out);
                 } else {
-                    /* Malformed non-string JSON literal safely falls back to quoted string */
-                    JsonValue::append_escaped_string(non_string_arg_buf_, frag, true, false);
-                }
-            }
-            active_call_.json_accum.append(frag);
-            ToolCallStreamDelta d;
-            d.tool_index      = active_call_.tool_index;
-            d.xtml_index_1b   = active_call_.xtml_index_1b;
-            d.call_id         = active_call_.id;
-            d.arguments_delta = std::move(frag);
-            out.tool_deltas.push_back(std::move(d));
-        }
-        non_string_arg_buf_.clear();
-        channel_ = Channel::kInCall;
-        return;
-    }
-
-    if (tag == "json" && channel_ == Channel::kInRawJsonBlock && has_active_call_) {
-        if (!active_call_.skip_nameless) {
-            JsonValue parsed;
-            if (JsonValue::parse(non_string_arg_buf_, parsed) && parsed.is_object()) {
-                /* Active call already emitted "{", so append body inside braces */
-                const std::string dumped = parsed.dump_compact();
-                if (dumped.size() >= 2u) {
-                    const std::string inner = dumped.substr(1u, dumped.size() - 2u);
-                    if (!inner.empty()) {
-                        active_call_.json_accum.append(inner);
-                        ToolCallStreamDelta d;
-                        d.tool_index      = active_call_.tool_index;
-                        d.xtml_index_1b   = active_call_.xtml_index_1b;
-                        d.call_id         = active_call_.id;
-                        d.arguments_delta = inner;
-                        out.tool_deltas.push_back(std::move(d));
+                    JsonValue value;
+                    if (!JsonValue::parse(non_string_arg_buf_, value)) {
+                        abort_call();
+                        return;
                     }
+                    append_argument_fragment(trim_ascii(non_string_arg_buf_), out);
                 }
             }
+            channel_ = Channel::kInCall;
+            return;
         }
-        non_string_arg_buf_.clear();
-        channel_ = Channel::kInCall;
-        return;
-    }
-
-    if (tag == "call" && (channel_ == Channel::kInCall || channel_ == Channel::kInArgument)) {
-        if (has_active_call_ && !active_call_.skip_nameless) {
-            active_call_.json_accum.push_back('}');
-
-            ToolCallStreamDelta d;
-            d.tool_index      = active_call_.tool_index;
-            d.xtml_index_1b   = active_call_.xtml_index_1b;
-            d.is_call_end     = true;
-            d.call_id         = active_call_.id;
-            d.arguments_delta = "}";
-            out.tool_deltas.push_back(std::move(d));
-
-            XtmlToolCall finalized;
-            finalized.id             = std::move(active_call_.id);
-            finalized.name           = std::move(active_call_.name);
-            finalized.arguments_json = std::move(active_call_.json_accum);
-            finalized.index_1based   = active_call_.xtml_index_1b;
-            JsonValue::parse(finalized.arguments_json, finalized.arguments_obj);
-            completed_calls_.push_back(std::move(finalized));
+        if (tag == "json" && channel_ == Channel::kInRawJsonBlock) {
+            if (!active_call_.suppressed) {
+                JsonValue value;
+                const auto raw = trim_ascii(non_string_arg_buf_);
+                if (!JsonValue::parse(raw, value) || !value.is_object()) {
+                    abort_call();
+                    return;
+                }
+                active_call_.arg_count = static_cast<uint32_t>(value.size());
+                append_argument_fragment(raw.substr(1u, raw.size() - 2u), out);
+            }
+            channel_ = Channel::kInCall;
+            return;
         }
-        has_active_call_ = false;
-        channel_ = Channel::kTools;
-        return;
+        abort_call();
     }
-
-    if (tag == "tools") {
-        has_active_call_ = false;
+    if (tag == "think" && channel_ == Channel::kThink) {
+        out.exited_think_channel = true;
         channel_ = Channel::kBetweenChannels;
-        return;
-    }
-
-    if (tag == "message") {
+    } else if (tag == "response" || tag == "tools") {
+        channel_ = Channel::kBetweenChannels;
+    } else if (tag == "message") {
         channel_ = Channel::kDone;
         out.reached_message_end = true;
-        return;
     }
 }
 
 XtmlStreamStepOutput XtmlStreamParser::push_token(int32_t token_id, uint32_t token_flags) {
     XtmlStreamStepOutput out{};
-    if (channel_ == Channel::kDone) {
-        return out;
-    }
-
-    const bool is_special = (token_flags & S16_TOK_FLAG_IS_SPECIAL) != 0u;
-
-    /* Provenance-verified XTML control token checks */
-    if (is_special) {
+    if (channel_ == Channel::kDone) return out;
+    if ((token_flags & S16_TOK_FLAG_IS_SPECIAL) != 0u) {
         if (token_id == specials_.eos || token_id == specials_.legacy_eos) {
             out = finish();
             out.reached_message_end = true;
-            channel_ = Channel::kDone;
             return out;
         }
-        if (token_id == specials_.xtml_open) {
-            /* Recover if a prior close tag (e.g. `<|close|>think`) omitted `<|sep|>` */
+        if (token_id == specials_.xtml_open || token_id == specials_.xtml_close) {
+            emit_text({}, true, out);
             if (tag_mode_ == TagReadMode::kCloseTag) {
-                const std::string prev_tag = std::move(tag_buf_);
-                tag_buf_.clear();
-                handle_completed_close_tag(prev_tag, out);
+                // Some checkpoints omit the separator between adjacent tags.
+                handle_completed_close_tag(tag_buf_, out);
             }
-            tag_mode_ = TagReadMode::kOpenTag;
-            tag_buf_.clear();
-            return out;
-        }
-        if (token_id == specials_.xtml_close) {
-            tag_mode_ = TagReadMode::kCloseTag;
+            tag_mode_ = token_id == specials_.xtml_open ? TagReadMode::kOpenTag : TagReadMode::kCloseTag;
             tag_buf_.clear();
             return out;
         }
         if (token_id == specials_.xtml_sep) {
-            if (tag_mode_ == TagReadMode::kOpenTag) {
-                const std::string hdr = std::move(tag_buf_);
-                tag_buf_.clear();
-                tag_mode_ = TagReadMode::kNone;
-                handle_completed_open_tag(hdr, out);
-                return out;
-            }
-            if (tag_mode_ == TagReadMode::kCloseTag) {
-                const std::string cname = std::move(tag_buf_);
-                tag_buf_.clear();
-                tag_mode_ = TagReadMode::kNone;
-                handle_completed_close_tag(cname, out);
-                return out;
-            }
-            /* Stray <|sep|> outside a tag header is ignored */
+            if (tag_mode_ == TagReadMode::kOpenTag) handle_completed_open_tag(tag_buf_, out);
+            if (tag_mode_ == TagReadMode::kCloseTag) handle_completed_close_tag(tag_buf_, out);
+            tag_mode_ = TagReadMode::kNone;
+            tag_buf_.clear();
             return out;
         }
-        if (specials_.is_control_or_special_id(token_id)) {
-            /* Other control tokens (e.g. PAD/BOS) emit no text */
-            return out;
-        }
+        if (specials_.is_control_or_special_id(token_id)) return out;
     }
-
-    /* Non-special token (or forged special ID lacking S16_TOK_FLAG_IS_SPECIAL provenance!) */
-    const std::string_view raw_bytes = tokenizer_.token_bytes(token_id);
-    if (tag_mode_ != TagReadMode::kNone) {
-        tag_buf_.append(raw_bytes);
-        return out;
-    }
-
-    emit_ordinary_bytes(raw_bytes, out);
+    // Unmarked IDs cannot induce a structural transition.
+    if (enforce_http_policy_ && specials_.is_control_or_special_id(token_id)) return out;
+    const auto bytes = tokenizer_.token_bytes(token_id);
+    if (tag_mode_ != TagReadMode::kNone) tag_buf_.append(bytes);
+    else emit_ordinary_bytes(bytes, out);
     return out;
 }
 
 XtmlStreamStepOutput XtmlStreamParser::finish() {
     XtmlStreamStepOutput out{};
-    const std::string t_tail = think_utf8_.flush_final();
-    if (!t_tail.empty() && channel_ == Channel::kThink) {
-        out.reasoning_delta.append(t_tail);
-        full_reasoning_.append(t_tail);
-    }
-    const std::string r_tail = resp_utf8_.flush_final();
-    if (!r_tail.empty() && channel_ == Channel::kResponse) {
-        out.content_delta.append(r_tail);
-        full_content_.append(r_tail);
-    }
-    /* Any unclosed active_call_ is deliberately NOT pushed to completed_calls_ */
-    has_active_call_ = false;
+    emit_text({}, true, out);
+    if (has_active_call_) abort_call();
     tag_mode_ = TagReadMode::kNone;
     tag_buf_.clear();
+    channel_ = Channel::kDone;
     return out;
 }
 
