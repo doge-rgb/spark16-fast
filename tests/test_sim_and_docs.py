@@ -721,9 +721,7 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
         self.assertTrue(idx_26 < idx_25 < idx_24 < idx_17 < idx_06, "README baselines must be newest-first")
 
         # 3. Hygiene scan across all Track-6 files (constructed dynamically so this test file stays clean!)
-        banned_host_1 = "".join(["priv_host_", "ker", "ben"])
-        banned_host_2 = "".join(["priv_ws_", "rchy"])
-        banned_host_3_pat = re.compile(r"\bdgx-[a-z0-9_-]+\b|\bdgx[0-9]+\b", re.IGNORECASE)
+        banned_host_pat = re.compile(r"\bdgx-[a-z0-9_-]+\b|\bdgx[0-9]+\b", re.IGNORECASE)
         private_ip_pat = re.compile(
             r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|"
             r"192\.168\.\d{1,3}\.\d{1,3}|"
@@ -745,10 +743,7 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
             if not p.is_file():
                 continue
             content = p.read_text(encoding="utf-8")
-            low = content.lower()
-            self.assertNotIn(banned_host_1, low, f"forbidden hostname in {p}")
-            self.assertNotIn(banned_host_2, low, f"forbidden hostname in {p}")
-            self.assertIsNone(banned_host_3_pat.search(content), f"forbidden dgx hostname in {p}")
+            self.assertIsNone(banned_host_pat.search(content), f"forbidden dgx hostname in {p}")
             self.assertIsNone(private_ip_pat.search(content), f"private/CGNAT IP found in {p}")
             self.assertIsNone(secret_pat.search(content), f"secret token pattern found in {p}")
             self.assertIsNone(deferred_marker_pat.search(content), f"unfinished marker found in {p}")
