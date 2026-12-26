@@ -31,7 +31,9 @@ Verifies:
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -720,7 +722,19 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
         idx_06 = readme_txt.index("2026-12-06")
         self.assertTrue(idx_26 < idx_25 < idx_24 < idx_17 < idx_06, "README baselines must be newest-first")
 
-        # 3. Hygiene scan across all Track-6 files (constructed dynamically so this test file stays clean!)
+        # 3. Hygiene scan across all repository text files (salted SHA-256 + S16_HYGIENE_DENYLIST, zero plaintext!)
+        hygiene_salt = "s16-hygiene-8f3c91a4e7b2d056"
+        banned_sha256 = frozenset({
+            "3b8c23aa0d44d97b20ede4f99eb1cbde971749206db95c23fb03d26ac8269639",
+            "a618f4d5aafa1a82339e624407a9a7fa4afe3ceccdbe4fc80d9a24270e89a584",
+            "82934dac4e2a53d52c48106091463fd2e3a275c7b8b4dd7cde50227bb48ca3e5",
+        })
+        extra_deny = {
+            t.strip().lower()
+            for t in os.environ.get("S16_HYGIENE_DENYLIST", "").split(",")
+            if t.strip()
+        }
+        word_re = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{3,}")
         banned_host_pat = re.compile(r"\bdgx-[a-z0-9_-]+\b|\bdgx[0-9]+\b", re.IGNORECASE)
         private_ip_pat = re.compile(
             r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|"
@@ -739,6 +753,7 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
         scan_paths.extend(sorted((REPO_ROOT / "scripts").iterdir()))
         scan_paths.extend(sorted((REPO_ROOT / "docs").glob("*.md")))
 
+        token_ok_cache: set[str] = set()
         for p in scan_paths:
             if not p.is_file():
                 continue
@@ -748,6 +763,14 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
             self.assertIsNone(secret_pat.search(content), f"secret token pattern found in {p}")
             self.assertIsNone(deferred_marker_pat.search(content), f"unfinished marker found in {p}")
             self.assertIsNone(latest_tag_pat.search(content), f"mutable container tag found in {p}")
+            for wm in word_re.finditer(content):
+                cand = wm.group(0).lower()
+                if cand in token_ok_cache:
+                    continue
+                self.assertNotIn(cand, extra_deny, f"env-denylisted identifier in {p}")
+                h = hashlib.sha256(f"{hygiene_salt}:{cand}".encode("utf-8")).hexdigest()
+                self.assertNotIn(h, banned_sha256, f"hashed-denylisted hostname in {p}")
+                token_ok_cache.add(cand)
 
         # 4. Verify scripts install ZERO persistent daemons, systemd timers, swap mutators, or drop_caches loops
         for sp in sorted((REPO_ROOT / "scripts").iterdir()):

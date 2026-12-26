@@ -36,6 +36,8 @@ Pure Python 3 stdlib (zero external dependencies).
 from __future__ import annotations
 
 import argparse
+import hashlib
+import os
 import re
 import shutil
 import subprocess
@@ -110,6 +112,52 @@ _BANNED_HOSTS_PAT = (
     + "dg" + r"x\d+"
     + r")\b"
 )
+
+_HYGIENE_HASH_SALT = "s16-hygiene-8f3c91a4e7b2d056"
+_BANNED_TOKEN_SHA256 = frozenset({
+    "3b8c23aa0d44d97b20ede4f99eb1cbde971749206db95c23fb03d26ac8269639",
+    "a618f4d5aafa1a82339e624407a9a7fa4afe3ceccdbe4fc80d9a24270e89a584",
+    "82934dac4e2a53d52c48106091463fd2e3a275c7b8b4dd7cde50227bb48ca3e5",
+})
+_HYGIENE_WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{3,}")
+
+
+def find_denylisted_token(raw: str) -> str | None:
+    """Zero-plaintext salted-SHA256 + S16_HYGIENE_DENYLIST(_FILE) token check."""
+    extra_plain = set()
+    env_list = os.environ.get("S16_HYGIENE_DENYLIST", "")
+    if env_list:
+        for item in env_list.split(","):
+            tok = item.strip().lower()
+            if tok:
+                extra_plain.add(tok)
+    env_file = os.environ.get("S16_HYGIENE_DENYLIST_FILE", "")
+    if env_file and Path(env_file).is_file():
+        for line in Path(env_file).read_text(encoding="utf-8").splitlines():
+            tok = line.strip().lower()
+            if tok and not tok.startswith("#"):
+                extra_plain.add(tok)
+
+    seen: set[str] = set()
+    for m in _HYGIENE_WORD_RE.finditer(raw):
+        w = m.group(0).lower()
+        if w in seen:
+            continue
+        seen.add(w)
+        if w in extra_plain:
+            return m.group(0)
+        digest = hashlib.sha256(f"{_HYGIENE_HASH_SALT}:{w}".encode("utf-8")).hexdigest()
+        if digest in _BANNED_TOKEN_SHA256:
+            return m.group(0)
+        for sub in w.split("_"):
+            if len(sub) >= 4 and sub not in seen:
+                seen.add(sub)
+                if sub in extra_plain:
+                    return sub
+                sub_d = hashlib.sha256(f"{_HYGIENE_HASH_SALT}:{sub}".encode("utf-8")).hexdigest()
+                if sub_d in _BANNED_TOKEN_SHA256:
+                    return sub
+    return None
 
 HYGIENE_FORBIDDEN_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("placeholder marker", re.compile(_BANNED_MARKERS_PAT)),
@@ -384,6 +432,9 @@ def audit_source_texts(file_texts: Dict[str, str]) -> Tuple[bool, List[str], Dic
             hm = pat.search(raw)
             if hm:
                 errors.append(f"{rel_path}: forbidden {label}: {hm.group(0)!r}")
+        bad_tok = find_denylisted_token(raw)
+        if bad_tok is not None:
+            errors.append(f"{rel_path}: forbidden denylisted identifier: {bad_tok!r}")
 
         # 2. Forbidden sm_100a tcgen05 / TMEM / 2-CTA cluster MMA in code & PTX strings
         sm100_m = FORBIDDEN_SM100_RE.search(keep_str)
