@@ -90,6 +90,16 @@ Measured on the same 16 NVIDIA DGX Spark (`GB10`) nodes over dual-port 200GbE Co
 
 ---
 
+## Deployment Architecture
+
+![16-Node DGX Spark Dual-Island 200GbE Deployment Architecture](docs/deployment-architecture.svg)
+
+- **Dual-island 200GbE fabric with zero inter-switch bottleneck (`2 TiB` unified memory, `32` ports / `64` RoCEv2 HCAs)**: Eight DGX Spark (`GB10`, `128 GiB` UMA) nodes in Island A (`spark-00 .. spark-07`) connect port `P0` (`2 × 100GbE` dual-rail) to Switch A (`CRS804-4DDQ`), and eight nodes in Island B (`spark-08 .. spark-15`) connect `P0` to Switch B. The two switches have **no uplink between them**; instead, every node's second 200GbE port (`P1`) connects 1-to-1 across islands over eight direct QSFP56 DAC cables (`1.6 Tb/s` bi-directional cross-island bandwidth).
+- **Single-head loopback control plane (`Rank 0` + 15 headless workers)**: Only **Rank 0 (`spark-07`)** listens on `127.0.0.1` (`:8199` for native `s16-serve`, `:8000` for container engines); worker ranks `1..15` expose zero HTTP ports and receive step commands over a 2-hop wired RDMA ring (`spark-07 → Island A + direct peer spark-11 → Island B`). The control workstation (`macOS` / `Linux`) forwards local `:18199` / `:18016` over SSH into Rank 0 and fronts all coding agents (`Claude Code`, `Orca`, `Codex`, `OpenCode`) through a local `127.0.0.1:18017` gateway + web-search MCP with zero model weights stored on the workstation.
+- **Multi-model local NVMe coexistence & idle-checked switching**: Multiple 1M-context checkpoints live side-by-side read-only on each node's local NVMe and share the cluster under a single `fleet.lock` idle check—spanning full 16-node `TP=16` engines (`spark16-fast` native **Kimi K3.1 Pro**, plus SGLang **Kimi K3.1 Pro**, **GLM-5.4**, and **DeepSeek V4.1 Flash**) as well as 8-node `TP=8` sub-rings (**NemoChonk-Flash-422B** on modified vLLM + `MTP-3`, `7.60M`-token `fp8_ds_mla` KV pool across the eight highlighted nodes).
+
+---
+
 ## Quick Start
 
 ```bash

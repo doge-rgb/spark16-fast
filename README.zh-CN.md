@@ -90,6 +90,16 @@
 
 ---
 
+## 集群部署架构
+
+![16 台 DGX Spark 双岛 200GbE 物理拓扑与多模型推理部署架构](docs/deployment-architecture.zh-CN.svg)
+
+- **双岛交换机 + 8 条跨岛 200GbE 直连（共 `2 TiB` 统一内存、`32` 个物理口 / `64` 个双轨 RoCEv2 HCA）**：A 岛 8 台 DGX Spark（`spark-00 .. spark-07`，每台 `128 GiB` `GB10`）通过 `P0` 口接 Switch A（`CRS804-4DDQ`），B 岛 8 台（`spark-08 .. spark-15`）通过 `P0` 口接 Switch B。**两台交换机之间不拉上联线**，而是把全部 16 台机器的第二个 200GbE 口（`P1`）用 8 根 QSFP56 铜缆一一跨岛直连（双向跨岛带宽 `1.6 Tb/s`），彻底避开交换机级联瓶颈。
+- **单头节点回环接入（`Rank 0` + 15 台无端口 Worker）**：全集群仅 **Rank 0（`spark-07`）** 在本机回环监听推理端口（裸金属 `s16-serve` 为 `127.0.0.1:8199`，容器引擎为 `:8000`）；其余 15 台 Worker 不开放任何 HTTP 端口，由 Rank 0 通过 2 跳有线 RDMA 控制环（`spark-07 → A 岛 + 直连对端 spark-11 → B 岛`）锁步驱动。控制机（`macOS` / `Linux`，本机零权重占用）经 SSH 回环隧道（`:18199` / `:18016`）与本地 `127.0.0.1:18017` 统一网关（内置联网检索 MCP）统一对接 `Claude Code`、`Orca`、`Codex` 与 `OpenCode`。
+- **本地 NVMe 多模型只读共存与无损热切换**：多套 1M 上下文权重同时只读保存在各节点本地 NVMe 上，通过 `fleet.lock` 空闲检查安全互斥切换、不删改任何磁盘权重——既运行占满 16 台 `TP=16` 全群的模型（`spark16-fast` 原生 **Kimi K3.1 Pro**，以及 SGLang 版 **Kimi K3.1 Pro**、**GLM-5.4**、**DeepSeek V4.1 Flash**），也按算子头数约束在图中高亮的 8 台跨岛 200GbE 闭环上运行 `TP=8` 模型（Mistral 5 修改版 vLLM **NemoChonk-Flash-422B** + `MTP-3`，`7.60M` token `fp8_ds_mla` KV 池）。
+
+---
+
 ## 快速开始
 
 ```bash
