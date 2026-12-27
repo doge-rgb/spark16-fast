@@ -12,6 +12,11 @@ namespace s16 {
 
 namespace {
 
+constexpr float sam_initial_confidence(uint32_t matched) noexcept {
+    const float boost = matched >= 5u ? 0.04f : 0.0f;
+    return std::min(0.94f, 0.55f + 0.06f * static_cast<float>(matched) + boost);
+}
+
 inline uint64_t splitmix64(uint64_t x) noexcept {
     x += 0x9E3779B97F4A7C15ULL;
     x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ULL;
@@ -130,6 +135,7 @@ void SkeletonSamIndex::reset() {
     last_state_ = 0;
     seq_.clear();
     last_occ_.clear();
+    pair_pos_.fill(0u);
 }
 
 int32_t SkeletonSamIndex::skeleton_encode(int32_t tok, int32_t pos) const noexcept {
@@ -146,13 +152,16 @@ int32_t SkeletonSamIndex::skeleton_encode(int32_t tok, int32_t pos) const noexce
 }
 
 void SkeletonSamIndex::extend_token(int32_t token_id) {
-    if (seq_.size() >= 32768u) {
-        const std::vector<int32_t> tail(seq_.end() - 8192, seq_.end());
+    if (seq_.size() >= kHistoryCap) {
+        const std::vector<int32_t> tail(seq_.end() - kHistoryKeep, seq_.end());
         reset();
         for (int32_t t : tail) extend_token(t);
     }
     const int32_t pos  = static_cast<int32_t>(seq_.size());
     const int32_t skel = skeleton_encode(token_id, pos);
+    if (pos >= 2) {
+        pair_pos_[pair_bucket(seq_[pos - 2], seq_[pos - 1])] = static_cast<uint16_t>(pos);
+    }
     seq_.push_back(token_id);
     last_occ_[token_id] = pos;
 
@@ -178,7 +187,7 @@ void SkeletonSamIndex::extend_token(int32_t token_id) {
             const int32_t clone = static_cast<int32_t>(states_.size());
             SamState cl = states_[static_cast<size_t>(q)];
             cl.len = states_[static_cast<size_t>(p)].len + 1;
-            states_.push_back(cl);
+            states_.push_back(std::move(cl));
             while (p >= 0 && states_[static_cast<size_t>(p)].find_next(skel) == q) {
                 states_[static_cast<size_t>(p)].set_next(skel, clone);
                 p = states_[static_cast<size_t>(p)].link;
@@ -188,16 +197,13 @@ void SkeletonSamIndex::extend_token(int32_t token_id) {
         }
     }
 
-    /* Propagate most recent occurrence end_pos up suffix links for continuation lookup */
-    int32_t u = states_[static_cast<size_t>(cur)].link;
-    while (u > 0 && states_[static_cast<size_t>(u)].end_pos < pos - 1) {
-        break; /* older occurrences preserved so we don't point to the very end of seq_! */
-    }
+    // Preserve earlier occurrence endpoints for continuation lookup.
     last_state_ = cur;
 }
 
 void SkeletonSamIndex::extend_span(const int32_t* tokens, size_t count) {
-    for (size_t i = 0u; i < count; ++i) {
+    const size_t start = seq_.empty() ? compacted_prefix_tokens(count, kHistoryCap, kHistoryKeep) : 0u;
+    for (size_t i = start; i < count; ++i) {
         extend_token(tokens[i]);
     }
 }
@@ -208,38 +214,52 @@ uint32_t SkeletonSamIndex::propose_continuation(
     uint32_t max_draft,
     int32_t* out_tokens,
     float* out_confidences,
-    uint32_t* out_matched_suffix_len) const
+    uint32_t* out_matched_suffix_len,
+    uint32_t min_match_len,
+    bool* out_is_exact) const
 {
     if (out_matched_suffix_len) *out_matched_suffix_len = 0u;
-    if (!tail_tokens || tail_len == 0u || max_draft == 0u || seq_.size() < 4u) {
+    if (out_is_exact) *out_is_exact = false;
+    constexpr size_t kWindow = 24u;
+    const size_t win = std::min(tail_len, kWindow);
+    if (!tail_tokens || win == 0u || win < min_match_len || max_draft == 0u || seq_.size() < 3u) {
         return 0u;
     }
 
-    /* Build local Baker skeleton sequence on the query tail */
-    const size_t win = std::min<size_t>(tail_len, 16u);
+    // The bounded window fits on the stack and all local distances fit
+    // within the Baker encoder's 64-token cutoff.
     const int32_t* sub = tail_tokens + (tail_len - win);
-    std::unordered_map<int32_t, int32_t> loc_occ;
-    std::vector<int32_t> skel_q(win);
+    std::array<int32_t, kWindow> skel_q{};
     for (size_t i = 0u; i < win; ++i) {
         const int32_t t = sub[i];
-        if (t < 128 || t >= S16_TOK_BOS) {
-            skel_q[i] = t;
-        } else {
-            const auto it = loc_occ.find(t);
-            if (it == loc_occ.end()) {
-                skel_q[i] = -1;
-            } else {
-                const int32_t d = static_cast<int32_t>(i) - it->second;
-                skel_q[i] = (d <= 64) ? (-100 - d) : t;
+        skel_q[i] = t;
+        if (t < 128 || t >= S16_TOK_BOS) continue;
+        skel_q[i] = -1;
+        for (size_t dist = 1u; dist <= i; ++dist) {
+            if (sub[i - dist] == t) {
+                skel_q[i] = -100 - static_cast<int32_t>(dist);
+                break;
             }
-            loc_occ[t] = static_cast<int32_t>(i);
         }
     }
 
-    /* Try longest suffix s .. win-1 that transitions to a state with end_pos + 1 < seq_.size() */
+    // A repeated BPE token can have a different Baker distance on its second
+    // occurrence. Recover literal repeats independently of the skeleton.
     int32_t best_end_pos = -1;
     uint32_t best_len    = 0u;
-    for (size_t start = 0u; start + 2u <= win; ++start) {
+    const bool bpe_pair = win >= 2u && (sub[win - 2u] >= 256 || sub[win - 1u] >= 256);
+    if (bpe_pair) {
+        const size_t pos = pair_pos_[pair_bucket(sub[win - 2u], sub[win - 1u])];
+        size_t len = 0u;
+        while (len < pos && len < win && seq_[pos - len - 1u] == sub[win - len - 1u]) ++len;
+        if (len >= 2u && len >= min_match_len) {
+            best_end_pos = static_cast<int32_t>(pos - 1u);
+            best_len = static_cast<uint32_t>(len);
+        }
+    }
+
+    // Only a longer skeleton match can improve on an exact repeat.
+    for (size_t start = 0u; start + min_match_len <= win && win - start > best_len; ++start) {
         int32_t st = 0;
         bool ok = true;
         for (size_t i = start; i < win; ++i) {
@@ -260,18 +280,24 @@ uint32_t SkeletonSamIndex::propose_continuation(
         }
     }
 
-    if (best_end_pos < 0 || best_len < 2u) {
+    if (best_end_pos < 0) {
         return 0u;
     }
-    if (out_matched_suffix_len) *out_matched_suffix_len = best_len;
-
     uint32_t emitted = 0u;
     size_t cur = static_cast<size_t>(best_end_pos + 1);
-    float conf = std::min<float>(0.90f, 0.55f + 0.06f * static_cast<float>(best_len));
+    // A Baker match can rename identifiers. Only a literal repeat warrants
+    // the slower decay across the entire continuation.
+    const bool exact = std::equal(sub + win - best_len, sub + win, seq_.data() + cur - best_len);
+    if (best_len == 2u && (!exact || !bpe_pair)) return 0u;
+    if (out_matched_suffix_len) *out_matched_suffix_len = best_len;
+    if (out_is_exact) *out_is_exact = exact;
+    const float decay = best_len < 5u ? 0.85f : (exact ? 0.97f : 0.90f);
+    // A long structural match alone can score 0.94. Keep it below the burst threshold.
+    float conf = std::min(sam_initial_confidence(best_len), exact ? 0.94f : 0.92f);
     while (emitted < max_draft && cur < seq_.size()) {
         out_tokens[emitted]      = seq_[cur];
         out_confidences[emitted] = conf;
-        conf *= 0.85f;
+        conf *= decay;
         ++emitted;
         ++cur;
     }
@@ -560,144 +586,76 @@ void DSparkTreePlanner::run_dspark_sharded_rollout(
             H);
     }
 
-    /* 4. BF16 VanillaMarkov(512) + confidence_head [1, H + MR] Y-Tree Rollout:
-     *    Uses tiny inline top-2 (id, logit) gather across ranks (32B BlueFlame inline vs 2.6MB!) */
-    auto gather_global_top2 = [&](const float* local_logits_v, Top2Pair& out_global, float& out_p0, float& out_p1) {
-        Top2Pair loc{};
-        double local_exp_sum = 0.0;
-        float loc_max = -std::numeric_limits<float>::infinity();
-        for (uint32_t v = 0u; v < V_loc; ++v) {
-            const float lv = local_logits_v[v];
-            if (lv > loc_max) loc_max = lv;
-            update_top2(loc, static_cast<int32_t>(V_off + v), lv);
+    // Share the GPU rollout plan. Pack all active transitions at a depth
+    // into one W1 reduction, one top-2 gather and one softmax reduction.
+    static_assert(sizeof(Top2Pair) == 16);
+    const bool distributed = fabric && W > 1u;
+    const uint32_t ranks = distributed ? W : 1u;
+    const uint32_t capacity = std::min(B, kDsparkMaxTransitionsPerSlot);
+    std::vector<float> local_w1(capacity * MR), w1(capacity * MR);
+    std::vector<float> logits(static_cast<size_t>(capacity) * V_loc);
+    std::vector<Top2Pair> local_top(capacity), all_top(capacity * ranks);
+    std::vector<float> local_sum(capacity), total_sum(capacity);
+    auto evaluate = [&](const DsparkTransition* active, uint32_t n, DsparkCandidates* scores) {
+        if (n > capacity) return false;
+        std::fill_n(local_w1.data(), n * MR, 0.0f);
+        for (uint32_t t = 0; t < n; ++t) {
+            const uint32_t tok = static_cast<uint32_t>(active[t].previous);
+            if (tok < V_off || tok >= V_off + V_loc) continue;
+            const bf16_t* row = shard.markov_w1_vocab.data() + static_cast<size_t>(tok - V_off) * MR;
+            for (uint32_t m = 0; m < MR; ++m) local_w1[t * MR + m] = row[m].to_float();
         }
+        if (distributed && !fabric->ar16_f32(inout_rdma_seq++, local_w1.data(), w1.data(), n * MR))
+            return false;
 
-        struct InlineTop2Packet {
-            int32_t id0;
-            float   val0;
-            int32_t id1;
-            float   val1;
-        };
-        static_assert(sizeof(InlineTop2Packet) == 16);
+        for (uint32_t t = 0; t < n; ++t) {
+            const float* mvec = (distributed ? w1 : local_w1).data() + t * MR;
+            const float* base = base_logits.data() + static_cast<size_t>(active[t].row) * V_loc;
+            float* row = logits.data() + static_cast<size_t>(t) * V_loc;
+            matvec_bf16_f32(shard.markov_w2_vocab.data(), mvec, row, V_loc, MR);
+            local_top[t] = Top2Pair{};
+            for (uint32_t v = 0; v < V_loc; ++v) {
+                row[v] += base[v];
+                update_top2(local_top[t], static_cast<int32_t>(V_off + v), row[v]);
+            }
 
-        InlineTop2Packet my_pkt{loc.id0, loc.val0, loc.id1, loc.val1};
-        std::vector<InlineTop2Packet> all_pkts(W, my_pkt);
-        if (fabric && W > 1u) {
-            fabric->pair_ag16(inout_rdma_seq++, &my_pkt, sizeof(InlineTop2Packet), all_pkts.data());
+            const float* h = h_block.data() + static_cast<size_t>(active[t].row) * H;
+            float logit = shard.conf_proj_bias.to_float();
+            for (uint32_t i = 0; i < H; ++i) logit += h[i] * shard.conf_proj_weight[i].to_float();
+            for (uint32_t m = 0; m < MR; ++m) logit += mvec[m] * shard.conf_proj_weight[H + m].to_float();
+            scores[t].confidence = 1.0f / (1.0f + std::exp(-logit));
         }
-        out_global = Top2Pair{};
-        for (uint32_t r = 0u; r < W; ++r) {
-            update_top2(out_global, all_pkts[r].id0, all_pkts[r].val0);
-            update_top2(out_global, all_pkts[r].id1, all_pkts[r].val1);
-        }
+        if (distributed && !fabric->pair_ag16(
+                inout_rdma_seq++, local_top.data(), n * sizeof(Top2Pair), all_top.data()))
+            return false;
 
-        /* Exact global softmax normalization for q(y_top0) and q(y_top1) */
-        for (uint32_t v = 0u; v < V_loc; ++v) {
-            local_exp_sum += std::exp(static_cast<double>(local_logits_v[v] - out_global.val0));
+        for (uint32_t t = 0; t < n; ++t) {
+            Top2Pair best{};
+            for (uint32_t r = 0; r < ranks; ++r) {
+                const auto& pair = distributed ? all_top[r * n + t] : local_top[t];
+                update_top2(best, pair.id0, pair.val0);
+                update_top2(best, pair.id1, pair.val1);
+            }
+            scores[t].first = best.id0;
+            scores[t].second = best.id1;
+            scores[t].p1 = std::exp(best.val1 - best.val0);
+            const float* row = logits.data() + static_cast<size_t>(t) * V_loc;
+            double sum = 0.0;
+            for (uint32_t v = 0; v < V_loc; ++v) sum += std::exp(static_cast<double>(row[v] - best.val0));
+            local_sum[t] = static_cast<float>(sum);
         }
-        std::vector<float> sum_vec = {static_cast<float>(local_exp_sum)};
-        reduce_all_f32(fabric, W, inout_rdma_seq, sum_vec);
-        const float z = std::max<float>(1.0f, sum_vec[0]);
-        out_p0 = 1.0f / z;
-        out_p1 = std::exp(out_global.val1 - out_global.val0) / z;
+        if (distributed && !fabric->ar16_f32(inout_rdma_seq++, local_sum.data(), total_sum.data(), n))
+            return false;
+        for (uint32_t t = 0; t < n; ++t) {
+            const float z = std::max(1.0f, distributed ? total_sum[t] : local_sum[t]);
+            scores[t].p0 = 1.0f / z;
+            scores[t].p1 /= z;
+        }
+        return true;
     };
-
-    auto lookup_markov_w1 = [&](int32_t prev_tok, std::vector<float>& out_mvec) {
-        out_mvec.assign(MR, 0.0f);
-        if (prev_tok >= static_cast<int32_t>(V_off) &&
-            prev_tok < static_cast<int32_t>(V_off + V_loc)) {
-            const size_t loc_v = static_cast<size_t>(prev_tok - static_cast<int32_t>(V_off));
-            const bf16_t* row = shard.markov_w1_vocab.data() + loc_v * MR;
-            for (uint32_t m = 0u; m < MR; ++m) out_mvec[m] = row[m].to_float();
-        }
-        reduce_all_f32(fabric, W, inout_rdma_seq, out_mvec);
-    };
-
-    auto eval_confidence = [&](uint32_t step_s, const std::vector<float>& mvec) -> float {
-        const float* h_s = h_block.data() + static_cast<size_t>(step_s) * H;
-        float logit = shard.conf_proj_bias.to_float();
-        for (uint32_t i = 0u; i < H; ++i) {
-            logit += h_s[i] * shard.conf_proj_weight[i].to_float();
-        }
-        for (uint32_t m = 0u; m < MR; ++m) {
-            logit += mvec[m] * shard.conf_proj_weight[H + m].to_float();
-        }
-        return 1.0f / (1.0f + std::exp(-logit));
-    };
-
-    // sample_from_anchor selects the first draft row. The transition
-    // and confidence head both use the anchor embedding on that row.
-    std::vector<float> mvec(MR), combined_logits(V_loc);
-    auto transition = [&](uint32_t s, int32_t prev_tok) {
-        lookup_markov_w1(prev_tok, mvec);
-        const float* base_s = base_logits.data() + static_cast<size_t>(s) * V_loc;
-        for (uint32_t v = 0u; v < V_loc; ++v) {
-            const bf16_t* w2_row = shard.markov_w2_vocab.data() + static_cast<size_t>(v) * MR;
-            float m_dot = 0.0f;
-            for (uint32_t m = 0u; m < MR; ++m) m_dot += mvec[m] * w2_row[m].to_float();
-            combined_logits[v] = base_s[v] + m_dot;
-        }
-    };
-    Top2Pair root_top2{};
-    float root_p0 = 0.7f, root_p1 = 0.15f;
-    transition(0u, anchor_token_id);
-    gather_global_top2(combined_logits.data(), root_top2, root_p0, root_p1);
-    const float conf0 = eval_confidence(0u, mvec);
-
-    /* Primary greedy Markov chain (Branch 0) + Secondary Step-0 fork Markov chain (Branch 1)
-     * + Step-1 fork Markov chain (Branch 2) -> rich Y-tree candidates! */
-    DraftCandidateBranch br_main{};
-    br_main.tokens.push_back(root_top2.id0);
-    br_main.probs.push_back(root_p0);
-    br_main.confidences.push_back(conf0);
-
-    DraftCandidateBranch br_alt0{};
-    br_alt0.tokens.push_back(root_top2.id1);
-    br_alt0.probs.push_back(root_p1);
-    br_alt0.confidences.push_back(conf0 * 0.65f);
-
-    DraftCandidateBranch br_alt1{};
-    bool has_alt1 = false;
-
-    int32_t cur_main = root_top2.id0;
-
-    for (uint32_t s = 1u; s < B; ++s) {
-        transition(s, cur_main);
-        Top2Pair step_top2{};
-        float p0 = 0.0f, p1 = 0.0f;
-        gather_global_top2(combined_logits.data(), step_top2, p0, p1);
-        const float conf_s = eval_confidence(s, mvec);
-
-        if (s == 1u) {
-            br_alt1.tokens      = {root_top2.id0, step_top2.id1};
-            br_alt1.probs       = {root_p0, p1};
-            br_alt1.confidences = {conf0, conf_s * 0.70f};
-            has_alt1 = true;
-        }
-        br_main.tokens.push_back(step_top2.id0);
-        br_main.probs.push_back(p0);
-        br_main.confidences.push_back(conf_s);
-        cur_main = step_top2.id0;
-    }
-
-    /* Extend alt0 by 2 Markov steps so fork 0 has meaningful depth */
-    int32_t cur_alt = root_top2.id1;
-    for (uint32_t s = 1u; s < std::min<uint32_t>(B, 3u); ++s) {
-        transition(s, cur_alt);
-        Top2Pair step_top2{};
-        float p0 = 0.0f, p1 = 0.0f;
-        gather_global_top2(combined_logits.data(), step_top2, p0, p1);
-        const float conf_s = eval_confidence(s, mvec) * 0.65f;
-        br_alt0.tokens.push_back(step_top2.id0);
-        br_alt0.probs.push_back(p0);
-        br_alt0.confidences.push_back(conf_s);
-        cur_alt = step_top2.id0;
-    }
-
-    out_branches.push_back(std::move(br_main));
-    out_branches.push_back(std::move(br_alt0));
-    if (has_alt1) {
-        out_branches.push_back(std::move(br_alt1));
+    const WireDsparkDraft draft{0u, anchor_pos, anchor_token_id, B};
+    if (!dspark_batch_rollout(&draft, 1u, &out_branches, evaluate, true, cfg.vocab_size)) {
+        out_branches.clear();
     }
 }
 
@@ -735,15 +693,85 @@ WireTreeCmd DSparkTreePlanner::assemble_speculative_tree(
     cmd.nodes[0].draft_prob = 1.0f;
     cmd.nodes[0].confidence = 1.0f;
 
-    const uint32_t cap = std::clamp<uint32_t>(max_tree_nodes, 1u, kMaxWireTreeNodes);
-    if (cap == 1u || candidates.empty()) {
+    if (max_tree_nodes <= 1u || candidates.empty()) {
         return cmd;
     }
 
-    /* Priority queue best-first expansion sorted by cumulative survival probability S(u)
-     * Guarantees topological parent_idx < child_idx ordering AND deduplicates shared prefixes! */
+    using Source = DraftCandidateBranch::Source;
+    const auto is_lexical = [](const DraftCandidateBranch& br) {
+        if (br.source != Source::kUnspecified) return br.source != Source::kDSpark;
+        // Preserve the convention for callers supplying prebuilt, untagged branches.
+        return !br.confidences.empty() && br.probs == br.confidences &&
+               br.confidences.front() >= sam_initial_confidence(2u);
+    };
+    const auto& b0 = candidates.front();
+    const bool single = active_slots == 1u;
+    const bool has_dspark = !is_lexical(b0);
+    const bool tagged_dspark = b0.source == Source::kDSpark;
+    const bool adaptive = single && tagged_dspark;
+    const uint32_t cap = std::min(max_tree_nodes, adaptive ? 12u : (single ? 14u : kMaxWireTreeNodes));
+
+    const auto confidence_at = [](const DraftCandidateBranch& br, size_t d) {
+        return d < br.confidences.size() ? std::clamp(br.confidences[d], 0.05f, 1.0f) : 0.75f;
+    };
+    const auto prev_confidence = [](const DraftCandidateBranch& br, size_t d) {
+        return d && d - 1u < br.confidences.size()
+            ? std::clamp(br.confidences[d - 1u], 0.12f, 1.0f) : 1.0f;
+    };
+    // The head predicts cumulative acceptance. Use the same conditional
+    // contribution for primary reservation and for every shared prefix.
+    const auto primary_step_survival = [&](const DraftCandidateBranch& br, size_t d, float q, float conf) {
+        const float cond_conf = d ? std::clamp(conf / prev_confidence(br, d), 0.10f, 0.98f) : conf;
+        return std::clamp(0.45f * q + 0.55f * cond_conf, 0.02f, 0.99f);
+    };
+
+    // Reserve the primary DSpark prefix without inflating the survival of its forks.
+    size_t reserved_depth = 0u;
+    if (has_dspark) {
+        const size_t limit = std::min<size_t>({cap - 1u, b0.tokens.size(), b0.probs.size()});
+        const size_t block = std::min<size_t>(S16_DSPARK_BLOCK_SIZE, limit);
+        if (adaptive) {
+            float b0_surv = 1.0f;
+            for (size_t d = 0u; d < block; ++d) {
+                const float q = std::clamp(b0.probs[d], 0.01f, 1.0f);
+                b0_surv *= primary_step_survival(b0, d, q, confidence_at(b0, d));
+                if (!(d < 3u ? q >= 0.05f : q >= 0.18f && b0_surv >= 0.24f)) break;
+                ++reserved_depth;
+            }
+        } else if (tagged_dspark) {
+            const size_t prefix = active_slots >= 16u ? 2u : (active_slots >= 8u ? 3u : 4u);
+            while (reserved_depth < std::min(prefix, block) && b0.probs[reserved_depth] >= 0.25f)
+                ++reserved_depth;
+        } else {
+            while (reserved_depth < block && b0.probs[reserved_depth] >= 0.03f) ++reserved_depth;
+        }
+        if (reserved_depth == S16_DSPARK_BLOCK_SIZE) {
+            const size_t extended_limit = std::min<size_t>({10u, cap - (adaptive ? 1u : 2u), limit});
+            while (reserved_depth < extended_limit && b0.probs[reserved_depth] >= 0.55f) ++reserved_depth;
+        }
+    }
+
+    // In a batch retain the long SAM burst reservation in spare rows only.
+    // At C=1 exact repeats compete directly with the Markov forks.
+    size_t repeat_branch = candidates.size(), repeat_depth = 0u;
+    for (size_t i = 0u; !single && i < candidates.size(); ++i) {
+        const auto& b = candidates[i];
+        if (!is_lexical(b) || b.source == Source::kStructuralSam ||
+            b.confidences.empty() || b.confidences.front() < 0.93f) continue;
+        const size_t limit = std::min<size_t>({10u, cap - 1u, b.tokens.size(),
+                                               b.probs.size(), b.confidences.size()});
+        size_t depth = 0u;
+        while (depth < limit && b.probs[depth] >= 0.28f && b.confidences[depth] >= 0.30f) ++depth;
+        if (depth >= 5u) {
+            repeat_branch = i;
+            repeat_depth = std::min<size_t>(cap - 1u - reserved_depth, depth);
+            break;
+        }
+    }
+
     struct PendingEdge {
         float    survival;
+        bool     reserved;
         uint16_t parent_node_idx;
         uint16_t depth;
         int32_t  token_id;
@@ -753,22 +781,55 @@ WireTreeCmd DSparkTreePlanner::assemble_speculative_tree(
         size_t   step_idx;
 
         bool operator<(const PendingEdge& o) const noexcept {
+            if (reserved != o.reserved) return !reserved;
             if (survival != o.survival) return survival < o.survival; /* max-heap */
             if (depth != o.depth) return depth > o.depth;             /* shallower first */
             return token_id > o.token_id;                             /* deterministic tie-break */
         }
     };
 
-    std::priority_queue<PendingEdge> pq;
+    std::priority_queue<PendingEdge> pq, fallback;
     auto push_step = [&](size_t b_idx, size_t s_idx, uint16_t parent_node, float parent_surv) {
         const auto& br = candidates[b_idx];
         if (s_idx >= br.tokens.size()) return;
         const float q    = (s_idx < br.probs.size()) ? std::clamp(br.probs[s_idx], 0.01f, 1.0f) : 0.75f;
-        const float conf = (s_idx < br.confidences.size()) ? std::clamp(br.confidences[s_idx], 0.05f, 1.0f) : 0.75f;
-        /* Calibrated survival blends proposal mass q and learned confidence_head score */
-        const float step_surv = std::clamp(0.45f * q + 0.55f * conf, 0.02f, 0.99f);
+        const float conf = confidence_at(br, s_idx);
+        if (!std::isfinite(q) || !std::isfinite(conf)) return;
+        float step_surv;
+        if (is_lexical(br)) {
+            step_surv = std::clamp(conf, 0.02f, 0.99f);
+            const bool strong = br.source != Source::kStructuralSam && !br.confidences.empty() &&
+                                br.confidences.front() >= 0.74f;
+            if (single && strong && s_idx && s_idx < br.confidences.size()) {
+                // Once a literal copy has started its tokens are correlated.
+                // Charge the decay once per step, bounded by initial confidence.
+                const float decay = conf / std::max(0.05f, br.confidences[s_idx - 1u]);
+                step_surv = std::min(br.confidences.front(), decay);
+            }
+        } else {
+            const bool primary_parent = b_idx == 0u ||
+                (s_idx < b0.tokens.size() &&
+                 std::equal(br.tokens.begin(), br.tokens.begin() + s_idx, b0.tokens.begin()));
+            if (primary_parent && br.tokens[s_idx] == b0.tokens[s_idx]) {
+                step_surv = primary_step_survival(br, s_idx, q, conf);
+            } else if (primary_parent && q <= 0.50f) {
+                // Only the first differing token is a runner-up. Rank it by
+                // its share of top-2 mass, limiting the lift on diffuse rows.
+                // Its parent already accounts for the full greedy prefix.
+                if (single && s_idx < b0.probs.size()) {
+                    step_surv = q / std::clamp(b0.probs[s_idx] + q, 0.67f, 1.0f);
+                } else {
+                    step_surv = q * (0.80f + 0.20f * conf);
+                }
+            } else {
+                const float cond_conf = std::clamp(conf / prev_confidence(br, s_idx), 0.10f, 0.95f);
+                step_surv = std::clamp(0.50f * q + 0.50f * cond_conf, 0.02f, 0.99f);
+            }
+        }
         PendingEdge e{};
         e.survival        = parent_surv * step_surv;
+        e.reserved        = (b_idx == 0u && s_idx < reserved_depth) ||
+                            (b_idx == repeat_branch && s_idx < repeat_depth);
         e.parent_node_idx = parent_node;
         e.depth           = static_cast<uint16_t>(cmd.nodes[parent_node].depth + 1u);
         e.token_id        = br.tokens[s_idx];
@@ -783,31 +844,62 @@ WireTreeCmd DSparkTreePlanner::assemble_speculative_tree(
         push_step(b, 0u, 0u, 1.0f);
     }
 
-    while (!pq.empty() && cmd.num_nodes < cap) {
+    bool filling = false;
+    uint32_t goal = cap;
+    while (cmd.num_nodes < goal) {
+        if (pq.empty()) {
+            if (filling || fallback.empty() || cmd.num_nodes <= 1u) break;
+            // Freeze the next pre-warmed width before reconsidering rejected
+            // edges. Their children still go through the same prefix merge.
+            const uint32_t bucket = std::max(4u, (cmd.num_nodes + 1u) & ~1u);
+            goal = std::min(bucket, cap);
+            if (cmd.num_nodes >= goal) break;
+            pq.swap(fallback);
+            filling = true;
+        }
         const PendingEdge top = pq.top();
         pq.pop();
 
         /* Check if an identical child (parent_node_idx, token_id) was already admitted */
         int32_t existing_idx = -1;
+        bool has_sibling = false;
         for (uint16_t i = 1u; i < cmd.num_nodes; ++i) {
-            if (cmd.nodes[i].parent_idx == static_cast<int16_t>(top.parent_node_idx) &&
-                cmd.nodes[i].token_id == top.token_id) {
+            if (cmd.nodes[i].parent_idx != static_cast<int16_t>(top.parent_node_idx)) continue;
+            if (cmd.nodes[i].token_id == top.token_id) {
                 existing_idx = static_cast<int32_t>(i);
                 break;
             }
+            has_sibling = true;
         }
         if (existing_idx >= 0) {
-            const float merged_surv =
-                std::max(top.survival, cmd.nodes[existing_idx].confidence * 0.9f);
+            // Share the wire node but retain each proposal's own path estimate.
             push_step(top.branch_idx, top.step_idx + 1u,
-                      static_cast<uint16_t>(existing_idx), merged_surv);
+                      static_cast<uint16_t>(existing_idx), top.survival);
             continue;
         }
 
-        /* Always admit at least 1 draft candidate if cap >= 2; thereafter enforce TreeCostV2 hurdle */
-        if (cmd.num_nodes >= 2u &&
-            !cost_model.should_admit_candidate(top.survival, cmd.num_nodes, cap, active_slots)) {
-            continue;
+        // Charge the runner-up probability only at divergence. Once a fork
+        // has its own path, its cumulative survival prices each continuation.
+        if (!top.reserved) {
+            // A leaf copy beyond the reserved prefix can fill an unused
+            // bucket row, but must never displace a qualifying fork.
+            const bool leaf_copy = has_dspark && top.branch_idx == 0u && top.step_idx >= S16_DSPARK_BLOCK_SIZE;
+            if (filling) {
+                if (top.draft_prob < 0.03f) continue;
+            } else if (adaptive) {
+                const bool admit = has_sibling ? top.draft_prob >= 0.14f && top.survival >= 0.20f
+                                               : top.survival >= 0.22f;
+                if (!admit || leaf_copy) {
+                    if (top.draft_prob >= 0.03f) fallback.push(top);
+                    continue;
+                }
+            } else if (leaf_copy) {
+                continue;
+            } else if (single) {
+                if (has_sibling ? top.draft_prob < 0.10f : top.survival < 0.08f) continue;
+            } else if (!cost_model.should_admit_candidate(top.survival, cmd.num_nodes, cap, active_slots)) {
+                continue;
+            }
         }
 
         const uint16_t my_idx = cmd.num_nodes++;
@@ -822,7 +914,7 @@ WireTreeCmd DSparkTreePlanner::assemble_speculative_tree(
 
     /* Normalize sibling draft_prob sums <= 1.0 at multi-branch fork parents for lossless OT/BlockVerify */
     for (uint16_t p = 0u; p < cmd.num_nodes; ++p) {
-        float sum_q = 0.0f;
+        double sum_q = 0.0;
         uint32_t child_cnt = 0u;
         for (uint16_t c = p + 1u; c < cmd.num_nodes; ++c) {
             if (cmd.nodes[c].parent_idx == static_cast<int16_t>(p)) {
@@ -830,8 +922,8 @@ WireTreeCmd DSparkTreePlanner::assemble_speculative_tree(
                 ++child_cnt;
             }
         }
-        if (child_cnt > 1u && sum_q > 1.0f) {
-            const float inv = 0.9999f / sum_q;
+        if (child_cnt > 1u && sum_q > 1.0) {
+            const float inv = static_cast<float>(0.9999 / sum_q);
             for (uint16_t c = p + 1u; c < cmd.num_nodes; ++c) {
                 if (cmd.nodes[c].parent_idx == static_cast<int16_t>(p)) {
                     cmd.nodes[c].draft_prob *= inv;

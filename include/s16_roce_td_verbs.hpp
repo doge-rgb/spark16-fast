@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -575,6 +576,12 @@ public:
             ++stats_.post_failures;
             return false;
         }
+        // Short RX waits can finish before the periodic CQ poll runs.
+        if (pending_signaled_sends_ >= std::max<uint32_t>(32u, qp_cfg_.max_send_wr / 2u) &&
+            poll_send_cq(32u, out_wc_vendor_err) < 0) {
+            ++stats_.post_failures;
+            return false;
+        }
         const PeerQpSlot& slot = qps_[qp_slot_idx];
         const bool inline_payload = roce_should_inline(req.data_bytes, slot.max_inline_data);
         const uint32_t max_tries = qp_cfg_.max_enomem_retries + 1u;
@@ -954,8 +961,8 @@ struct LibibverbsOps {
     }
 
     int poll_cq_batch(CqPtr cq, uint32_t max_wcs, uint32_t& out_vendor_err) const noexcept {
-        ibv_wc wcs[32]{};
-        const int cap = static_cast<int>(std::min<uint32_t>(max_wcs, 32u));
+        ibv_wc wcs[64];
+        const int cap = static_cast<int>(std::min<uint32_t>(max_wcs, std::size(wcs)));
         const int n = ibv_poll_cq(cq, cap, wcs);
         if (n < 0) {
             out_vendor_err = 0xFFFFu;
@@ -1325,7 +1332,6 @@ protected:
     void note_peer_wire_seq(uint32_t src_rank, uint64_t wseq) noexcept;
     bool wait_for_tx_slot_credit(uint32_t slot_idx, uint32_t dst_rank) noexcept;
     bool wait_for_local_tx_slot(uint32_t slot_idx) noexcept;
-    bool reserve_xor_broadcast_source(size_t& local_tx_off) noexcept;
     bool release_rx_slot_credit(
         uint32_t slot_idx,
         uint32_t src_rank,
@@ -1418,6 +1424,45 @@ protected:
     std::atomic<uint64_t> inline_posts_{0ULL};
     std::atomic<uint64_t> dual_rail_ops_{0ULL};
     std::atomic<uint64_t> xor_7phase_ops_{0ULL};
+
+private:
+    template <typename In, typename Out>
+    bool allreduce_16(const In* input, Out* output, size_t n);
+
+    bool reserve_collective_tx_slot(uint64_t wire_seq) noexcept;
+    bool publish_owner_cache_tx(uint64_t wseq, size_t chunk_idx) noexcept;
+    bool defer_or_release_rx_slot_credit(
+        uint32_t slot_idx, uint32_t src_rank, S16HcaRole ack_rail, uint64_t consumed_seq) noexcept;
+    void note_outbound_peer_flag_post(uint32_t dst_rank, uint64_t wire_seq) noexcept;
+    bool flush_expiring_rx_credits(uint64_t upcoming_wseq, bool flush_all = false) noexcept;
+
+    // Owned by the synchronous collective caller, like last_sent_slot_seq_.
+    struct DeferredRxCredit {
+        uint64_t seq = 0ULL;
+        S16HcaRole rail = S16HcaRole::kSwitchRail0;
+    };
+    bool defer_rx_credits_ = false;
+    std::array<std::array<DeferredRxCredit, kMaxFabricPeers>, kGpuDirectRingSlots> deferred_rx_credits_{};
+
+    struct ReductionPool {
+        bool start(bool enable_pcore_pinning, std::string* out_err);
+        void stop() noexcept;
+        template <typename Fn>
+        void run(size_t len, const Fn& fn);
+
+        static constexpr uint32_t kSpinIterations = 4096u;
+        static constexpr uint32_t kPinnedWorkerSpinIterations = 16000000u;
+        static constexpr uint32_t kPinnedCallerSpinIterations = 1048576u;
+        bool pinned = false;
+        std::array<std::thread, 4> workers;
+        std::mutex dispatch_mu;
+        std::atomic<uint32_t> generation{0u};
+        std::atomic<uint32_t> sleeping_workers{0u};
+        std::atomic<uint32_t> remaining{0u};
+        std::atomic<bool> caller_sleeping{false};
+        const void* context = nullptr;
+        void (*invoke)(const void*, size_t) = nullptr;
+    } reduction_pool_;
 };
 
 /* Convenience helper to bind `cfg.num_experts` (16 / 32 / 896) onto an S16Fabric instance */

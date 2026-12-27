@@ -813,6 +813,7 @@ bool build_safetensors_pack_plan(
     bool stack_w13,
     bool swizzle_sfatom,
     uint32_t section_mask,
+    bool replicate_markov_w1,
     PlannedSafetensorsPack& out_plan,
     std::string* out_err)
 {
@@ -1532,6 +1533,18 @@ bool build_safetensors_pack_plan(
         const uint32_t MR   = cfg.dspark_markov_rank;
         const uint32_t C_in = cfg.dspark_conf_in_dim();
 
+        // GPU drafts look up any previous token locally. CPU weights and
+        // materialized packs retain the original vocabulary shard layout.
+        auto plan_markov_w1 = [&]() {
+            const auto* rec = lookup_dspark_tensor(dspark_index, S16_DSPARK_PAT_MARKOV_W1_WEIGHT, -1);
+            const auto name = dspark_tensor_name(S16_DSPARK_PAT_MARKOV_W1_WEIGHT, -1, true);
+            if (replicate_markov_w1) {
+                return plan_bf16_repl(rec, name, S16_SEC_DSPARK, -1,
+                                      static_cast<uint64_t>(V) * MR, 2u, V, MR);
+            }
+            return plan_bf16_tp_row(rec, name, S16_SEC_DSPARK, -1, V, MR);
+        };
+
         if (!plan_bf16_tp_col(lookup_dspark_tensor(dspark_index, S16_DSPARK_PAT_FC_WEIGHT, -1),
                               dspark_tensor_name(S16_DSPARK_PAT_FC_WEIGHT, -1, true),
                               S16_SEC_DSPARK, -1, H_d, F_in) ||
@@ -1541,9 +1554,7 @@ bool build_safetensors_pack_plan(
             !plan_bf16_repl(lookup_dspark_tensor(dspark_index, S16_DSPARK_PAT_FINAL_NORM_WEIGHT, -1),
                             dspark_tensor_name(S16_DSPARK_PAT_FINAL_NORM_WEIGHT, -1, true),
                             S16_SEC_DSPARK, -1, H_d, 1u, H_d, 0u) ||
-            !plan_bf16_tp_row(lookup_dspark_tensor(dspark_index, S16_DSPARK_PAT_MARKOV_W1_WEIGHT, -1),
-                              dspark_tensor_name(S16_DSPARK_PAT_MARKOV_W1_WEIGHT, -1, true),
-                              S16_SEC_DSPARK, -1, V, MR) ||
+            !plan_markov_w1() ||
             !plan_bf16_tp_row(lookup_dspark_tensor(dspark_index, S16_DSPARK_PAT_MARKOV_W2_WEIGHT, -1),
                               dspark_tensor_name(S16_DSPARK_PAT_MARKOV_W2_WEIGHT, -1, true),
                               S16_SEC_DSPARK, -1, V, MR) ||
@@ -2039,7 +2050,7 @@ s16_status_t load_safetensors_into_pack_loader(
             rank, world_size, ep_size, moe_tp_size,
             /*main_enabled=*/true,
             opts.stack_w13, opts.swizzle_sfatom, opts.pack_opts.section_mask,
-            plan, out_err)) {
+            !opts.pack_opts.host_readable_slab, plan, out_err)) {
         return S16_ERR_PACK_CORRUPT;
     }
 
@@ -2103,7 +2114,7 @@ s16_status_t load_dspark_safetensors_into_pack_loader(
             rank, world_size, world_size, 1u,
             /*main_enabled=*/false,
             false, false, (1u << S16_SEC_DSPARK),
-            plan, out_err)) {
+            !opts.pack_opts.host_readable_slab, plan, out_err)) {
         return S16_ERR_PACK_CORRUPT;
     }
 
@@ -2284,7 +2295,7 @@ s16_status_t materialize_rank_s16p_from_safetensors(
             rank, world_size, ep_size, moe_tp_size,
             /*main_enabled=*/true,
             /*stack_w13=*/true, /*swizzle_sfatom=*/true, ~0u,
-            plan, out_err)) {
+            /*replicate_markov_w1=*/false, plan, out_err)) {
         return S16_ERR_PACK_CORRUPT;
     }
 

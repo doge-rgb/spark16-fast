@@ -26,11 +26,11 @@ namespace s16 {
  * 1. Closed-Loop Renewal-Rate Speculative Tree Optimizer (`TreeCostV2`)
  *
  * Maximizes steady-state committed throughput:
- *     R(T_tree) = E[accepted_tokens(T_tree)] / E[step_wall_time_ms(|T_tree|)]
+ *     R(T_tree) = E[accepted_tokens(T_tree)] / E[verify_ms(|T_tree|)]
  * via Dinkelbach's marginal survival hurdle:
  *     lambda* = R_ewma,  admit node u iff  S(u) >= marginal_cost_ms(|T|+1) * lambda*
  * where S(u) = prod_{a in ancestors(u)} q_calibrated(a) is cumulative survival
- * probability and marginal_cost_ms(m) is tracked online across canonical buckets.
+ * probability. All widths share one affine verify-time model.
  * ============================================================================ */
 
 inline constexpr size_t kNumGraphBuckets = 24u;
@@ -50,54 +50,40 @@ class TreeCostV2 {
 public:
     TreeCostV2() noexcept { reset_defaults(); }
 
-    void reset_defaults(float base_m1_ms = 38.2f, float slope_per_node_ms = 1.35f) noexcept {
-        base_m1_ms_        = base_m1_ms;
-        slope_per_node_ms_ = slope_per_node_ms;
-        ewma_step_ms_      = base_m1_ms + 7.0f * slope_per_node_ms;
+    void reset_defaults(float base_m1_ms = 48.0f, float slope_per_node_ms = 2.6f) noexcept {
+        base_m1_ms_        = std::max(0.01f, base_m1_ms);
+        slope_per_node_ms_ = std::max(0.0f, slope_per_node_ms);
+        ewma_step_ms_      = predicted_step_ms(8u);
         ewma_accepted_     = 3.5f;
         observations_      = 0ULL;
-        for (size_t i = 0u; i < kNumGraphBuckets; ++i) {
-            bucket_ewma_ms_[i] =
-                base_m1_ms + static_cast<float>(kCanonicalGraphBuckets[i] - 1u) * slope_per_node_ms;
-        }
     }
 
-    void observe_step(uint32_t total_verify_rows, uint32_t accepted_tokens, float wall_ms) noexcept {
-        if (wall_ms <= 0.01f || accepted_tokens == 0u) return;
+    void observe_step(uint32_t total_verify_rows, uint32_t accepted_tokens, float verify_ms) noexcept {
+        if (!total_verify_rows || !accepted_tokens || !std::isfinite(verify_ms) || verify_ms <= 0.0f) return;
         constexpr float kAlpha = 0.15f;
-        if (observations_ == 0ULL) {
-            ewma_step_ms_  = wall_ms;
-            ewma_accepted_ = static_cast<float>(accepted_tokens);
-        } else {
-            ewma_step_ms_  = (1.0f - kAlpha) * ewma_step_ms_  + kAlpha * wall_ms;
-            ewma_accepted_ = (1.0f - kAlpha) * ewma_accepted_ + kAlpha * static_cast<float>(accepted_tokens);
-        }
-        ++observations_;
 
-        for (size_t i = 0u; i < kNumGraphBuckets; ++i) {
-            if (kCanonicalGraphBuckets[i] >= total_verify_rows) {
-                bucket_ewma_ms_[i] = (1.0f - kAlpha) * bucket_ewma_ms_[i] + kAlpha * wall_ms;
-                break;
-            }
-        }
+        // A single width cannot identify both intercept and slope. Keep the
+        // calibrated row cost and solve T = b + x * row_cost_ms(b) for b.
+        const float x = static_cast<float>(total_verify_rows - 1u);
+        const float base = std::max(verify_ms - x * slope_per_node_ms_,
+                                    verify_ms / (1.0f + x * kMaxSlopeFraction));
+        // Limit a single capture spike to a 15% change in the shared base,
+        // including on the first observation. Filter the same sample for R.
+        const float sample = std::clamp(base, 0.5f * base_m1_ms_, 2.0f * base_m1_ms_);
+        base_m1_ms_    += kAlpha * (sample - base_m1_ms_);
+        ewma_step_ms_  += kAlpha * (sample + x * row_cost_ms(sample) - ewma_step_ms_);
+        ewma_accepted_ += kAlpha * (static_cast<float>(accepted_tokens) - ewma_accepted_);
+        ++observations_;
     }
 
     float predicted_step_ms(uint32_t verify_rows) const noexcept {
-        for (size_t i = 0u; i < kNumGraphBuckets; ++i) {
-            if (kCanonicalGraphBuckets[i] >= verify_rows) {
-                return bucket_ewma_ms_[i];
-            }
-        }
-        return base_m1_ms_ + static_cast<float>(verify_rows - 1u) * slope_per_node_ms_;
+        const float x = static_cast<float>(std::max(verify_rows, 1u) - 1u);
+        return base_m1_ms_ + x * row_cost_ms(base_m1_ms_);
     }
 
-    float marginal_node_cost_ms(uint32_t current_tree_nodes, uint32_t active_slots = 1u) const noexcept {
-        const uint32_t cur_m  = current_tree_nodes * active_slots;
-        const uint32_t next_m = (current_tree_nodes + 1u) * active_slots;
-        const float dt = predicted_step_ms(next_m) - predicted_step_ms(cur_m);
-        /* Inside a canonical bucket, padding rows are nearly free (~0.25 * slope) */
-        const float floor_cost = 0.25f * slope_per_node_ms_;
-        return (dt > floor_cost) ? (dt / static_cast<float>(active_slots)) : floor_cost;
+    float marginal_node_cost_ms(uint32_t /*current_tree_nodes*/, uint32_t /*active_slots*/ = 1u) const noexcept {
+        // (T(M + slots) - T(M)) / slots is exactly the affine slope.
+        return row_cost_ms(base_m1_ms_);
     }
 
     /* Renewal rate lambda* = E[accepted] / E[step_ms] (tokens per millisecond) */
@@ -108,7 +94,8 @@ public:
     /* Minimum cumulative survival probability S(u) required to admit node u */
     float admission_survival_hurdle(uint32_t current_tree_nodes, uint32_t active_slots = 1u) const noexcept {
         const float h = marginal_node_cost_ms(current_tree_nodes, active_slots) * renewal_rate_tok_per_ms();
-        return (h < 0.03f) ? 0.03f : ((h > 0.92f) ? 0.92f : h);
+        // A single request can follow a much larger aggregate batch.
+        return active_slots <= 1u ? std::clamp(h, 0.10f, 0.22f) : std::clamp(h, 0.05f, 0.92f);
     }
 
     bool should_admit_candidate(
@@ -126,18 +113,30 @@ public:
     uint64_t observations() const noexcept { return observations_; }
 
 private:
-    float                               base_m1_ms_        = 38.2f;
-    float                               slope_per_node_ms_ = 1.35f;
-    float                               ewma_step_ms_      = 47.65f;
-    float                               ewma_accepted_     = 3.5f;
-    uint64_t                            observations_      = 0ULL;
-    std::array<float, kNumGraphBuckets> bucket_ewma_ms_{};
+    // Each additional verify row brings roughly two more local experts per layer.
+    static constexpr float kMaxSlopeFraction = 0.052f;
+    float row_cost_ms(float base) const noexcept {
+        return std::min(slope_per_node_ms_, kMaxSlopeFraction * base);
+    }
+
+    float    base_m1_ms_;
+    float    slope_per_node_ms_;
+    float    ewma_step_ms_;
+    float    ewma_accepted_;
+    uint64_t observations_;
 };
 
 /* ============================================================================
- * 2. Allocation-Free 4-Gram Ring `PromptLookup` (PLD Fast-Lane Drafter)
- *    64 KiB fixed open-addressed ring table mapping (t0, t1, t2) -> next continuum.
+ * 2. Bounded 4-gram and 3-gram prompt lookup
+ *    Index the first continuation position and verify the full key on every hit.
  * ============================================================================ */
+
+// Bulk initialization can skip the exact prefix that repeated streaming
+// compactions would discard. A full index compacts on the *next* token.
+constexpr size_t compacted_prefix_tokens(size_t n, size_t capacity, size_t keep) noexcept {
+    const size_t stride = capacity - keep;
+    return n <= capacity ? 0u : ((n - keep - 1u) / stride) * stride;
+}
 
 class PromptLookup4Gram {
 public:
@@ -149,10 +148,12 @@ public:
     void reset() {
         history_.clear();
         table_pos_.fill(-1);
+        table3_pos_.fill(-1);
     }
 
     void ingest_tokens(const int32_t* toks, size_t n) {
-        for (size_t i = 0u; i < n; ++i) {
+        const size_t start = history_.empty() ? compacted_prefix_tokens(n, kHistoryCap, kHistoryCap / 2u) : 0u;
+        for (size_t i = start; i < n; ++i) {
             ingest_one(toks[i]);
         }
     }
@@ -163,17 +164,11 @@ public:
             const size_t keep = kHistoryCap / 2u;
             history_.erase(history_.begin(), history_.end() - static_cast<ptrdiff_t>(keep));
             table_pos_.fill(-1);
-            for (size_t i = 3u; i < history_.size(); ++i) {
-                const uint32_t h = hash3(history_[i - 3u], history_[i - 2u], history_[i - 1u]);
-                table_pos_[h] = static_cast<int32_t>(i);
-            }
+            table3_pos_.fill(-1);
+            for (size_t i = 3u; i < history_.size(); ++i) index_continuation(i);
         }
         history_.push_back(tok);
-        const size_t sz = history_.size();
-        if (sz >= 4u) {
-            const uint32_t h = hash3(history_[sz - 4u], history_[sz - 3u], history_[sz - 2u]);
-            table_pos_[h] = static_cast<int32_t>(sz - 1u);
-        }
+        if (history_.size() >= 4u) index_continuation(history_.size() - 1u);
     }
 
     /* Proposes up to `max_draft` continuation tokens matching trailing 3-gram of context */
@@ -185,31 +180,53 @@ public:
         int32_t* out_tokens,
         float* out_confidences) const noexcept
     {
-        if (history_.size() < 4u || max_draft == 0u) return 0u;
-        const uint32_t h = hash3(prev2, prev1, anchor);
-        int32_t hit = table_pos_[h];
-        if (hit < 3 || static_cast<size_t>(hit) >= history_.size()) {
-            return 0u;
-        }
-        if (history_[static_cast<size_t>(hit - 3)] != prev2 ||
-            history_[static_cast<size_t>(hit - 2)] != prev1 ||
-            history_[static_cast<size_t>(hit - 1)] != anchor) {
-            return 0u;
-        }
-        uint32_t emitted = 0u;
+        const int32_t context[] = {prev2, prev1, anchor};
+        return lookup_chain(context, 3u, table3_pos_[hash3(prev2, prev1, anchor)],
+                            std::min(6u, max_draft), out_tokens, out_confidences, 0.74f, 0.84f);
+    }
+
+    uint32_t propose_exact_4gram_only(
+        int32_t prev3, int32_t prev2, int32_t prev1, int32_t anchor,
+        uint32_t max_draft, int32_t* out_tokens, float* out_conf) const noexcept
+    {
+        const int32_t context[] = {prev3, prev2, prev1, anchor};
+        return lookup_chain(context, 4u, table_pos_[hash4(prev3, prev2, prev1, anchor)],
+                            std::min(8u, max_draft), out_tokens, out_conf, 0.86f, 0.88f);
+    }
+
+    uint32_t propose_chain_4gram(
+        int32_t prev3, int32_t prev2, int32_t prev1, int32_t anchor,
+        uint32_t max_draft, int32_t* out_tokens, float* out_conf) const noexcept
+    {
+        const uint32_t n = propose_exact_4gram_only(prev3, prev2, prev1, anchor, max_draft, out_tokens, out_conf);
+        return n ? n : propose_chain(prev2, prev1, anchor, max_draft, out_tokens, out_conf);
+    }
+
+private:
+    void index_continuation(size_t i) noexcept {
+        const int32_t a = history_[i - 3u], b = history_[i - 2u], c = history_[i - 1u];
+        table3_pos_[hash3(a, b, c)] = static_cast<int32_t>(i);
+        if (i >= 4u) table_pos_[hash4(history_[i - 4u], a, b, c)] = static_cast<int32_t>(i);
+    }
+
+    uint32_t lookup_chain(const int32_t* context, size_t len, int32_t hit, uint32_t max_draft,
+                          int32_t* out_tokens, float* out_confidences,
+                          float conf, float decay) const noexcept
+    {
+        if (hit < static_cast<int32_t>(len) || static_cast<size_t>(hit) >= history_.size()) return 0u;
         size_t cur = static_cast<size_t>(hit);
-        float conf = 0.82f;
+        if (!std::equal(context, context + len, history_.data() + cur - len)) return 0u;
+        uint32_t emitted = 0u;
         while (emitted < max_draft && cur < history_.size()) {
             out_tokens[emitted]      = history_[cur];
             out_confidences[emitted] = conf;
-            conf *= 0.86f;
+            conf *= decay;
             ++emitted;
             ++cur;
         }
         return emitted;
     }
 
-private:
     static constexpr uint32_t hash3(int32_t a, int32_t b, int32_t c) noexcept {
         uint64_t x = static_cast<uint32_t>(a) * 0x9E3779B185EBCA87ULL;
         x ^= static_cast<uint32_t>(b) * 0xC2B2AE3D27D4EB4FULL;
@@ -218,13 +235,19 @@ private:
         return static_cast<uint32_t>(x) & (kHashBuckets - 1u);
     }
 
+    static constexpr uint32_t hash4(int32_t a, int32_t b, int32_t c, int32_t d) noexcept {
+        const uint64_t x = static_cast<uint32_t>(a) * 0x85EBCA77C2B2AE63ULL;
+        return hash3(b, c, d) ^ (static_cast<uint32_t>(x ^ (x >> 32u)) & (kHashBuckets - 1u));
+    }
+
     std::vector<int32_t>               history_;
     std::array<int32_t, kHashBuckets>  table_pos_{};
+    std::array<int32_t, kHashBuckets>  table3_pos_{};
 };
 
 /* ============================================================================
  * 3. Online Baker Parameterized Suffix Automaton (`SkeletonSamIndex`)
- *    Matches longest structural suffix in O(1) amortized per token (0 RoCE bytes!).
+ *    Matches the longest structural suffix locally.
  * ============================================================================ */
 
 class SkeletonSamIndex {
@@ -235,40 +258,50 @@ public:
     void extend_token(int32_t token_id);
     void extend_span(const int32_t* tokens, size_t count);
 
-    /* Finds longest suffix of `tail_tokens[0..tail_len-1]` present earlier in sequence
-     * and emits up to `max_draft` continuation tokens following that occurrence. */
+    /* Finds the longest matching suffix within 24 tokens and emits up to
+     * `max_draft` continuation tokens. A two-token hit must be literal and
+     * contain at least one non-trivial BPE token. */
     uint32_t propose_continuation(
         const int32_t* tail_tokens,
         size_t tail_len,
         uint32_t max_draft,
         int32_t* out_tokens,
         float* out_confidences,
-        uint32_t* out_matched_suffix_len = nullptr) const;
+        uint32_t* out_matched_suffix_len = nullptr,
+        uint32_t min_match_len = 2u,
+        bool* out_is_exact = nullptr) const;
 
     size_t num_states() const noexcept { return states_.size(); }
     size_t sequence_len() const noexcept { return seq_.size(); }
 
 private:
+    static constexpr size_t kHistoryCap = 32768u;
+    static constexpr size_t kHistoryKeep = 8192u;
+    static constexpr size_t kPairBuckets = 4096u;
+
+    static constexpr size_t pair_bucket(int32_t a, int32_t b) noexcept {
+        const uint32_t h = static_cast<uint32_t>(a) * 0x9E3779B1u ^ static_cast<uint32_t>(b) * 0x85EBCA77u;
+        return (h ^ (h >> 16u)) & (kPairBuckets - 1u);
+    }
+
     struct SamState {
         int32_t len     = 0;
         int32_t link    = -1;
         int32_t end_pos = -1; /* 0-indexed position of most recent occurrence */
-        std::vector<std::pair<int32_t, int32_t>> next;
+        // The root can have thousands of outgoing edges on long prompts.
+        // Keep the same compact representation and search it by token.
+        using Edge = std::pair<int32_t, int32_t>;
+        std::vector<Edge> next;
 
+        static bool before(const Edge& edge, int32_t tok) noexcept { return edge.first < tok; }
         int32_t find_next(int32_t tok) const noexcept {
-            for (const auto& kv : next) {
-                if (kv.first == tok) return kv.second;
-            }
-            return -1;
+            const auto it = std::lower_bound(next.begin(), next.end(), tok, before);
+            return it != next.end() && it->first == tok ? it->second : -1;
         }
         void set_next(int32_t tok, int32_t dst) {
-            for (auto& kv : next) {
-                if (kv.first == tok) {
-                    kv.second = dst;
-                    return;
-                }
-            }
-            next.emplace_back(tok, dst);
+            const auto it = std::lower_bound(next.begin(), next.end(), tok, before);
+            if (it != next.end() && it->first == tok) it->second = dst;
+            else next.emplace(it, tok, dst);
         }
     };
 
@@ -280,6 +313,8 @@ private:
     std::vector<SamState>                states_;
     std::vector<int32_t>                 seq_;
     std::unordered_map<int32_t, int32_t> last_occ_;
+    // Index a literal pair only once it has a continuation. Zero means no hit.
+    std::array<uint16_t, kPairBuckets>   pair_pos_{};
 };
 
 /* ============================================================================
@@ -322,9 +357,13 @@ struct DSparkWeightShard {
 };
 
 struct DraftCandidateBranch {
+    enum class Source : uint8_t { kUnspecified, kDSpark, kSam, kPromptLookup, kStructuralSam };
     std::vector<int32_t> tokens;
     std::vector<float>   probs;
+    // DSpark scores are cumulative through each token (scaled on forks).
+    // SAM and PromptLookup supply per-step confidence instead.
     std::vector<float>   confidences;
+    Source               source = Source::kUnspecified;
 };
 
 struct DsparkTransition {
@@ -337,36 +376,98 @@ struct DsparkCandidates {
     float p0, p1, confidence;
 };
 
-// Each evaluation processes just the active main and alternate branches
-// at the same depth. The underlying draft hidden rows are slot-major.
+inline constexpr uint32_t kDsparkMaxTransitionsPerSlot = 4u;
+inline constexpr uint32_t kDsparkMinLeafDepth = 6u;
+inline constexpr uint32_t kDsparkMaxLeafExtension = 4u;
+
+// The GPU has scratch for sum(depth) transitions, even for mixed depths.
+// Preserve the compact mixed-depth layout for generic host callbacks. The
+// CPU engine submits one descriptor at a time and uses the full plan too.
+#if defined(__CUDACC__) || defined(S16_HOST_CUDA_SYNTAX_CHECK)
+static constexpr bool kDsparkExpandRagged = true;
+#else
+static constexpr bool kDsparkExpandRagged = false;
+#endif
+
+// Shared with the fixed-shape Markov graph. A missing runner-up uses a
+// duplicate primary transition, so scores never affect the launch sizes.
+inline constexpr uint32_t dspark_rows_per_slot(uint32_t step) noexcept {
+    return std::min(step + 1u, kDsparkMaxTransitionsPerSlot);
+}
+
 template <typename Evaluate>
-bool dspark_batch_rollout(const WireDsparkDraft* drafts, uint32_t count,
-                          std::vector<DraftCandidateBranch>* branches, Evaluate&& evaluate)
+static bool dspark_batch_rollout(const WireDsparkDraft* drafts, uint32_t count,
+                                 std::vector<DraftCandidateBranch>* branches, Evaluate&& evaluate,
+                                 bool expand_ragged, uint32_t vocab_size)
 {
     if (!drafts || !branches || !count || count > S16_MAX_SLOTS) return false;
+    const auto valid = [vocab_size](int32_t tok) {
+        return tok >= 0 && static_cast<uint32_t>(tok) < vocab_size;
+    };
     uint32_t max_depth = 0u;
+    uint32_t min_depth = S16_DSPARK_BLOCK_SIZE;
     for (uint32_t i = 0; i < count; ++i) {
-        if (!drafts[i].depth || drafts[i].depth > S16_DSPARK_BLOCK_SIZE) return false;
+        if (!drafts[i].depth || drafts[i].depth > S16_DSPARK_BLOCK_SIZE ||
+            !valid(drafts[i].anchor_token)) return false;
         max_depth = std::max(max_depth, drafts[i].depth);
-        branches[i].clear();
-        branches[i].resize(drafts[i].depth > 1u ? 3u : 2u);
+        min_depth = std::min(min_depth, drafts[i].depth);
+    }
+
+    constexpr uint32_t kLanes = kDsparkMaxTransitionsPerSlot - 1u;
+    struct Lane {
+        uint32_t branch = 0u; // Zero reads the primary token and discards the result.
+        float survival = 0.0f;
+        float initial_p1 = 0.0f;
+        float conf_scale = 1.0f;
+    };
+    struct Slot {
+        std::array<Lane, kLanes> lanes{};
+        uint32_t branch_count = 1u;
+        float primary_survival = 1.0f;
+    };
+    std::vector<Slot> slots(count);
+    const bool full = expand_ragged || min_depth == max_depth;
+    const uint32_t fork_steps = full ? S16_DSPARK_BLOCK_SIZE - 1u : 2u;
+    // Allocate before the first gather so lane changes never allocate while
+    // a graph is waiting for its next input. Reuse storage from a shape probe.
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t depth = drafts[i].depth;
+        branches[i].resize(1u + std::min(depth, fork_steps));
+        for (size_t j = 0u; j < branches[i].size(); ++j) {
+            auto& b = branches[i][j];
+            b.source = DraftCandidateBranch::Source::kDSpark;
+            b.tokens.clear();
+            b.probs.clear();
+            b.confidences.clear();
+            const uint32_t capacity = depth + (j == 0u && depth >= kDsparkMinLeafDepth ? kDsparkMaxLeafExtension : 0u);
+            b.tokens.reserve(capacity);
+            b.probs.reserve(capacity);
+            b.confidences.reserve(capacity);
+        }
     }
     std::vector<DsparkTransition> active;
-    active.reserve(2u * count);
-    std::vector<DsparkCandidates> scores(2u * count);
+    active.reserve(kDsparkMaxTransitionsPerSlot * count);
+    std::vector<DsparkCandidates> scores(kDsparkMaxTransitionsPerSlot * count);
     auto append = [](DraftCandidateBranch& b, int32_t token, float prob, float conf) {
         b.tokens.push_back(token);
         b.probs.push_back(prob);
         b.confidences.push_back(conf);
     };
     for (uint32_t step = 0; step < max_depth; ++step) {
+        // Legacy mixed-depth host callbacks only advance the first fork twice.
+        const uint32_t side_rows = full ? dspark_rows_per_slot(step) - 1u
+                                        : (step == 1u || step == 2u ? 1u : 0u);
         active.clear();
         uint32_t offset = 0u;
         for (uint32_t i = 0; i < count; ++i) {
+            // Each live slot uses at most step + 1 <= depth rows, so even
+            // a ragged batch fits the GPU transition buffer of sum(depth).
             if (step < drafts[i].depth) {
                 const auto& b = branches[i];
                 active.push_back({offset + step, step ? b[0].tokens.back() : drafts[i].anchor_token});
-                if (step > 0u && step < 3u) active.push_back({offset + step, b[1].tokens.back()});
+                for (uint32_t f = 0; f < side_rows; ++f) {
+                    active.push_back({offset + step, b[slots[i].lanes[f].branch].tokens.back()});
+                }
             }
             offset += drafts[i].depth;
         }
@@ -375,19 +476,50 @@ bool dspark_batch_rollout(const WireDsparkDraft* drafts, uint32_t count,
         for (uint32_t i = 0; i < count; ++i) {
             if (step >= drafts[i].depth) continue;
             auto& b = branches[i];
+            auto& slot = slots[i];
             const auto& cur = scores[t++];
-            append(b[0], cur.first, cur.p0, cur.confidence);
-            if (step == 0u) {
-                append(b[1], cur.second, cur.p1, cur.confidence * 0.65f);
-                if (b.size() > 2u) append(b[2], cur.first, cur.p0, cur.confidence);
-            } else if (step < 3u) {
-                if (step == 1u) append(b[2], cur.second, cur.p1, cur.confidence * 0.70f);
+            if (!valid(cur.first)) return false;
+            for (uint32_t f = 0; f < side_rows; ++f) {
+                auto& lane = slot.lanes[f];
                 const auto& alt = scores[t++];
-                append(b[1], alt.first, alt.p0, alt.confidence * 0.65f);
+                if (!lane.branch) continue;
+                if (!valid(alt.first)) return false;
+                append(b[lane.branch], alt.first, alt.p0, alt.confidence * lane.conf_scale);
+                lane.survival *= alt.p0;
             }
+
+            // Steps 0..2 own distinct lanes. At steps 3..5 compare the weakest
+            // advanced path with a fresh fork at the same depth. Keep retired
+            // prefixes as candidates and leave healthy lanes uninterrupted.
+            if (step < fork_steps && valid(cur.second) && cur.second != cur.first &&
+                cur.p1 > 0.0f && std::isfinite(cur.p1)) {
+                auto& lanes = slot.lanes;
+                auto& lane = step < kLanes ? lanes[step] :
+                    *std::min_element(lanes.begin(), lanes.end(), [](const Lane& a, const Lane& b) {
+                        return a.survival < b.survival;
+                    });
+                const float fork_survival = slot.primary_survival * cur.p1;
+                if (!lane.branch || lane.initial_p1 < 0.08f || lane.survival < 0.45f * fork_survival) {
+                    lane = {slot.branch_count++, fork_survival, cur.p1, step ? 1.0f : 0.65f};
+                    auto& fork = b[lane.branch];
+                    fork = b[0];
+                    append(fork, cur.second, cur.p1, cur.confidence * (step ? 0.70f : 0.65f));
+                }
+            }
+            append(b[0], cur.first, cur.p0, cur.confidence);
+            slot.primary_survival *= cur.p0;
         }
     }
+    for (uint32_t i = 0; i < count; ++i) branches[i].resize(slots[i].branch_count);
     return true;
+}
+
+template <typename Evaluate>
+static bool dspark_batch_rollout(const WireDsparkDraft* drafts, uint32_t count,
+                                 std::vector<DraftCandidateBranch>* branches, Evaluate&& evaluate,
+                                 bool expand_ragged = kDsparkExpandRagged)
+{
+    return dspark_batch_rollout(drafts, count, branches, evaluate, expand_ragged, S16_K31_VOCAB_SIZE);
 }
 
 class S16Fabric;
@@ -418,9 +550,9 @@ public:
         uint32_t max_depth,
         std::vector<DraftCandidateBranch>& out_branches);
 
-    /* Combines DSpark Markov branches + SkeletonSAM + PromptLookup4Gram into a canonical
-     * topologically ordered `WireTreeCmd` (`1 <= num_nodes <= max_tree_nodes <= 32`)
-     * pruned dynamically by `TreeCostV2` renewal-rate hurdle! */
+    /* The primary DSpark branch, when present, comes first. Reserve its prefix
+     * and eligible exact copies. Single-slot forks use separate divergence and
+     * continuation thresholds. Batches price unreserved paths with TreeCostV2. */
     static WireTreeCmd assemble_speculative_tree(
         int32_t slot,
         int32_t anchor_pos,

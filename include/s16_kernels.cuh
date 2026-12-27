@@ -118,13 +118,23 @@ struct alignas(128) MoeRouterCsr1CtaSmem {
 };
 static_assert(sizeof(MoeRouterCsr1CtaSmem) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
 
-/* Multi-CTA Per-Token Router Scorer SMEM (for M > 8 parallel expert scoring) */
-struct alignas(128) MoeRouterScoreMultiCtaSmem {
-    float    probs[S16_K31_NUM_EXPERTS];                  /* 3,584 B */
-    float    biased_scores[S16_K31_NUM_EXPERTS];          /* 3,584 B */
-    uint16_t chosen_ids[S16_K31_NUM_EXPERTS_PER_TOKEN];   /*    32 B */
+/* One CTA per token. Each thread keeps four biased scores in registers. */
+inline constexpr uint32_t kRouterThreads = 256u;
+inline constexpr uint32_t kRouterCapacity = 4u * kRouterThreads;
+struct MoeRouterScoreMultiCtaSmem {
+    struct alignas(8) Winner { uint32_t key, id; };
+    float probs[kRouterCapacity];
+    Winner warp_best[2][kRouterThreads / sm121::kWarpSize];
+    uint16_t ordered[S16_K31_NUM_EXPERTS_PER_TOKEN];
 };
-static_assert(sizeof(MoeRouterScoreMultiCtaSmem) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
+static_assert(sizeof(MoeRouterScoreMultiCtaSmem) < 48000u);
+
+struct MoeRouterParallelCsrSmem {
+    uint32_t cursors[kRouterCapacity];
+    uint16_t buckets[4][kRouterCapacity];
+    uint32_t sizes[4];
+};
+static_assert(sizeof(MoeRouterParallelCsrSmem) < 48000u);
 
 /* 192-CTA LPT Grouped MXFP8 x MXFP4 W13+SiTU+Quant & W2 SMEM (M_TILE = 32, K_STEP = 256 = 128B MXFP4!) */
 struct alignas(128) MoeLptMxfp4TileSmem {
@@ -176,6 +186,20 @@ struct alignas(128) Mxfp8Mxfp4WaveBalSmem {
 static_assert(sizeof(Mxfp8Mxfp4WaveBalSmem<16u, 2u, 2u>) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
 static_assert(sizeof(Mxfp8Mxfp4WaveBalSmem<32u, 2u, 2u>) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
 static_assert(sizeof(Mxfp8Mxfp4WaveBalSmem<32u, 4u, 1u>) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
+
+/* Each K warp owns four block scales and a 128-byte slice of each A row.
+ * A 16-byte skew gives consecutive rows separate banks for m8n8 loads.
+ * Only CTAs sharing A across N warps need ping-pong buffers. */
+template <uint32_t MAX_M_ROWS, uint32_t N_WARPS, uint32_t SK_WARPS>
+struct alignas(128) Mxfp8Mxfp8WaveBalSmem {
+    static constexpr uint32_t kStages = N_WARPS == 1u ? 1u : 2u;
+    uint32_t a[kStages][SK_WARPS][MAX_M_ROWS][36];
+    uint8_t  sfa[kStages][SK_WARPS][MAX_M_ROWS][4];
+    float    partial[SK_WARPS][SK_WARPS == 1u ? 1u : MAX_M_ROWS][N_WARPS * 8u];
+};
+static_assert(sizeof(Mxfp8Mxfp8WaveBalSmem<32u, 1u, 4u>) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
+static_assert(sizeof(Mxfp8Mxfp8WaveBalSmem<32u, 2u, 2u>) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
+static_assert(sizeof(Mxfp8Mxfp8WaveBalSmem<64u, 8u, 1u>) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
 
 /* BF16 / MXFP8 2D-TMA Double-Buffered Dense & shared_experts GEMM SMEM (64x64x64 x 2 stages) */
 struct alignas(128) DenseGemmTma2StageSmem {
@@ -859,6 +883,8 @@ cudaError_t launch_moe_router_topk16_from_logits_lpt_csr(
     float routed_scaling_factor,
     cudaStream_t stream);
 
+/* Supply either or both partial outputs, separate from pair scratch.
+ * Reduce the partials across ranks before routed_expert_norm. */
 cudaError_t launch_moe_lpt144_mxfp8_mxfp4_grouped(
     const fp8_e4m3_t* d_z_in_fp8,     /* [M, 3584] */
     const ue8m0_t* d_z_in_scales_rm,  /* [M, 3584/32] */
@@ -881,12 +907,13 @@ cudaError_t launch_moe_lpt144_mxfp8_mxfp4_grouped(
     ue8m0_t* d_inter_scales_scratch,  /* [M * top_k, I_local/32] */
     bf16_t* d_pair_out_scratch,       /* [M, top_k, 3584] 128B aligned */
     uint32_t* d_work_counters,        /* [2] zeroed atomic counters for W13 & W2 */
-    float* d_out_latent_partial_f32,  /* [M, 3584] reduced BEFORE routed_expert_norm! */
+    float* d_out_latent_partial_f32,  /* [M, 3584] or nullptr for BF16 only */
     uint32_t num_tokens,
     uint32_t top_k,
     uint32_t latent_dim,
     uint32_t moe_inter_local,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bf16_t* d_out_latent_partial_bf16 = nullptr); /* [M, 3584] */
 
 /* Strictly AFTER cross-GPU 3584-D latent reduction! */
 cudaError_t launch_moe_post_combine_rmsnorm3584(
@@ -914,6 +941,37 @@ cudaError_t launch_dense_gemm_bf16_or_mxfp8_wormhole(
     uint32_t* d_wave_cta_counters,    /* [2] wave arrival counters */
     uint64_t wormhole_seq,
     cudaStream_t stream);
+
+/* Dense MXFP8. K is a multiple of 32. Weight and scale rows have independent
+ * byte strides K and round_up(K / 32, 4), so any N-row slice can be passed
+ * directly. BF16 inputs and FP8 weights require 16-byte alignment, scales 4. */
+cudaError_t launch_quantize_bf16_weight_to_mxfp8_rowmajor(
+    const bf16_t* d_src_bf16,
+    fp8_e4m3_t* d_dst_fp8,
+    ue8m0_t* d_dst_scales_rm,
+    uint32_t N,
+    uint32_t K,
+    cudaStream_t stream = nullptr);
+
+cudaError_t launch_gemm_dense_mxfp8_sm121_bf16(
+    const bf16_t* d_act_bf16,
+    const fp8_e4m3_t* d_wt_fp8,
+    const ue8m0_t* d_wt_scales_rm,
+    bf16_t* d_out_bf16,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    cudaStream_t stream = nullptr);
+
+cudaError_t launch_gemm_dense_mxfp8_sm121_f32(
+    const bf16_t* d_act_bf16,
+    const fp8_e4m3_t* d_wt_fp8,
+    const ue8m0_t* d_wt_scales_rm,
+    float* d_out_f32,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    cudaStream_t stream = nullptr);
 
 /* Exact FP32-output sm_121a Tensor-Core GEMM launchers (mxf8f6f4.m16n8k32 & m16n8k16.bf16) */
 cudaError_t launch_gemm_mxfp8_mxfp4_sm121_f32(

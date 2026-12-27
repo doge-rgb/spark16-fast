@@ -1027,14 +1027,7 @@ bool is_rank_in_bypass_env(uint32_t rank) noexcept {
 
 class IbverbsK2K8Fabric final : public K2K8BaseFabric {
 public:
-    IbverbsK2K8Fabric() {
-        for (auto& row : peer_qp_slot_) {
-            row.fill(kInvalidQpSlot);
-        }
-        for (auto& row : qp_post_cnt_) {
-            row.fill(0u);
-        }
-    }
+    IbverbsK2K8Fabric() = default;
 
     ~IbverbsK2K8Fabric() override {
         shutdown();
@@ -1184,14 +1177,15 @@ public:
         local_mr_info_.rkey_dr[0] = my_direct_active ? hcas_[2].rkey() : 0u;
         local_mr_info_.rkey_dr[1] = my_direct_active ? hcas_[3].rkey() : 0u;
 
+        std::array<DirectSlabMrInfo, kMaxFabricPeers> peer_mrs{};
         if (!bootstrap_mesh_.allgather_16_fixed_blobs(
-                &local_mr_info_, peer_mrs_.data(), sizeof(DirectSlabMrInfo), out_err)) {
+                &local_mr_info_, peer_mrs.data(), sizeof(DirectSlabMrInfo), out_err)) {
             shutdown();
             return false;
         }
         for (uint32_t peer = 0u; peer < 16u; ++peer) {
-            if (peer_mrs_[peer].layout_checksum != local_mr_info_.layout_checksum ||
-                peer_mrs_[peer].slab_bytes != local_mr_info_.slab_bytes) {
+            if (peer_mrs[peer].layout_checksum != local_mr_info_.layout_checksum ||
+                peer_mrs[peer].slab_bytes != local_mr_info_.slab_bytes) {
                 if (out_err) {
                     *out_err = "IbverbsK2K8Fabric: DirectSlabMrInfo layout mismatch with peer " +
                                std::to_string(peer);
@@ -1252,6 +1246,9 @@ public:
 
         /* 4. Create RC Extended QPs for all active connected neighbors */
         RoceQpInitConfig qp_cfg{};
+        // A single busy QP (especially a direct rail) can supply the whole
+        // CQ batch. Allow two WRs per post through the 16th signal.
+        qp_cfg.max_send_wr = std::max(qp_cfg.max_send_wr, 2u * kSignalInterval * kPollThreshold);
         qp_cfg.preferred_inline = 288u;
         qp_cfg.min_inline       = 64u;
         qp_cfg.sq_sig_all       = false;
@@ -1274,7 +1271,13 @@ public:
                     shutdown();
                     return false;
                 }
-                peer_qp_slot_[peer][rl] = slot_idx;
+                // The MR keys and remote slab base stay fixed for the QP lifetime.
+                const auto& mr = peer_mrs[peer];
+                auto& post = qp_posts_[rl][peer];
+                post.slot = slot_idx;
+                post.remote_base = mr.vaddr;
+                post.rkey = same_island ? mr.rkey_sw[sub] : mr.rkey_dr[sub];
+                post.lkey = hcas_[rl].lkey();
 
                 const uint32_t psn =
                     ((my_rank_ * 257u + peer * 17u + rl * 4099u + 0x13579Bu) & 0x00FFFFFFu);
@@ -1310,7 +1313,7 @@ public:
             const bool same_island = (topo_.entry(peer).island_group == my_grp);
             for (uint32_t sub = 0u; sub < 2u; ++sub) {
                 const uint32_t rl = same_island ? sub : (2u + sub);
-                const uint32_t slot_idx = peer_qp_slot_[peer][rl];
+                const uint32_t slot_idx = qp_posts_[rl][peer].slot;
                 ibv_qp* qp = hcas_[rl].qp_slot(slot_idx).qp;
                 if (!transition_rc_qp_to_rts(
                         qp,
@@ -1359,12 +1362,7 @@ public:
             std::lock_guard<std::mutex> lk(rail_mu_[i - 1u]);
             hcas_[i - 1u].teardown_reverse_order();
             hca_active_[i - 1u] = false;
-        }
-        for (auto& row : peer_qp_slot_) {
-            row.fill(kInvalidQpSlot);
-        }
-        for (auto& row : qp_post_cnt_) {
-            row.fill(0u);
+            qp_posts_[i - 1u].fill(QpPostState{});
         }
         active_direct_mask_   = 0xFFu;
         my_direct_bypassed_   = false;
@@ -1407,39 +1405,37 @@ protected:
             if (out_err) *out_err = "IbverbsK2K8Fabric: inactive HCA rail";
             return false;
         }
-        const uint32_t qp_idx = peer_qp_slot_[dst_rank][rl];
-        if (qp_idx == kInvalidQpSlot) {
+        auto& post = qp_posts_[rl][dst_rank];
+        if (post.slot == kInvalidQpSlot) {
             if (out_err) *out_err = "IbverbsK2K8Fabric: no active QP for target peer/rail";
             return false;
         }
 
-        const DirectSlabMrInfo& pmr = peer_mrs_[dst_rank];
-        const uint32_t remote_rkey =
-            (rl < 2u) ? pmr.rkey_sw[rl] : pmr.rkey_dr[rl - 2u];
-
         RoceChainedWriteFlagReq req{};
         req.local_data_addr  = reinterpret_cast<uint64_t>(slab_base_ + local_data_off);
-        req.local_data_lkey  = hcas_[rl].lkey();
-        req.remote_data_addr = pmr.vaddr + remote_data_off;
+        req.local_data_lkey  = post.lkey;
+        req.remote_data_addr = post.remote_base + remote_data_off;
         req.data_bytes       = data_bytes;
-        req.remote_flag_addr = pmr.vaddr + remote_flag_off;
+        req.remote_flag_addr = post.remote_base + remote_flag_off;
         req.flag_seq_val     = flag_seq_val;
-        req.remote_rkey      = remote_rkey;
+        req.remote_rkey      = post.rkey;
         req.wr_id            = (static_cast<uint64_t>(dst_rank) << 56u) | flag_seq_val;
 
         uint32_t vendor_err = 0u;
         bool ok = false;
         {
+            // The caller, proxy and relay share this thread domain and CQ.
+            // The provider omits its own locking on TD QPs.
             std::lock_guard<std::mutex> lk(rail_mu_[rl]);
-            const uint32_t cnt = ++qp_post_cnt_[dst_rank][rl];
-            req.signal_flag = force_signal || ((cnt & 7u) == 0u);
-            if (hcas_[rl].pending_signaled_sends() >= 4u) {
-                if (hcas_[rl].poll_send_cq(16u, &vendor_err) < 0) {
+            const uint32_t cnt = ++post.count;
+            req.signal_flag = force_signal || ((cnt & (kSignalInterval - 1u)) == 0u);
+            if (hcas_[rl].pending_signaled_sends() >= kPollThreshold) {
+                if (hcas_[rl].poll_send_cq(kPollBatch, &vendor_err) < 0) {
                     latch_fault(RingFaultStatus::kIbvWcError, dst_rank, rail, flag_seq_val, vendor_err);
                     return false;
                 }
             }
-            ok = hcas_[rl].post_chained_write_with_flag(qp_idx, req, &shutdown_flag_, &vendor_err);
+            ok = hcas_[rl].post_chained_write_with_flag(post.slot, req, &shutdown_flag_, &vendor_err);
         }
         if (!ok) {
             latch_fault(RingFaultStatus::kIbvWcError, dst_rank, rail, flag_seq_val, vendor_err);
@@ -1453,7 +1449,8 @@ protected:
         if (rl >= kMaxHcaRails || !hca_active_[rl]) return true;
         uint64_t timeout_ns = __atomic_load_n(&ring_ctrl_->fault.timeout_ns, __ATOMIC_RELAXED);
         if (timeout_ns == 0ULL) timeout_ns = kDefaultRingTimeoutNs;
-        const uint64_t start_ns = s16_steady_now_ns();
+        uint64_t start_ns = 0u;
+        uint32_t spins = 0u;
         while (true) {
             uint32_t vendor_err = 0u;
             uint32_t pending = 0u;
@@ -1462,7 +1459,7 @@ protected:
                 std::lock_guard<std::mutex> lk(rail_mu_[rl]);
                 pending = hcas_[rl].pending_signaled_sends();
                 if (pending == 0u) return true;
-                n = hcas_[rl].poll_send_cq(16u, &vendor_err);
+                n = hcas_[rl].poll_send_cq(kPollBatch, &vendor_err);
                 pending = hcas_[rl].pending_signaled_sends();
             }
             if (n < 0) {
@@ -1471,7 +1468,9 @@ protected:
             }
             if (pending == 0u) return true;
             if (shutdown_flag_.load(std::memory_order_acquire) || check_fault_latched()) return false;
-            if (s16_steady_now_ns() - start_ns >= timeout_ns) {
+            // Ready on the first poll is common for a reused relay slot.
+            if (spins == 0u) start_ns = s16_steady_now_ns();
+            if ((++spins & 63u) == 0u && s16_steady_now_ns() - start_ns >= timeout_ns) {
                 latch_fault(RingFaultStatus::kTimeout, my_rank_, static_cast<S16HcaRole>(rl), 0ULL);
                 return false;
             }
@@ -1733,7 +1732,8 @@ protected:
             int n = 0;
             {
                 std::lock_guard<std::mutex> lk(rail_mu_[rl]);
-                n = hcas_[rl].poll_send_cq(16u, &vendor_err);
+                // Unsignaled writes can still report errors on this CQ.
+                n = hcas_[rl].poll_send_cq(kPollBatch, &vendor_err);
             }
             if (n < 0) {
                 latch_fault(
@@ -1760,16 +1760,25 @@ protected:
 
 private:
     static constexpr uint32_t kInvalidQpSlot = 0xFFFFFFFFu;
+    static constexpr uint32_t kSignalInterval = 16u;
+    static constexpr uint32_t kPollThreshold = 16u;
+    static constexpr uint32_t kPollBatch = 32u;
+
+    struct QpPostState {
+        uint64_t remote_base = 0u;
+        uint32_t rkey = 0u;
+        uint32_t lkey = 0u;
+        uint32_t slot = kInvalidQpSlot;
+        uint32_t count = 0u;
+    };
 
     std::array<RoceHcaDomainT<LibibverbsOps>, kMaxHcaRails>         hcas_{};
     std::array<bool, kMaxHcaRails>                                  hca_active_{};
     std::array<std::mutex, kMaxHcaRails>                            rail_mu_{};
     std::array<ibv_gid, kMaxHcaRails>                               local_gids_{};
     std::array<uint16_t, kMaxHcaRails>                              local_lids_{};
-    std::array<std::array<uint32_t, kMaxHcaRails>, kMaxFabricPeers> peer_qp_slot_{};
-    std::array<std::array<uint32_t, kMaxHcaRails>, kMaxFabricPeers> qp_post_cnt_{};
+    std::array<std::array<QpPostState, kMaxFabricPeers>, kMaxHcaRails> qp_posts_{};
     std::array<std::array<uint32_t, kMaxHcaRails>, kMaxFabricPeers> local_psn_{};
-    std::array<DirectSlabMrInfo, kMaxFabricPeers>                   peer_mrs_{};
     K2K8WiredBootstrapMesh                                          bootstrap_mesh_{};
     uint32_t                                                        min_inline_bytes_     = 256u;
     uint8_t                                                         active_direct_mask_   = 0xFFu;

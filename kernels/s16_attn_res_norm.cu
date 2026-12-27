@@ -355,9 +355,225 @@ __global__ void s16_attn_res_fused_aggregate_kernel(
     sm121::pdl_launch_dependents<USE_PDL>();
 }
 
+/* One aligned vector per thread for the BF16-only production path. All rows
+ * use the same 28-warp reductions, independent of the decode/verify width. */
+constexpr uint32_t kAttnVecThreads = S16_K31_HIDDEN_SIZE / 8u;
+constexpr uint32_t kAttnVecWarps = kAttnVecThreads / sm121::kWarpSize;
+constexpr uint32_t kAttnVecBanks = S16_K31_ATTN_RES_NUM_BLOCKS;
+static_assert(kAttnVecThreads == 896u && kAttnVecBanks == 8u);
+
+struct AttnVecNormSmem {
+    float norm_sq[kAttnVecWarps];
+    float inv_rms;
+};
+
+struct AttnVecSmem {
+    uint4 sm_bank[3][kAttnVecThreads];
+    float cand_dot[kAttnVecBanks + 1u][kAttnVecWarps];
+    float cand_sq[kAttnVecBanks + 1u][kAttnVecWarps];
+    float alpha[kAttnVecBanks + 1u];
+    AttnVecNormSmem norm;
+};
+static_assert(sizeof(AttnVecNormSmem) < 1024u);
+static_assert(sizeof(AttnVecSmem) < 48000u, "Static shared memory must fit without opt-in");
+
+// The element index is constant after unrolling. Keep the vector in registers.
+__device__ __forceinline__ float attn_elem(uint4 v, uint32_t i)
+{
+    const uint32_t pair = i < 2u ? v.x : i < 4u ? v.y : i < 6u ? v.z : v.w;
+    return __uint_as_float((i & 1u) ? (pair & 0xffff0000u) : (pair << 16u));
+}
+
+__device__ __forceinline__ uint32_t attn_pair(float lo, float hi)
+{
+#ifdef __CUDA_ARCH__
+    uint32_t packed;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(packed) : "f"(hi), "f"(lo));
+    return packed;
+#else
+    return bf16_t::from_float(lo).bits | (uint32_t(bf16_t::from_float(hi).bits) << 16u);
+#endif
+}
+
+__device__ __forceinline__ uint4 attn_pack(const float (&v)[8])
+{
+    return make_uint4(attn_pair(v[0], v[1]), attn_pair(v[2], v[3]),
+                      attn_pair(v[4], v[5]), attn_pair(v[6], v[7]));
+}
+
+__device__ __forceinline__ uint4 attn_norm_vec(
+    uint4 x, const bf16_t* weight, float eps, AttnVecNormSmem& sm)
+{
+    const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
+    float sq = 0.0f;
+    #pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        const float f = attn_elem(x, i);
+        sq += f * f;
+    }
+    sq = sm121::warp_sum_f32(sq);
+    if (lane == 0u) sm.norm_sq[warp] = sq;
+    __syncthreads();
+    if (warp == 0u) {
+        const float total = sm121::warp_sum_f32(lane < kAttnVecWarps ? sm.norm_sq[lane] : 0.0f);
+        if (lane == 0u) sm.inv_rms = rsqrtf(total / float(S16_K31_HIDDEN_SIZE) + eps);
+    }
+    __syncthreads();
+
+    const uint4 w = __ldg(reinterpret_cast<const uint4*>(weight) + threadIdx.x);
+    float y[8];
+    #pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i)
+        y[i] = attn_elem(x, i) * sm.inv_rms * attn_elem(w, i);
+    return attn_pack(y);
+}
+
+template <bool USE_PDL>
+__global__
+#ifdef __CUDACC__
+__launch_bounds__(896, 1)
+#endif
+void s16_attn_res_init_l0_7168_kernel(
+    const bf16_t* __restrict__ x_embed, const bf16_t* __restrict__ input_ln_weight,
+    bf16_t* __restrict__ out_running_p, bf16_t* __restrict__ out_bank,
+    bf16_t* __restrict__ out_h_attn0_bf16, uint32_t max_blocks, float eps)
+{
+    __shared__ AttnVecNormSmem sm;
+    const size_t base = static_cast<size_t>(blockIdx.x) * kAttnVecThreads;
+    const size_t idx = base + threadIdx.x;
+    sm121::pdl_wait<USE_PDL>();
+    const uint4 x = reinterpret_cast<const uint4*>(x_embed)[idx];
+    reinterpret_cast<uint4*>(out_running_p)[idx] = max_blocks ? uint4{} : x;
+    if (max_blocks) reinterpret_cast<uint4*>(out_bank)[base * max_blocks + threadIdx.x] = x;
+    reinterpret_cast<uint4*>(out_h_attn0_bf16)[idx] = attn_norm_vec(x, input_ln_weight, eps, sm);
+    sm121::pdl_launch_dependents<USE_PDL>();
+}
+
+// Reduce one candidate immediately so only its two local accumulators are live.
+__device__ __forceinline__ void attn_score_vec(
+    uint4 v, const float (&coeff)[8], uint32_t r, AttnVecSmem& sm)
+{
+    float dot = 0.0f, sq = 0.0f;
+    #pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        const float f = attn_elem(v, i);
+        dot += f * coeff[i];
+        sq += f * f;
+    }
+    dot = sm121::warp_sum_f32(dot);
+    sq = sm121::warp_sum_f32(sq);
+    if ((threadIdx.x & 31u) == 0u) {
+        sm.cand_dot[r][threadIdx.x >> 5u] = dot;
+        sm.cand_sq[r][threadIdx.x >> 5u] = sq;
+    }
+}
+
+__device__ __forceinline__ void attn_softmax_vec(AttnVecSmem& sm, uint32_t nvb, float eps)
+{
+    const uint32_t lane = threadIdx.x & 31u;
+    float logit = -INFINITY;
+    for (uint32_t r = 0u; r <= nvb; ++r) {
+        const float d = sm121::warp_sum_f32(lane < kAttnVecWarps ? sm.cand_dot[r][lane] : 0.0f);
+        const float s = sm121::warp_sum_f32(lane < kAttnVecWarps ? sm.cand_sq[r][lane] : 0.0f);
+        if (lane == r) logit = d * rsqrtf(s / float(S16_K31_HIDDEN_SIZE) + eps);
+    }
+    // Parallel exponentials, with the same ascending FP32 sum as the generic path.
+    const float e = expf(logit - sm121::warp_max_f32(logit));
+    float sum = 0.0f;
+    for (uint32_t r = 0u; r <= nvb; ++r) sum += __shfl_sync(0xffffffffu, e, r);
+    if (lane <= nvb) sm.alpha[lane] = e * (1.0f / sum);
+}
+
+template <bool USE_PDL>
+__global__
+#ifdef __CUDACC__
+__launch_bounds__(896, 1)
+#endif
+void s16_attn_res_fused_aggregate_7168_kernel(
+    const bf16_t* __restrict__ prev_sublayer_out, bf16_t* __restrict__ inout_running_p,
+    bf16_t* __restrict__ inout_bank, uint32_t nvb, bool write_bank_snapshot_after,
+    const bf16_t* __restrict__ res_norm_weight, const bf16_t* __restrict__ res_proj_weight,
+    const bf16_t* __restrict__ out_ln_weight, bf16_t* __restrict__ out_mixture,
+    bf16_t* __restrict__ out_prefix, bf16_t* __restrict__ out_normed_bf16,
+    uint32_t max_blocks, float eps)
+{
+    __shared__ AttnVecSmem sm;
+    const uint32_t tid = threadIdx.x;
+    const size_t base = static_cast<size_t>(blockIdx.x) * kAttnVecThreads;
+    const size_t idx = base + tid;
+    const size_t bank_idx = base * max_blocks + tid;
+    uint4* const bank = reinterpret_cast<uint4*>(inout_bank);
+    uint4* const running = reinterpret_cast<uint4*>(inout_running_p);
+    sm121::pdl_wait<USE_PDL>();
+
+    // Fold once, keeping the rounded prefix live through the snapshot decision.
+    uint4 p_u4 = running[idx];
+    if (prev_sublayer_out) {
+        const uint4 y = reinterpret_cast<const uint4*>(prev_sublayer_out)[idx];
+        float folded[8];
+        #pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) folded[i] = attn_elem(p_u4, i) + attn_elem(y, i);
+        p_u4 = attn_pack(folded);
+    }
+    const uint4 norm = __ldg(reinterpret_cast<const uint4*>(res_norm_weight) + tid);
+    const uint4 proj = __ldg(reinterpret_cast<const uint4*>(res_proj_weight) + tid);
+    float coeff[8];
+    #pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) coeff[i] = attn_elem(norm, i) * attn_elem(proj, i);
+
+    uint4 b3{}, b4{}, b5{};
+    #pragma unroll
+    for (uint32_t r = 0u; r < kAttnVecBanks; ++r) {
+        if (r < nvb) {
+            const uint4 v = bank[bank_idx + r * kAttnVecThreads];
+            if (r < 3u) sm.sm_bank[r][tid] = v;
+            if (r == 3u) b3 = v;
+            if (r == 4u) b4 = v;
+            if (r == 5u) b5 = v;
+            attn_score_vec(v, coeff, r, sm);
+        }
+    }
+    attn_score_vec(p_u4, coeff, nvb, sm);
+    __syncthreads();
+    if (tid < 32u) attn_softmax_vec(sm, nvb, eps);
+    __syncthreads();
+
+    // Start with p and add bank rows in order. Only rows 6 and 7 need a reload.
+    float mix[8];
+    #pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) mix[i] = sm.alpha[nvb] * attn_elem(p_u4, i);
+    #pragma unroll
+    for (uint32_t r = 0u; r < kAttnVecBanks; ++r) {
+        if (r < nvb) {
+            const uint4 v = r < 3u ? sm.sm_bank[r][tid] :
+                            r == 3u ? b3 : r == 4u ? b4 : r == 5u ? b5 :
+                            __ldg(bank + bank_idx + r * kAttnVecThreads);
+            #pragma unroll
+            for (uint32_t i = 0u; i < 8u; ++i) mix[i] += sm.alpha[r] * attn_elem(v, i);
+        }
+    }
+    const uint4 m_u4 = attn_pack(mix);
+    if (out_prefix) reinterpret_cast<uint4*>(out_prefix)[idx] = p_u4;
+    if (out_mixture) reinterpret_cast<uint4*>(out_mixture)[idx] = m_u4;
+    if (write_bank_snapshot_after && nvb < max_blocks) {
+        bank[bank_idx + nvb * kAttnVecThreads] = p_u4;
+        running[idx] = uint4{};
+    } else {
+        running[idx] = p_u4;
+    }
+    reinterpret_cast<uint4*>(out_normed_bf16)[idx] = attn_norm_vec(m_u4, out_ln_weight, eps, sm.norm);
+    sm121::pdl_launch_dependents<USE_PDL>();
+}
+
 /* ============================================================================
  * 3. Host-Callable CUDA Launch Wrappers
  * ============================================================================ */
+
+template <typename... Ptr>
+static bool attn_aligned_16(Ptr... ptr)
+{
+    return ((reinterpret_cast<uintptr_t>(ptr) | ...) & 15u) == 0u;
+}
 
 cudaError_t launch_attn_res_init_l0(
     const bf16_t* d_x_embed,
@@ -376,7 +592,10 @@ cudaError_t launch_attn_res_init_l0(
 {
     if (num_tokens == 0u || hidden_size == 0u) return cudaSuccess;
     const dim3 grid(num_tokens, 1u, 1u);
-    const dim3 block(kAttnResWarps * sm121::kWarpSize, 1u, 1u);
+    const bool fast = hidden_size == S16_K31_HIDDEN_SIZE && !d_out_h_attn0_fp8 &&
+        max_blocks <= kAttnVecBanks && attn_aligned_16(
+            d_x_embed, d_input_ln_weight, d_out_running_p, d_out_bank, d_out_h_attn0_bf16);
+    const dim3 block(fast ? kAttnVecThreads : kAttnResWarps * sm121::kWarpSize);
 
     if (enable_pdl && num_tokens <= 16u) {
         cudaLaunchConfig_t cfg{};
@@ -389,12 +608,23 @@ cudaError_t launch_attn_res_init_l0(
         attr.val.programmaticStreamSerializationAllowed = 1;
         cfg.attrs            = &attr;
         cfg.numAttrs         = 1u;
+        if (fast) {
+            return cudaLaunchKernelEx(&cfg, s16_attn_res_init_l0_7168_kernel<true>,
+                d_x_embed, d_input_ln_weight, d_out_running_p, d_out_bank,
+                d_out_h_attn0_bf16, max_blocks, eps);
+        }
         return cudaLaunchKernelEx(
             &cfg,
             s16_attn_res_init_l0_kernel<true>,
             d_x_embed, d_input_ln_weight, d_out_running_p, d_out_bank,
             d_out_h_attn0_bf16, d_out_h_attn0_fp8, d_out_h_attn0_sfatom,
             num_tokens, hidden_size, max_blocks, eps);
+    }
+    if (fast) {
+        S16_LAUNCH_KERNEL(s16_attn_res_init_l0_7168_kernel<false>, grid, block, 0u, stream,
+            d_x_embed, d_input_ln_weight, d_out_running_p, d_out_bank,
+            d_out_h_attn0_bf16, max_blocks, eps);
+        return cudaGetLastError();
     }
     S16_LAUNCH_KERNEL(
         s16_attn_res_init_l0_kernel<false>, grid, block, 0u, stream,
@@ -428,7 +658,12 @@ cudaError_t launch_attn_res_fused_aggregate(
 {
     if (num_tokens == 0u || hidden_size == 0u) return cudaSuccess;
     const dim3 grid(num_tokens, 1u, 1u);
-    const dim3 block(kAttnResWarps * sm121::kWarpSize, 1u, 1u);
+    const bool fast = hidden_size == S16_K31_HIDDEN_SIZE && !d_out_normed_fp8 &&
+        max_blocks <= kAttnVecBanks && attn_aligned_16(
+            d_prev_sublayer_out, d_inout_running_p, d_inout_bank, d_res_norm_weight,
+            d_res_proj_weight, d_out_ln_weight, d_out_normed_bf16, d_out_mixture, d_out_prefix);
+    const dim3 block(fast ? kAttnVecThreads : kAttnResWarps * sm121::kWarpSize);
+    const uint32_t nvb = std::min(current_nvb, max_blocks);
 
     if (enable_pdl && num_tokens <= 16u) {
         cudaLaunchConfig_t cfg{};
@@ -441,6 +676,12 @@ cudaError_t launch_attn_res_fused_aggregate(
         attr.val.programmaticStreamSerializationAllowed = 1;
         cfg.attrs            = &attr;
         cfg.numAttrs         = 1u;
+        if (fast) {
+            return cudaLaunchKernelEx(&cfg, s16_attn_res_fused_aggregate_7168_kernel<true>,
+                d_prev_sublayer_out, d_inout_running_p, d_inout_bank, nvb, write_bank_snapshot_after,
+                d_res_norm_weight, d_res_proj_weight, d_out_ln_weight,
+                d_out_mixture, d_out_prefix, d_out_normed_bf16, max_blocks, eps);
+        }
         return cudaLaunchKernelEx(
             &cfg,
             s16_attn_res_fused_aggregate_kernel<true>,
@@ -450,6 +691,13 @@ cudaError_t launch_attn_res_fused_aggregate(
             d_out_mixture, d_out_prefix, d_out_normed_bf16, d_out_normed_fp8,
             d_out_normed_scales_rm, d_out_normed_sfatom,
             num_tokens, hidden_size, max_blocks, eps);
+    }
+    if (fast) {
+        S16_LAUNCH_KERNEL(s16_attn_res_fused_aggregate_7168_kernel<false>, grid, block, 0u, stream,
+            d_prev_sublayer_out, d_inout_running_p, d_inout_bank, nvb, write_bank_snapshot_after,
+            d_res_norm_weight, d_res_proj_weight, d_out_ln_weight,
+            d_out_mixture, d_out_prefix, d_out_normed_bf16, max_blocks, eps);
+        return cudaGetLastError();
     }
     S16_LAUNCH_KERNEL(
         s16_attn_res_fused_aggregate_kernel<false>, grid, block, 0u, stream,

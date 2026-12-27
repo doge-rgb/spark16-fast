@@ -166,14 +166,25 @@ void poll_local_thermal_sensors_c(float& out_vrm_acpitz_c, float& out_gpu_temp_c
         return;
     }
 
-    float best_vrm = -1.0f;
-    float best_gpu = -1.0f;
-    float max_any  = -1.0f;
+    static const bool s_is_founders_240w = []() noexcept {
+        FILE* pf = std::fopen("/sys/devices/virtual/dmi/id/product_name", "r");
+        if (!pf) return false;
+        char prod[128]{};
+        const bool ok = (std::fgets(prod, sizeof(prod), pf) != nullptr);
+        std::fclose(pf);
+        return ok && (std::strstr(prod, "NVIDIA_DGX_Spark") != nullptr);
+    }();
+
+    float best_vrm        = -1.0f;
+    float best_board_vrm  = -1.0f;
+    float best_gpu        = -1.0f;
+    float max_any         = -1.0f;
 
     DIR* dir = ::opendir("/sys/class/thermal");
     if (dir) {
         while (const dirent* ent = ::readdir(dir)) {
             if (std::strncmp(ent->d_name, "thermal_zone", 12) != 0) continue;
+            const long zone_idx = std::strtol(ent->d_name + 12, nullptr, 10);
             char type_path[512]{};
             char temp_path[512]{};
             std::snprintf(type_path, sizeof(type_path), "/sys/class/thermal/%s/type", ent->d_name);
@@ -202,6 +213,9 @@ void poll_local_thermal_sensors_c(float& out_vrm_acpitz_c, float& out_gpu_temp_c
             if (std::strstr(ztype, "acpitz") != nullptr || std::strstr(ztype, "vrm") != nullptr ||
                 std::strstr(ztype, "tj") != nullptr) {
                 if (deg_c > best_vrm) best_vrm = deg_c;
+                if ((zone_idx == 1L || zone_idx == 3L) && deg_c > best_board_vrm) {
+                    best_board_vrm = deg_c;
+                }
             }
             if (std::strstr(ztype, "gpu") != nullptr || std::strstr(ztype, "GPU") != nullptr ||
                 std::strstr(ztype, "soc") != nullptr) {
@@ -209,6 +223,16 @@ void poll_local_thermal_sensors_c(float& out_vrm_acpitz_c, float& out_gpu_temp_c
             }
         }
         ::closedir(dir);
+    }
+
+    if (best_board_vrm > 0.0f && best_vrm > 0.0f) {
+        /* All GB10 boards (Founders NVIDIA_DGX_Spark, GX10, AI TOP ATOM, HP ZGX)
+         * expose board/VRM thermistors on thermal_zone1 & thermal_zone3 (85 C target)
+         * and Cortex-X925 CPU/SoC die thermistors on thermal_zone0 & thermal_zone2
+         * (104.8 C trip). Normalize die headroom (-18 C) alongside board VRM. */
+        (void)s_is_founders_240w;
+        const float die_margin_equiv = std::max(0.0f, best_vrm - 18.0f);
+        best_vrm = std::max(best_board_vrm, die_margin_equiv);
     }
 
     if (best_vrm > 0.0f) s_vrm_c = best_vrm;

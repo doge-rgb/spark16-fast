@@ -34,7 +34,7 @@ MOE_TP_SIZE="1"
 KV_POOL_TOKENS="1049600"
 VRM_PACE_C="81.5"
 GPC_CLOCK_MHZ="2200"
-DENSE_MXFP8="0"
+S16_DENSE_PRECISION="${S16_DENSE_PRECISION:-bf16}"
 ALLOW_REMOTE_BIND="0"
 APPLY_GPC_CAP="0"
 DRY_RUN="0"
@@ -52,11 +52,14 @@ Options:
   --max-slots <1..256>     Concurrent sequence slots C (default: 64, scales to 256)
   --max-tree-nodes <1..32> Tree-DSpark verify node budget W (default: 24)
   --ep-size <8|16>         MoE expert parallelism (default: 16; 8 selects MoE-TP=2)
-  --dense-mxfp8            Opt-in lossy MXFP8 dense projections (default OFF = lossless BF16!)
+  --bf16-dense             Use lossless BF16 dense projections (default)
+  --dense-mxfp8            Opt in to lossy MXFP8 block-32 E4M3+UE8M0 dense projections
   --allow-remote-bind      Bind Rank 0 HTTP to 0.0.0.0 instead of 127.0.0.1
   --apply-gpc-cap          Apply one-shot nvidia-smi -lgc 2200,2200 before preflight
   --dry-run                Validate config & preflight selftest and print launch plan (no SSH)
   -h, --help               Show this help text
+
+Set S16_DENSE_PRECISION to bf16 or mxfp8. The last precision flag overrides the environment.
 EOF
 }
 
@@ -70,7 +73,8 @@ while [[ $# -gt 0 ]]; do
         --max-slots)        MAX_SLOTS="$2"; shift 2 ;;
         --max-tree-nodes)   MAX_TREE_NODES="$2"; shift 2 ;;
         --ep-size)          EP_SIZE="$2"; shift 2 ;;
-        --dense-mxfp8)      DENSE_MXFP8="1"; shift ;;
+        --bf16-dense)       S16_DENSE_PRECISION="bf16"; shift ;;
+        --dense-mxfp8)      S16_DENSE_PRECISION="mxfp8"; shift ;;
         --allow-remote-bind) ALLOW_REMOTE_BIND="1"; HTTP_BIND="0.0.0.0"; shift ;;
         --apply-gpc-cap)    APPLY_GPC_CAP="1"; shift ;;
         --dry-run)          DRY_RUN="1"; shift ;;
@@ -101,9 +105,24 @@ CONF_VRM="$(awk -F= '/^[[:space:]]*vrm_pace_c[[:space:]]*=/ {gsub(/[[:space:]]/,
 [[ -n "${CONF_GPC}" ]] && GPC_CLOCK_MHZ="${CONF_GPC}"
 [[ -n "${CONF_VRM}" ]] && VRM_PACE_C="${CONF_VRM}"
 
-if [[ "${DENSE_MXFP8}" == "1" ]]; then
-    echo "WARNING: --dense-mxfp8 opt-in lossy mode requested; must pass 4/4 DERISKED-v2 quality gate before serving." >&2
-fi
+EXTRA_FLAGS="--vrm-pace-c ${VRM_PACE_C} --gpc-clock-mhz ${GPC_CLOCK_MHZ}"
+case "${S16_DENSE_PRECISION}" in
+    bf16)
+        DENSE_LABEL="BF16 lossless"
+        DENSE_MODE="lossless-bf16"
+        ;;
+    mxfp8)
+        DENSE_LABEL="MXFP8 block-32 E4M3+UE8M0"
+        DENSE_MODE="opt-in-mxfp8"
+        EXTRA_FLAGS="${EXTRA_FLAGS} --dense-mxfp8"
+        echo "WARNING: Lossy MXFP8 must pass the 4/4 DERISKED-v2 quality gate before serving." >&2
+        ;;
+    *)
+        echo "ERROR: S16_DENSE_PRECISION must be bf16 or mxfp8 (got ${S16_DENSE_PRECISION})" >&2
+        exit 2
+        ;;
+esac
+echo "[spark16-fast] Dense precision = ${DENSE_LABEL}"
 
 # Extract sorted rank rows: rank node_name group pos sw_port dr_port sw_ip0 sw_ip1 dr_ip0 dr_ip1 ctrl_port
 RANK_ROWS=()
@@ -131,11 +150,6 @@ else
         done
     fi
     python3 "${SCRIPT_DIR}/fleet_preflight.py" --config "${CONFIG_PATH}"
-fi
-
-EXTRA_FLAGS="--vrm-pace-c ${VRM_PACE_C} --gpc-clock-mhz ${GPC_CLOCK_MHZ}"
-if [[ "${DENSE_MXFP8}" == "1" ]]; then
-    EXTRA_FLAGS="${EXTRA_FLAGS} --dense-mxfp8"
 fi
 
 # Step 2: Launch Worker Ranks 1..15 first (zero HTTP ports), then Rank 0 on 127.0.0.1:8199
@@ -177,7 +191,7 @@ rank0_cmd="ulimit -l unlimited && mkdir -p '${LOG_DIR}' && nohup '${SERVE_BIN}' 
 if [[ "${DRY_RUN}" == "1" ]]; then
     echo "[dry-run] Coordinator Rank 00 (${node0}, group=${grp0}, pos=${pos0}, sw=${sw0}, dr=${dr0}, http=${HTTP_BIND}:${HTTP_PORT}):"
     echo "          ssh ${node0} \"${rank0_cmd}\""
-    echo "[dry-run] Launch plan verified cleanly (16/16 ranks, default precision=$( [[ "${DENSE_MXFP8}" == "1" ]] && echo "opt-in-mxfp8" || echo "lossless-bf16" ))."
+    echo "[dry-run] Launch plan verified cleanly (16/16 ranks, dense precision=${DENSE_MODE})."
 else
     ssh -o BatchMode=yes "${node0}" "${rank0_cmd}"
     echo "spark16-fast launched across 16 nodes. Rank 0 (${node0}) HTTP endpoint: http://${HTTP_BIND}:${HTTP_PORT}"

@@ -4,15 +4,19 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <string>
+#include <tuple>
+#include <type_traits>
 #include <vector>
 
 namespace s16::gpu_engine {
@@ -25,6 +29,97 @@ using cuda_runtime::ElasticOwnerCacheVmmAllocator;
 using cuda_runtime::S16CudaMultiStreamRuntime;
 
 inline constexpr size_t kGpuAlignBytes = 256u;
+constexpr uint32_t kDsaScoreBudget = (16u << 20u) / sizeof(float);
+
+// One page after both staging buffers. Keep the two writers and the
+// per-launch metadata on separate cache lines.
+struct GpuCpuDoorbell {
+    alignas(128) uint64_t gpu_ready_seq;
+    alignas(128) uint64_t cpu_done_seq;
+    alignas(128) uint64_t run_base_seq;
+    uint32_t abort_flag;
+};
+static_assert(sizeof(GpuCpuDoorbell) <= 4096u);
+constexpr uint32_t kDoorbellStride = 1024u;
+
+#ifdef __CUDACC__
+// Only for standalone doorbell kernels. The preceding compute-stream kernel
+// has completed all staging writes before this system-scope release.
+__device__ __forceinline__ void s16_doorbell_publish_ready(GpuCpuDoorbell* db, uint64_t target) {
+    asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(&db->gpu_ready_seq), "l"(target) : "memory");
+}
+
+__device__ __forceinline__ void s16_doorbell_wait_done(const GpuCpuDoorbell* db, uint64_t target) {
+    uint32_t spins = 0u;
+    while (s16_sys_load_acquire_u64(&db->cpu_done_seq) < target) {
+        if (((++spins) & 255u) == 0u && s16_ldcv_u32(&db->abort_flag)) return;
+        if (spins < 512u) {
+            asm volatile("nanosleep.u32 16;");
+        } else {
+            asm volatile("nanosleep.u32 32;");
+        }
+    }
+}
+#endif
+
+__global__ void s16_gpu_doorbell_handoff_kernel(GpuCpuDoorbell* db, uint32_t step_offset) {
+    if (threadIdx.x != 0u || blockIdx.x != 0u || db == nullptr) return;
+#ifdef __CUDACC__
+    const uint64_t target = s16_sys_load_acquire_u64(&db->run_base_seq) + step_offset;
+    s16_doorbell_publish_ready(db, target);
+    s16_doorbell_wait_done(db, target);
+#else
+    (void)step_offset;
+#endif
+}
+
+__global__ void s16_gpu_doorbell_signal_only_kernel(GpuCpuDoorbell* db, uint32_t step_offset) {
+    if (threadIdx.x != 0u || blockIdx.x != 0u || db == nullptr) return;
+#ifdef __CUDACC__
+    const uint64_t base = s16_sys_load_acquire_u64(&db->run_base_seq);
+    const uint64_t target = base + step_offset;
+    s16_doorbell_publish_ready(db, target);
+#else
+    (void)step_offset;
+#endif
+}
+
+__global__ void s16_gpu_doorbell_wait_only_kernel(GpuCpuDoorbell* db, uint32_t step_offset) {
+    if (threadIdx.x != 0u || blockIdx.x != 0u || db == nullptr) return;
+#ifdef __CUDACC__
+    const uint64_t base = s16_sys_load_acquire_u64(&db->run_base_seq);
+    const uint64_t target = base + step_offset;
+    s16_doorbell_wait_done(db, target);
+#else
+    (void)step_offset;
+#endif
+}
+
+enum class ForwardOp : uint8_t { ReduceF32, ReduceBF16, ReduceToBF16, PairGather, OwnerGather, OwnerScatter };
+
+enum class ForwardStage : uint8_t { Embed, Kda, Mla, Ffn, Dspark };
+
+struct ForwardCollective {
+    ForwardOp op;
+    size_t count;  // Elements for reductions, bytes per rank for gathers and scatters.
+    uint32_t mla_ordinal;
+    ForwardStage stage;
+};
+
+struct WholePassGraph {
+    cudaGraphExec_t exec = nullptr;
+    std::vector<ForwardCollective> steps;
+    // Owner MLA nodes may reference split-K scratch owned by the capture
+    // thread. Embedded workers can outlive their startup threads.
+    std::weak_ptr<const int> mla_scratch_owner;
+
+    WholePassGraph() = default;
+    WholePassGraph(const WholePassGraph&) = delete;
+    WholePassGraph& operator=(const WholePassGraph&) = delete;
+    ~WholePassGraph() {
+        if (exec) (void)cudaGraphExecDestroy(exec);
+    }
+};
 
 constexpr size_t align_up_sz(size_t v, size_t a = kGpuAlignBytes) noexcept {
     return ((v + a - 1u) / a) * a;
@@ -58,6 +153,31 @@ struct SlabSubAllocator {
  * 1. Auxiliary `sm_121a` Device Kernels (0-Byte Stack, <= 16 KiB SMEM, 0 Spills)
  * ============================================================================ */
 
+__device__ __forceinline__ bool s16_aligned16(const void* ptr)
+{
+    return (reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u;
+}
+
+__device__ __forceinline__ float4 s16_unpack_bf16x4(uint2 v)
+{
+    return make_float4(bits_to_f32_hd(v.x << 16u), bits_to_f32_hd(v.x & 0xffff0000u),
+                       bits_to_f32_hd(v.y << 16u), bits_to_f32_hd(v.y & 0xffff0000u));
+}
+
+__device__ __forceinline__ uint2 s16_pack_bf16x4(float4 v)
+{
+    // Match the scalar conversion, including ties and quiet NaN payloads.
+    return make_uint2(bf16_t::from_float(v.x).bits | (uint32_t{bf16_t::from_float(v.y).bits} << 16u),
+                      bf16_t::from_float(v.z).bits | (uint32_t{bf16_t::from_float(v.w).bits} << 16u));
+}
+
+// With unaligned buffers the scalar loop covers all elements in grid strides.
+inline uint32_t s16_vec4_blocks(size_t n)
+{
+    const size_t threads = (n & 3u) == 0u ? n / 4u : n;
+    return static_cast<uint32_t>((threads + 255u) / 256u);
+}
+
 /* Converts BF16 -> FP32 or FP32 -> BF16 across N elements */
 __global__ void s16_cast_f32_to_bf16_kernel(
     const float* __restrict__ src,
@@ -66,6 +186,12 @@ __global__ void s16_cast_f32_to_bf16_kernel(
 {
     const size_t idx    = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    if ((n & 3u) == 0u && s16_aligned16(src) && s16_aligned16(dst)) {
+        for (size_t i = idx; i < n / 4u; i += stride) {
+            reinterpret_cast<uint2*>(dst)[i] = s16_pack_bf16x4(reinterpret_cast<const float4*>(src)[i]);
+        }
+        return;
+    }
     for (size_t i = idx; i < n; i += stride) {
         dst[i] = bf16_t::from_float(src[i]);
     }
@@ -78,6 +204,12 @@ __global__ void s16_cast_bf16_to_f32_kernel(
 {
     const size_t idx    = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    if ((n & 3u) == 0u && s16_aligned16(src) && s16_aligned16(dst)) {
+        for (size_t i = idx; i < n / 4u; i += stride) {
+            reinterpret_cast<float4*>(dst)[i] = s16_unpack_bf16x4(reinterpret_cast<const uint2*>(src)[i]);
+        }
+        return;
+    }
     for (size_t i = idx; i < n; i += stride) {
         dst[i] = src[i].to_float();
     }
@@ -304,32 +436,13 @@ __global__ void s16_kda_pack_verify_raw_qkv_kernel(
     dst[2u * proj_dim + c] = v_raw[static_cast<size_t>(r) * proj_dim + c];
 }
 
-/* Row-wise BF16 RMSNorm (supports in-place `x_in == y_out` for `dspark` & `mm_post_norm`) */
-__global__ void s16_rmsnorm_bf16_rows_kernel(
-    const bf16_t* x_in,
-    const bf16_t* __restrict__ weight,
-    bf16_t* y_out,
-    uint32_t num_rows,
-    uint32_t dim,
-    float eps)
+// All three RMSNorm paths use the same 256-thread reduction tree.
+__device__ __forceinline__ float s16_inv_rms_256(float sq, uint32_t dim, float eps)
 {
     __shared__ float sm_wsq[8];
     __shared__ float sm_inv_rms;
-
-    const uint32_t r = blockIdx.x;
-    if (r >= num_rows) return;
-
-    const uint32_t tid     = threadIdx.x; /* 256 threads = 8 warps */
-    const uint32_t warp_id = tid >> 5u;
-    const uint32_t lane    = tid & 31u;
-    const bf16_t* row_in   = x_in + static_cast<size_t>(r) * dim;
-    bf16_t* row_out        = y_out + static_cast<size_t>(r) * dim;
-
-    float sq = 0.0f;
-    for (uint32_t d = tid; d < dim; d += blockDim.x) {
-        const float v = row_in[d].to_float();
-        sq += v * v;
-    }
+    const uint32_t warp_id = threadIdx.x >> 5u;
+    const uint32_t lane    = threadIdx.x & 31u;
     sq = sm121::warp_sum_f32(sq);
     if (lane == 0u) sm_wsq[warp_id] = sq;
     __syncthreads();
@@ -343,10 +456,137 @@ __global__ void s16_rmsnorm_bf16_rows_kernel(
     }
     __syncthreads();
 
-    const float inv = sm_inv_rms;
-    for (uint32_t d = tid; d < dim; d += blockDim.x) {
-        row_out[d] = bf16_t::from_float(row_in[d].to_float() * inv * weight[d].to_float());
+    return sm_inv_rms;
+}
+
+__device__ __forceinline__ float s16_as_f32(float v) { return v; }
+__device__ __forceinline__ float s16_as_f32(bf16_t v) { return v.to_float(); }
+
+__device__ __forceinline__ float s16_accumulate_sq4(float sq, float4 x)
+{
+    sq += x.x * x.x;
+    sq += x.y * x.y;
+    sq += x.z * x.z;
+    sq += x.w * x.w;
+    return sq;
+}
+
+__device__ __forceinline__ uint2 s16_normalize4(float4 x, float inv, uint2 weight)
+{
+    const float4 w = s16_unpack_bf16x4(weight);
+    return s16_pack_bf16x4(make_float4(x.x * inv * w.x, x.y * inv * w.y,
+                                      x.z * inv * w.z, x.w * inv * w.w));
+}
+
+// Normalize a full row or just its local output columns. The vector path
+// accumulates consecutive values per thread in the same order for every row.
+template <typename InT>
+__device__ __forceinline__ void s16_rmsnorm_to_slice(
+    const InT* src, const bf16_t* weight, bf16_t* dst,
+    uint32_t dim, uint32_t offset, uint32_t local_cols, float eps, bool aligned)
+{
+    constexpr bool bf16_input = std::is_same_v<InT, bf16_t>;
+    constexpr uint32_t width = bf16_input ? 8u : 4u;
+    const uint32_t tid = threadIdx.x;
+    float sq = 0.0f;
+    if (aligned && ((dim | offset | local_cols) & (width - 1u)) == 0u) {
+        for (uint32_t i = tid; i < dim / width; i += blockDim.x) {
+            if constexpr (bf16_input) {
+                const uint4 x = reinterpret_cast<const uint4*>(src)[i];
+                sq = s16_accumulate_sq4(sq, s16_unpack_bf16x4(make_uint2(x.x, x.y)));
+                sq = s16_accumulate_sq4(sq, s16_unpack_bf16x4(make_uint2(x.z, x.w)));
+            } else {
+                sq = s16_accumulate_sq4(sq, reinterpret_cast<const float4*>(src)[i]);
+            }
+        }
+        // The block barriers complete all input reads before in-place stores.
+        const float inv = s16_inv_rms_256(sq, dim, eps);
+        for (uint32_t i = tid; i < local_cols / width; i += blockDim.x) {
+            const uint32_t j = offset / width + i;
+            if constexpr (bf16_input) {
+                const uint4 x = reinterpret_cast<const uint4*>(src)[j];
+                const uint4 w = reinterpret_cast<const uint4*>(weight)[j];
+                const uint2 lo = s16_normalize4(
+                    s16_unpack_bf16x4(make_uint2(x.x, x.y)), inv, make_uint2(w.x, w.y));
+                const uint2 hi = s16_normalize4(
+                    s16_unpack_bf16x4(make_uint2(x.z, x.w)), inv, make_uint2(w.z, w.w));
+                reinterpret_cast<uint4*>(dst)[i] = make_uint4(lo.x, lo.y, hi.x, hi.y);
+            } else {
+                const float4 x = reinterpret_cast<const float4*>(src)[j];
+                const uint2 w = reinterpret_cast<const uint2*>(weight)[j];
+                reinterpret_cast<uint2*>(dst)[i] = s16_normalize4(x, inv, w);
+            }
+        }
+        return;
     }
+    for (uint32_t d = tid; d < dim; d += blockDim.x) {
+        const float v = s16_as_f32(src[d]);
+        sq += v * v;
+    }
+    const float inv = s16_inv_rms_256(sq, dim, eps);
+    for (uint32_t c = tid; c < local_cols; c += blockDim.x) {
+        const uint32_t d = offset + c;
+        dst[c] = bf16_t::from_float(s16_as_f32(src[d]) * inv * weight[d].to_float());
+    }
+}
+
+/* Row-wise BF16 RMSNorm (supports in-place `x_in == y_out` for `dspark` & `mm_post_norm`) */
+__global__ void s16_rmsnorm_bf16_rows_kernel(
+    const bf16_t* x_in,
+    const bf16_t* __restrict__ weight,
+    bf16_t* y_out,
+    uint32_t num_rows,
+    uint32_t dim,
+    float eps)
+{
+    const uint32_t r = blockIdx.x;
+    if (r >= num_rows) return;
+    const size_t base = static_cast<size_t>(r) * dim;
+    const bool aligned = s16_aligned16(x_in) && s16_aligned16(weight) && s16_aligned16(y_out);
+    s16_rmsnorm_to_slice(x_in + base, weight, y_out + base, dim, 0u, dim, eps, aligned);
+}
+
+__global__ void s16_transpose_ag16_rmsnorm_bf16_kernel(
+    const bf16_t* __restrict__ gathered,
+    const bf16_t* __restrict__ weight,
+    bf16_t* __restrict__ out,
+    uint32_t rows, uint32_t dim, uint32_t local_cols, float eps)
+{
+    const uint32_t row = blockIdx.x;
+    if (row >= rows) return;
+    // Stage one q_a row (3 KiB for K3.1) during the sum so each coherent
+    // element is read only once. The block reduction synchronizes the row.
+    S16_EXTERN_SHARED_BYTES(storage);
+    auto* values = reinterpret_cast<bf16_t*>(storage);
+    float sq = 0.0f;
+    for (uint32_t d = threadIdx.x; d < dim; d += blockDim.x) {
+        const uint32_t rank = d / local_cols;
+        const size_t idx = (static_cast<size_t>(rank) * rows + row) * local_cols + d % local_cols;
+        const bf16_t x = gathered[idx];
+        values[d] = x;
+        const float v = x.to_float();
+        sq += v * v;
+    }
+    const float inv = s16_inv_rms_256(sq, dim, eps);
+    for (uint32_t d = threadIdx.x; d < dim; d += blockDim.x) {
+        out[static_cast<size_t>(row) * dim + d] =
+            bf16_t::from_float(values[d].to_float() * inv * weight[d].to_float());
+    }
+}
+
+template <typename InT>
+__global__ void s16_moe_rmsnorm3584_to_local_slice_kernel(
+    const InT* __restrict__ reduced,
+    const bf16_t* __restrict__ weight,
+    bf16_t* __restrict__ out,
+    uint32_t rows, uint32_t dim, uint32_t offset, uint32_t local_cols, float eps)
+{
+    const uint32_t row = blockIdx.x;
+    if (row >= rows) return;
+    const InT* src = reduced + static_cast<size_t>(row) * dim;
+    bf16_t* dst = out + static_cast<size_t>(row) * local_cols;
+    const bool aligned = s16_aligned16(reduced) && s16_aligned16(weight) && s16_aligned16(out);
+    s16_rmsnorm_to_slice(src, weight, dst, dim, offset, local_cols, eps, aligned);
 }
 
 /* Builds exact causal / tree-ancestor physical KV slot list `[num_rows, index_topk]` when
@@ -534,6 +774,17 @@ __global__ void s16_situ_and_mul_bf16_kernel(
         bf16_t::from_float(sm121::situ_f32(g, u, beta, linear_beta));
 }
 
+// nvcc -arch=sm_121a also emits generic compute_121 PTX. Only the
+// architecture-specific image supports the packed UE8M0 conversion.
+__device__ __forceinline__ void s16_quantize_moe_block32(float v, uint8_t& q, uint8_t& scale) {
+#if defined(__CUDA_ARCH__) && !defined(__CUDA_ARCH_FEAT_SM121_ALL)
+    scale = ue8m0_t::from_amax_for_e4m3(sm121::warp_amax_f32(v)).bits;
+    q = scale == 0xffu ? 0x7fu : sm121::f32_to_e4m3_rn_sat_ptx(v * sm121::ue8m0_inv_scale_f32(scale));
+#else
+    sm121::warp_quantize_block32_mxfp8(v, q, scale);
+#endif
+}
+
 /* Block-32 dynamic MXFP8 quantizer (`BF16 [M, K]` -> `fp8_e4m3_t [M, K]` + `ue8m0_t [M, K/32]`) */
 __global__ void s16_quantize_bf16_to_mxfp8_rm_kernel(
     const bf16_t* __restrict__ x_bf16,
@@ -551,7 +802,7 @@ __global__ void s16_quantize_bf16_to_mxfp8_rm_kernel(
     const size_t elem_off = static_cast<size_t>(r) * K + kb * 32u + ln;
     const float val       = x_bf16[elem_off].to_float();
     uint8_t q_bits = 0u, sc_bits = 0x7Fu;
-    sm121::warp_quantize_block32_mxfp8(val, q_bits, sc_bits);
+    s16_quantize_moe_block32(val, q_bits, sc_bits);
     out_fp8[elem_off] = sm121::dev_fp8_from_bits(q_bits);
     if (ln == 0u) {
         out_scales_rm[static_cast<size_t>(r) * total_kb + kb] = sm121::dev_ue8m0_from_bits(sc_bits);
@@ -560,7 +811,8 @@ __global__ void s16_quantize_bf16_to_mxfp8_rm_kernel(
 
 // The local down projection ends on a block32 boundary. Keep the BF16
 // rounding performed by the ordinary split before computing MXFP8 scales.
-// Every warp belongs entirely to the down projection or the FP32 router.
+// A null router_logits appends this rank's FP32 gate shard to the payload.
+// The scale plane can end at any byte (231 bytes per row on K3.1).
 __global__ void s16_split_moe_quantize_local_kernel(
     const float* __restrict__ projected,
     uint8_t* __restrict__ payload,
@@ -573,35 +825,57 @@ __global__ void s16_split_moe_quantize_local_kernel(
     if (row >= rows || col >= width) return;
     const float value = projected[static_cast<size_t>(row) * width + col];
     if (col >= local_cols) {
-        router_logits[static_cast<size_t>(row) * experts + col - local_cols] = value;
+        const size_t idx = static_cast<size_t>(row) * experts + col - local_cols;
+        if (router_logits) {
+            router_logits[idx] = value;
+        } else {
+            const size_t elems = static_cast<size_t>(rows) * local_cols;
+            uint8_t* dst = payload + elems + (elems >> 5u) + idx * sizeof(float);
+            const uint32_t bits = f32_to_bits_hd(value);
+            #pragma unroll
+            for (uint32_t b = 0; b < sizeof(float); ++b) dst[b] = static_cast<uint8_t>(bits >> (8u * b));
+        }
         return;
     }
     uint8_t q = 0u, scale = 0u;
-    sm121::warp_quantize_block32_mxfp8(bf16_t::from_float(value).to_float(), q, scale);
+    s16_quantize_moe_block32(bf16_t::from_float(value).to_float(), q, scale);
     const size_t idx = static_cast<size_t>(row) * local_cols + col;
     payload[idx] = q;
     if ((col & 31u) == 0u) payload[static_cast<size_t>(rows) * local_cols + (idx >> 5u)] = scale;
 }
 
-// Each rank contributes two contiguous row-major planes, E4M3 followed by
-// UE8M0. Odd row counts can leave the next rank's payload byte-aligned only.
+// Each rank contributes E4M3, UE8M0 and optionally exact FP32 router logits.
+// Transpose all planes directly to their respective row-major consumers.
 __global__ void s16_transpose_ag16_mxfp8_kernel(
     const uint8_t* __restrict__ gathered,
     fp8_e4m3_t* __restrict__ out_fp8,
     ue8m0_t* __restrict__ out_scales,
-    uint32_t rows, uint32_t local_cols, uint32_t world)
+    float* __restrict__ router_logits,
+    uint32_t rows, uint32_t local_cols, uint32_t local_experts, uint32_t world)
 {
     const uint32_t row = blockIdx.y;
     const uint32_t rank = blockIdx.z;
     const uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (row >= rows || col >= local_cols) return;
+    if (row >= rows || (col >= local_cols && col >= local_experts)) return;
     const size_t elems = static_cast<size_t>(rows) * local_cols;
-    const uint8_t* payload = gathered + rank * (elems + (elems >> 5u));
-    const size_t src = static_cast<size_t>(row) * local_cols + col;
-    const size_t dst = (static_cast<size_t>(row) * world + rank) * local_cols + col;
-    out_fp8[dst] = sm121::dev_fp8_from_bits(payload[src]);
-    if ((col & 31u) == 0u) {
-        out_scales[dst >> 5u] = sm121::dev_ue8m0_from_bits(payload[elems + (src >> 5u)]);
+    const size_t fp8_bytes = elems + (elems >> 5u);
+    const uint8_t* payload = gathered + rank * (fp8_bytes + static_cast<size_t>(rows) * local_experts * sizeof(float));
+    const size_t dst_shard = static_cast<size_t>(row) * world + rank;
+    if (col < local_cols) {
+        const size_t src = static_cast<size_t>(row) * local_cols + col;
+        const size_t dst = dst_shard * local_cols + col;
+        out_fp8[dst] = sm121::dev_fp8_from_bits(payload[src]);
+        if ((col & 31u) == 0u) {
+            out_scales[dst >> 5u] = sm121::dev_ue8m0_from_bits(payload[elems + (src >> 5u)]);
+        }
+    }
+    if (col < local_experts) {
+        const size_t src = static_cast<size_t>(row) * local_experts + col;
+        const uint8_t* bytes = payload + fp8_bytes + src * sizeof(float);
+        uint32_t bits = 0u;
+        #pragma unroll
+        for (uint32_t b = 0; b < sizeof(float); ++b) bits |= static_cast<uint32_t>(bytes[b]) << (8u * b);
+        router_logits[dst_shard * local_experts + col] = bits_to_f32_hd(bits);
     }
 }
 
@@ -627,6 +901,25 @@ __global__ void s16_sum_ffn_partials_kernel(float* routed, const float* shared, 
     if (i >= n) return;
     const float sum = routed[i] + shared[i];
     routed[i] = sum;
+}
+
+__global__ void s16_sum_ffn_partials_to_bf16_kernel(
+    const float* __restrict__ routed, const float* __restrict__ shared,
+    bf16_t* __restrict__ out, size_t n)
+{
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if ((n & 3u) == 0u && s16_aligned16(routed) && s16_aligned16(shared) && s16_aligned16(out)) {
+        if (idx >= n / 4u) return;
+        const float4 a = reinterpret_cast<const float4*>(routed)[idx];
+        const float4 b = reinterpret_cast<const float4*>(shared)[idx];
+        reinterpret_cast<uint2*>(out)[idx] =
+            s16_pack_bf16x4(make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w));
+        return;
+    }
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t i = idx; i < n; i += stride) {
+        out[i] = bf16_t::from_float(routed[i] + shared[i]);
+    }
 }
 
 /* Transposes planar DSpark taps `[num_taps, M, H]` -> `[M, num_taps * H]` */
@@ -1130,15 +1423,16 @@ __global__ void s16_kda_snapshot_restore_kernel(
 }
 
 /* MoonViT3d & PatchMergerMLPV2 GPU helper kernels (residual add & exact erf/tanh GELU) */
-__global__ void s16_add_f32_into_bf16_kernel(
+template <typename InT>
+__global__ void s16_add_into_bf16_kernel(
     bf16_t* __restrict__ inout_bf16,
-    const float* __restrict__ delta_f32,
+    const InT* __restrict__ delta,
     size_t n)
 {
     const size_t idx    = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
     for (size_t i = idx; i < n; i += stride) {
-        inout_bf16[i] = bf16_t::from_float(inout_bf16[i].to_float() + delta_f32[i]);
+        inout_bf16[i] = bf16_t::from_float(inout_bf16[i].to_float() + s16_as_f32(delta[i]));
     }
 }
 
@@ -1228,12 +1522,26 @@ __global__ void s16_dspark_swiglu_bf16_kernel(
         bf16_t::from_float((g / (1.0f + expf(-g))) * u);
 }
 
-struct alignas(16) DsparkInlineTop2Pkt {
+struct alignas(8) DsparkInlineTop2Pkt {
     int32_t id0;
     float   val0;
     int32_t id1;
     float   val1;
+    float   local_exp_sum;
+    float   conf;
 };
+static_assert(sizeof(DsparkInlineTop2Pkt) == 24u);
+
+// The host replaces these aligned pairs between doorbells in one graph.
+static_assert(sizeof(DsparkTransition) == sizeof(uint64_t) && offsetof(DsparkTransition, previous) == 4u);
+__device__ __forceinline__ DsparkTransition s16_dspark_load_transition(const DsparkTransition* ptr) {
+#ifdef __CUDACC__
+    const uint64_t bits = s16_sys_load_acquire_u64(reinterpret_cast<const uint64_t*>(ptr));
+    return {static_cast<uint32_t>(bits), static_cast<int32_t>(bits >> 32u)};
+#else
+    return *ptr;
+#endif
+}
 
 __global__ void s16_dspark_local_markov_top2_and_conf_kernel(
     const DsparkTransition* active,
@@ -1244,20 +1552,19 @@ __global__ void s16_dspark_local_markov_top2_and_conf_kernel(
     const bf16_t* __restrict__ conf_bias,      /* [1] */
     float* __restrict__ out_combined_logits,   /* [V_local] */
     DsparkInlineTop2Pkt* __restrict__ out_top2,/* [1] */
-    float* __restrict__ out_conf,              /* [1] */
     uint32_t V_local,
     uint32_t vocab_offset,
     uint32_t H,
     uint32_t MR)
 {
     const uint32_t t = blockIdx.x;
-    const size_t row = active[t].row;
+    const size_t row = s16_dspark_load_transition(active + t).row;
     base_logits_row += row * V_local;
     h_draft_row += row * H;
     mvec_f32 += static_cast<size_t>(t) * MR;
     out_combined_logits += static_cast<size_t>(t) * V_local;
     out_top2 += t;
-    if (out_conf) out_conf += t;
+    __shared__ float   sm_local_max;
     __shared__ float   sm_mvec[S16_DSPARK_MARKOV_RANK];
     __shared__ float   sm_wsum[8];
     __shared__ int32_t sm_id0[8];
@@ -1286,11 +1593,12 @@ __global__ void s16_dspark_local_markov_top2_and_conf_kernel(
     if (lane == 0u) sm_wsum[warp_id] = c_acc;
     __syncthreads();
 
-    if (tid == 0u && out_conf != nullptr) {
+    float conf = 0.0f;
+    if (tid == 0u) {
         float tot = 0.0f;
         for (uint32_t w = 0u; w < 8u; ++w) tot += sm_wsum[w];
         const float b = (conf_bias != nullptr) ? conf_bias[0].to_float() : 0.0f;
-        *out_conf = 1.0f / (1.0f + expf(-(tot + b)));
+        conf = 1.0f / (1.0f + expf(-(tot + b)));
     }
 
     /* 2. Add Markov transition & extract local Top-2 `(id0, val0, id1, val1)` */
@@ -1326,33 +1634,23 @@ __global__ void s16_dspark_local_markov_top2_and_conf_kernel(
     }
     __syncthreads();
 
-    if (tid == 0u && out_top2 != nullptr) {
+    if (tid == 0u) {
         id0 = 0; id1 = 0; v0 = -INFINITY; v1 = -INFINITY;
         for (uint32_t w = 0u; w < 8u; ++w) {
             if (sm_v0[w] > -INFINITY) push(sm_id0[w], sm_v0[w]);
             if (sm_v1[w] > -INFINITY) push(sm_id1[w], sm_v1[w]);
         }
-        *out_top2 = DsparkInlineTop2Pkt{id0, v0, id1, v1};
+        sm_local_max = v0;
     }
-}
+    __syncthreads();
 
-__global__ void s16_dspark_local_exp_sum_kernel(
-    const float* __restrict__ combined_logits,
-    const float* maxima,
-    float* __restrict__ out_exp_sum,
-    uint32_t V_local)
-{
-    const float global_max_val = maxima[blockIdx.x];
-    combined_logits += static_cast<size_t>(blockIdx.x) * V_local;
-    out_exp_sum += blockIdx.x;
-    __shared__ float sm_wsum[8];
-    const uint32_t tid     = threadIdx.x;
-    const uint32_t warp_id = tid >> 5u;
-    const uint32_t lane    = tid & 31u;
-
+    // Normalize within the shard while its combined logits are still hot.
+    // The host rescales each shard's sum once the global maximum is known.
     float s = 0.0f;
-    for (uint32_t v = tid; v < V_local; v += blockDim.x) {
-        s += expf(combined_logits[v] - global_max_val);
+    if (std::isfinite(sm_local_max)) {
+        for (uint32_t v = tid; v < V_local; v += blockDim.x) {
+            s += expf(out_combined_logits[v] - sm_local_max);
+        }
     }
     s = sm121::warp_sum_f32(s);
     if (lane == 0u) sm_wsum[warp_id] = s;
@@ -1360,29 +1658,31 @@ __global__ void s16_dspark_local_exp_sum_kernel(
     if (tid == 0u) {
         float tot = 0.0f;
         for (uint32_t w = 0u; w < 8u; ++w) tot += sm_wsum[w];
-        *out_exp_sum = tot;
+        *out_top2 = DsparkInlineTop2Pkt{id0, v0, id1, v1, tot, conf};
     }
 }
 
-__global__ void s16_dspark_lookup_markov_w1_shard_kernel(
-    const bf16_t* __restrict__ markov_w1_vocab, /* [V_local, MR] */
+__global__ void s16_dspark_lookup_markov_w1_kernel(
+    const bf16_t* __restrict__ markov_w1_vocab,
     const DsparkTransition* active,
-    float* __restrict__ out_mvec_f32,           /* [MR] */
+    float* __restrict__ out_mvec_f32,
+    bf16_t* __restrict__ out_mvec_bf16,
     uint32_t vocab_offset,
     uint32_t V_local,
     uint32_t MR)
 {
     const uint32_t m = blockIdx.x * blockDim.x + threadIdx.x;
     if (m >= MR) return;
-    const int32_t prev_tok = active[blockIdx.y].previous;
-    out_mvec_f32 += static_cast<size_t>(blockIdx.y) * MR;
+    const int32_t prev_tok = s16_dspark_load_transition(active + blockIdx.y).previous;
+    const size_t dst = static_cast<size_t>(blockIdx.y) * MR + m;
+    bf16_t value{0};
     if (prev_tok >= static_cast<int32_t>(vocab_offset) &&
         prev_tok < static_cast<int32_t>(vocab_offset + V_local)) {
         const size_t lv = static_cast<size_t>(prev_tok - static_cast<int32_t>(vocab_offset));
-        out_mvec_f32[m] = markov_w1_vocab[lv * MR + m].to_float();
-    } else {
-        out_mvec_f32[m] = 0.0f;
+        value = markov_w1_vocab[lv * MR + m];
     }
+    out_mvec_f32[dst] = value.to_float();
+    if (out_mvec_bf16) out_mvec_bf16[dst] = value;
 }
 
 /* ============================================================================
@@ -1426,6 +1726,14 @@ bool gpu_pack_slab_sync(void* user_ctx) {
     return rt::device_sync() == cudaSuccess;
 }
 
+struct Mxfp8Mat {
+    const fp8_e4m3_t* fp8 = nullptr;
+    const ue8m0_t*    sc  = nullptr;
+
+    static constexpr size_t scale_stride(uint32_t k) noexcept { return align_up_sz(k >> 5u, 4u); }
+    explicit operator bool() const noexcept { return fp8 && sc; }
+};
+
 struct GpuLayerWeightPtrs {
     const bf16_t* d_input_ln      = nullptr;
     const bf16_t* d_post_attn_ln  = nullptr;
@@ -1436,6 +1744,7 @@ struct GpuLayerWeightPtrs {
 
     const bf16_t* d_attn_g_proj   = nullptr;
     const bf16_t* d_attn_o_proj   = nullptr;
+    Mxfp8Mat      mx_attn_g, mx_attn_o;
 
     /* KDA */
     const bf16_t* d_kda_q_proj    = nullptr;
@@ -1452,9 +1761,12 @@ struct GpuLayerWeightPtrs {
     const float*  d_kda_o_norm    = nullptr;
     bool          kda_fa_replicated = false;
     bool          kda_in_fused_6  = false; /* [q; k; v; g; b; f_a] contiguous in slab */
+    Mxfp8Mat      mx_kda_q, mx_kda_k, mx_kda_v, mx_kda_b, mx_kda_fa, mx_kda_fb;
 
     /* Sparse-MLA + Strict-NoPE DSA */
     const bf16_t* d_mla_q_a_proj  = nullptr;
+    const bf16_t* d_mla_q_a_proj_repl = nullptr;
+    bool          mla_qa_replicated = false;
     const bf16_t* d_mla_q_a_ln    = nullptr;
     const bf16_t* d_mla_q_b_proj  = nullptr;
     const bf16_t* d_mla_kv_a_proj = nullptr;
@@ -1469,15 +1781,19 @@ struct GpuLayerWeightPtrs {
     const float*  d_dsa_k_beta    = nullptr;
     bool          mla_front_fused = false;   /* [q_a; wk; wp_all; g; kv_a] contiguous */
     bool          mla_qb_wqb_fused= false;   /* [q_b; wq_b] contiguous */
+    Mxfp8Mat      mx_mla_qa, mx_mla_front, mx_mla_qb, mx_mla_kva;
+    Mxfp8Mat      mx_dsa_wk, mx_dsa_w_proj, mx_dsa_wqb;
 
     /* Layer 0 Dense SiTU MLP */
     const bf16_t* d_dense_gate    = nullptr;
     const bf16_t* d_dense_up      = nullptr;
     const bf16_t* d_dense_down    = nullptr;
     bool          dense_gu_fused  = false;
+    Mxfp8Mat      mx_dense_gate, mx_dense_up, mx_dense_down;
 
     /* Layers 1..92 Latent MXFP4 MoE */
     const bf16_t*          d_moe_gate_w       = nullptr;
+    const bf16_t*          d_moe_down_gate_shard = nullptr;
     const float*           d_moe_corr_bias    = nullptr;
     const bf16_t*          d_moe_routed_down  = nullptr;
     const bf16_t*          d_moe_routed_norm  = nullptr;
@@ -1487,6 +1803,7 @@ struct GpuLayerWeightPtrs {
     const bf16_t*          d_moe_sh_down      = nullptr;
     bool                   moe_down_gate_fused= false;
     bool                   moe_sh_gu_fused    = false;
+    Mxfp8Mat               mx_moe_sh_gate, mx_moe_sh_up, mx_moe_sh_down, mx_moe_routed_up;
 
     uint32_t               local_expert_begin = 0u;
     uint32_t               local_expert_count = 0u;
@@ -1510,6 +1827,8 @@ struct GpuDsparkLayerPtrs {
     const bf16_t* d_down_proj    = nullptr;
     bool          qkv_fused      = false;
     bool          gu_fused       = false;
+    Mxfp8Mat      mx_q, mx_k, mx_v, mx_o;
+    Mxfp8Mat      mx_gate, mx_up, mx_down;
 };
 
 struct GpuDsparkPtrs {
@@ -1518,10 +1837,12 @@ struct GpuDsparkPtrs {
     const bf16_t*                  d_hid_norm  = nullptr;
     std::vector<GpuDsparkLayerPtrs> layers;
     const bf16_t*                  d_final_norm= nullptr;
-    const bf16_t*                  d_markov_w1 = nullptr; /* [V_loc, MR] */
+    bool                           markov_w1_replicated = false;
+    const bf16_t*                  d_markov_w1 = nullptr; /* [V or V_loc, MR] */
     const bf16_t*                  d_markov_w2 = nullptr; /* [V_loc, MR] */
     const bf16_t*                  d_conf_w    = nullptr; /* [H + MR] */
     const bf16_t*                  d_conf_b    = nullptr; /* [1] */
+    Mxfp8Mat                       mx_fc, mx_markov_w2, mx_lm_head;
 };
 
 struct GpuVisionBlockPtrs {
@@ -1565,13 +1886,16 @@ struct GpuRunnerHandle {
     uint64_t                      uma_floor      = S16_GB10_UMA_SAFE_FLOOR_BYTES;
     uint64_t                      pack_digest    = 0ULL;
     bool                          use_cuda_graphs= true;
+    bool                          dense_mxfp8_active = false;
 
     S16CudaMultiStreamRuntime     streams;
 
     /* Weight slabs (`cuMemCreate(DEVICE)` / `cudaMalloc`, full 24 MiB L2 speed!) */
     DeviceWeightSlabAllocator     main_weight_slab;
     DeviceWeightSlabAllocator     dspark_weight_slab;
+    DeviceWeightSlabAllocator     dspark_lm_mxfp8_slab;
     DeviceWeightSlabAllocator     aux_weight_slab;
+    DeviceWeightSlabAllocator     mla_qa_repl_slab;
     GpuPackAllocCtx               main_alloc_ctx{};
     GpuPackAllocCtx               dspark_alloc_ctx{};
     pack::PackVmmLoader           main_pack_loader;
@@ -1699,7 +2023,6 @@ struct GpuRunnerHandle {
     float*                        d_kda_attn_f32      = nullptr;
     bf16_t*                       d_attn_gated_bf16   = nullptr;
 
-    bf16_t*                       d_cq_raw            = nullptr; /* [M, R_q] */
     bf16_t*                       d_cq_norm           = nullptr; /* [M, R_q] */
     bf16_t*                       d_mla_qb            = nullptr; /* [M, H_loc * D_qk] */
     bf16_t*                       d_mla_kva           = nullptr; /* [M, R_kv + D_pe] */
@@ -1750,13 +2073,20 @@ struct GpuRunnerHandle {
     uint8_t*                      h_coll_tx           = nullptr;
     uint8_t*                      h_coll_rx           = nullptr;
     size_t                        coll_half_bytes     = 0u;
+    GpuCpuDoorbell*               d_doorbell          = nullptr;
+    bool                          use_whole_graph     = true;
+    std::map<std::tuple<uint32_t, uint32_t, uint32_t>, WholePassGraph> whole_graphs;
+    std::map<std::pair<uint32_t, uint32_t>, WholePassGraph> dspark_whole_graphs;
+    std::map<uint32_t, WholePassGraph> dspark_markov_graphs;
+    using MarkovRows = std::array<uint32_t, S16_DSPARK_BLOCK_SIZE>;
+    std::map<std::tuple<uint32_t, uint32_t, MarkovRows>, WholePassGraph> dspark_markov_chain_graphs;
 
     uint32_t                      last_forward_rows   = 0u;
     float                         last_gpu_compute_us = 0.0f;
     float                         last_rdma_coll_us   = 0.0f;
 
     bool ensure_kv_pages_mapped(uint32_t highest_pid);
-    bool ensure_activation_workspace(uint32_t needed_rows);
+    bool ensure_activation_workspace(uint32_t needed_rows, size_t reserve_bytes = 0u);
     bool ensure_dsa_score_scratch(uint32_t score_count);
     bool upload_seeded_synthetic_weights(uint64_t seed, std::string* out_err);
     bool bind_loaded_pack_weights(std::string* out_err);
@@ -1794,7 +2124,8 @@ bool GpuRunnerHandle::ensure_kv_pages_mapped(uint32_t highest_pid) {
 
 bool GpuRunnerHandle::ensure_dsa_score_scratch(uint32_t score_count) {
     if (score_count <= dsa_score_cap_elems) return true;
-    const uint32_t new_cap = ((score_count + 65535u) / 65536u) * 65536u;
+    // All visibility buckets captured by whole-pass graphs share this address.
+    const uint32_t new_cap = std::max(kDsaScoreBudget, score_count);
     if (!dsa_score_slab.allocate(static_cast<size_t>(new_cap) * sizeof(float), device_ordinal, uma_floor)) {
         return false;
     }
@@ -1802,12 +2133,19 @@ bool GpuRunnerHandle::ensure_dsa_score_scratch(uint32_t score_count) {
     return true;
 }
 
-bool GpuRunnerHandle::ensure_activation_workspace(uint32_t needed_rows) {
+bool GpuRunnerHandle::ensure_activation_workspace(uint32_t needed_rows, size_t reserve_bytes) {
+    // A failed CUDA drain leaves the abort sentinel set. In that state the
+    // old graph may still reference both workspaces, so neither can be reused.
+    if (d_doorbell && __atomic_load_n(&d_doorbell->cpu_done_seq, __ATOMIC_ACQUIRE) == UINT64_MAX) return false;
     if (needed_rows <= act_cap_rows && act_slab.data() != nullptr && coll_numa_slab.base_ptr() != nullptr) {
         return true;
     }
 
     /* Invalidate any captured CUDA graphs since workspace base pointers are reallocating */
+    whole_graphs.clear();
+    dspark_whole_graphs.clear();
+    dspark_markov_graphs.clear();
+    dspark_markov_chain_graphs.clear();
     streams.invalidate_all_graphs();
 
     const uint32_t M          = std::max<uint32_t>(needed_rows, 64u);
@@ -1882,7 +2220,6 @@ bool GpuRunnerHandle::ensure_activation_workspace(uint32_t needed_rows) {
         d_kda_attn_f32       = sub.alloc<float>(static_cast<size_t>(M) * P_kda_loc);
         d_attn_gated_bf16    = sub.alloc<bf16_t>(static_cast<size_t>(M) * P_attn_max);
 
-        d_cq_raw             = sub.alloc<bf16_t>(static_cast<size_t>(M) * Rq);
         d_cq_norm            = sub.alloc<bf16_t>(static_cast<size_t>(M) * Rq);
         d_mla_qb             = sub.alloc<bf16_t>(static_cast<size_t>(M) * H_mla_loc * D_qk);
         d_mla_kva            = sub.alloc<bf16_t>(static_cast<size_t>(M) * Kva_dim);
@@ -1928,15 +2265,6 @@ bool GpuRunnerHandle::ensure_activation_workspace(uint32_t needed_rows) {
         d_verify_gram_any    = sub.alloc<uint8_t>(32u);
     };
 
-    SlabSubAllocator dry_sub;
-    layout_pass(dry_sub);
-    if (!act_slab.allocate(dry_sub.cursor, device_ordinal, uma_floor)) {
-        return false;
-    }
-    SlabSubAllocator real_sub;
-    real_sub.reset(act_slab.data(), act_slab.size());
-    layout_pass(real_sub);
-
     /* Coherent HOST_NUMA collective staging (covers `[2 * M * H]` FP32, `8 * [M, H_loc, 576]` FP32,
      * and full-vocab `[M, V]` FP32 AllGather when probes are active) */
     size_t need_half = static_cast<size_t>(M) * 2u * H * sizeof(float);
@@ -1950,13 +2278,29 @@ bool GpuRunnerHandle::ensure_activation_workspace(uint32_t needed_rows) {
     }
     need_half = align_up_sz(std::max<size_t>(need_half, 4ULL << 20), 4096u);
 
+    const size_t coherent_bytes = 2u * need_half + 4096u;
+    SlabSubAllocator dry_sub;
+    layout_pass(dry_sub);
+    if (reserve_bytes && !cuda_runtime::verify_uma_allocation_headroom(
+            dry_sub.cursor + coherent_bytes + reserve_bytes, uma_floor)) return false;
+    if (!act_slab.allocate(dry_sub.cursor, device_ordinal, uma_floor)) return false;
+    SlabSubAllocator real_sub;
+    real_sub.reset(act_slab.data(), act_slab.size());
+    layout_pass(real_sub);
+
     if (need_half > coll_half_bytes || coll_numa_slab.base_ptr() == nullptr) {
-        if (!coll_numa_slab.allocate_raw_coherent(2u * need_half, device_ordinal, 0)) {
+        d_doorbell = nullptr;
+        // Check the replacement against the configured floor after releasing
+        // the old staging area. The allocator itself guards the default floor.
+        coll_numa_slab.release();
+        if (!cuda_runtime::verify_uma_allocation_headroom(coherent_bytes, uma_floor) ||
+            !coll_numa_slab.allocate_raw_coherent(coherent_bytes, device_ordinal, 0)) {
             return false;
         }
         coll_half_bytes = need_half;
         h_coll_tx       = static_cast<uint8_t*>(coll_numa_slab.base_ptr());
         h_coll_rx       = h_coll_tx + coll_half_bytes;
+        d_doorbell      = new (h_coll_rx + coll_half_bytes) GpuCpuDoorbell{};
     }
 
     act_cap_rows = M;
@@ -2259,6 +2603,9 @@ bool GpuRunnerHandle::bind_loaded_pack_weights(std::string* out_err) {
     const uint32_t H_lat      = cfg.routed_expert_hidden_size;
     const uint32_t kb_13      = H_lat / 32u;
     const uint32_t kb_2       = I_exp_loc / 32u;
+    const uint32_t gate_rows = W == 16u && cfg.num_experts % W == 0u ? cfg.num_experts / W : 0u;
+    const size_t gate_shard_elems = static_cast<size_t>(gate_rows) * H;
+    const size_t down_elems = static_cast<size_t>(H_lat / W) * H;
 
     auto req_bf16 = [&](const pack::PackVmmLoader& ld, const std::string& nm, size_t elems) -> const bf16_t* {
         const S16TensorEntry* e = ld.find_entry(nm);
@@ -2278,9 +2625,10 @@ bool GpuRunnerHandle::bind_loaded_pack_weights(std::string* out_err) {
         return false;
     }
 
-    /* First pass: compute exact auxiliary device slab bytes needed:
+    /* First pass: compute auxiliary device slab bytes in binding order:
      *   - CertifiedLmHead 4-bit pack (~37.3 MiB on K3.1 Pro)
      *   - De-interleaved MLA w_kc & w_vc (~36.0 MiB across 24 MLA layers on K3.1 Pro)
+     *   - Contiguous local down and router weights (~352 MiB across 92 MoE layers)
      *   - Optional BF16->F32 norm vectors & non-contiguous expert repacking (0 B for part16!) */
     const size_t w13_pk_stride = static_cast<size_t>(2u * I_exp_loc) * (H_lat / 2u);
     const size_t w13_sf_stride = SfAtom32x4::swizzled_size_bytes(2u * I_exp_loc, kb_13);
@@ -2297,17 +2645,32 @@ bool GpuRunnerHandle::bind_loaded_pack_weights(std::string* out_err) {
 
     for (uint32_t l = 0u; l < cfg.num_hidden_layers; ++l) {
         const int32_t L = static_cast<int32_t>(l);
+        // Mirror each aligned allocation made by bind_f32_or_convert. The
+        // original pack storage is used directly for native FP32 tensors.
+        auto reserve_conversion = [&](s16_k31_tensor_pattern_t pattern, size_t elems) {
+            const auto* e = main_pack_loader.find_entry(pack::k31_tensor_name(pattern, L));
+            if (e && e->dtype == S16_DTYPE_BF16) aux_dry.alloc<float>(elems);
+        };
         if (cfg.is_kda_layer(l)) {
-            /* Reserve small F32 conversion slots in case an external .s16p stored BF16 norms/biases */
-            aux_dry.alloc<float>(cfg.kda_head_dim + (cfg.kda_num_heads / W) * cfg.kda_head_dim + (cfg.kda_num_heads / W));
+            const uint32_t H_loc = cfg.kda_num_heads / W;
+            const size_t P_loc = static_cast<size_t>(H_loc) * cfg.kda_head_dim;
+            const size_t conv_elems = P_loc * cfg.kda_short_conv_kernel;
+            reserve_conversion(S16_PAT_KDA_Q_CONV1D, conv_elems);
+            reserve_conversion(S16_PAT_KDA_K_CONV1D, conv_elems);
+            reserve_conversion(S16_PAT_KDA_V_CONV1D, conv_elems);
+            reserve_conversion(S16_PAT_KDA_A_LOG, H_loc);
+            reserve_conversion(S16_PAT_KDA_DT_BIAS, P_loc);
+            reserve_conversion(S16_PAT_KDA_O_NORM, cfg.kda_head_dim);
         } else {
             const uint32_t H_loc = cfg.mla_num_heads / W;
+            reserve_conversion(S16_PAT_DSA_K_NORM_WEIGHT, cfg.dsa_index_head_dim);
+            reserve_conversion(S16_PAT_DSA_K_NORM_BIAS, cfg.dsa_index_head_dim);
             aux_dry.alloc<bf16_t>(static_cast<size_t>(H_loc) * cfg.qk_nope_head_dim * cfg.kv_lora_rank);
             aux_dry.alloc<bf16_t>(static_cast<size_t>(H_loc) * cfg.v_head_dim * cfg.kv_lora_rank);
-            aux_dry.alloc<float>(2u * cfg.dsa_index_head_dim);
         }
         if (cfg.is_latent_moe_layer(l)) {
-            aux_dry.alloc<float>(cfg.num_experts);
+            reserve_conversion(S16_PAT_MOE_E_SCORE_CORRECTION_BIAS, cfg.num_experts);
+            if (gate_rows) aux_dry.alloc<bf16_t>(down_elems + gate_shard_elems);
             const uint32_t exp_begin = ep_rank * E_per_ep;
             bool zero_copy_ok = true;
             const auto* e0_w13p = main_pack_loader.find_entry(pack::k31_stacked_w13_name(L, static_cast<int32_t>(exp_begin), false));
@@ -2374,9 +2737,8 @@ bool GpuRunnerHandle::bind_loaded_pack_weights(std::string* out_err) {
         if (e->dtype == S16_DTYPE_BF16 && e->nbytes == elems * sizeof(bf16_t)) {
             float* dst = aux_sub.alloc<float>(elems);
             if (!dst) return nullptr;
-            const uint32_t blks = static_cast<uint32_t>((elems + 255u) / 256u);
             S16_LAUNCH_KERNEL(
-                s16_cast_bf16_to_f32_kernel, blks, 256u, 0u, streams.compute_stream(),
+                s16_cast_bf16_to_f32_kernel, s16_vec4_blocks(elems), 256u, 0u, streams.compute_stream(),
                 static_cast<const bf16_t*>(main_pack_loader.tensor_ptr(*e)), dst, elems);
             return dst;
         }
@@ -2531,6 +2893,20 @@ bool GpuRunnerHandle::bind_loaded_pack_weights(std::string* out_err) {
                 !ly.d_moe_sh_gate || !ly.d_moe_sh_up || !ly.d_moe_sh_down) {
                 return false;
             }
+            // Router rows are TP-sharded by global rank, independently of
+            // the expert ownership map. Keep the full gate for SP prefill.
+            if (gate_rows) {
+                auto* shard = aux_sub.alloc<bf16_t>(down_elems + gate_shard_elems);
+                if (!shard ||
+                    rt::memcpy_d2d_async(shard, ly.d_moe_routed_down, down_elems * sizeof(bf16_t),
+                                         streams.compute_stream()) != cudaSuccess ||
+                    rt::memcpy_d2d_async(shard + down_elems, ly.d_moe_gate_w + R * gate_shard_elems,
+                                         gate_shard_elems * sizeof(bf16_t), streams.compute_stream()) != cudaSuccess) {
+                    if (out_err) *out_err = "Failed to stage fused MoE down and router shard";
+                    return false;
+                }
+                ly.d_moe_down_gate_shard = shard;
+            }
             ly.moe_down_gate_fused =
                 ptrs_contiguous_bf16(ly.d_moe_routed_down, static_cast<size_t>(Hlat_loc) * H, ly.d_moe_gate_w);
             ly.moe_sh_gu_fused =
@@ -2660,7 +3036,12 @@ bool GpuRunnerHandle::bind_loaded_pack_weights(std::string* out_err) {
             dspark.d_fc         = req_bf16(*dld, pack::dspark_tensor_name(S16_DSPARK_PAT_FC_WEIGHT, -1, pfx), static_cast<size_t>(H_d) * Floc);
             dspark.d_hid_norm   = req_bf16(*dld, pack::dspark_tensor_name(S16_DSPARK_PAT_HIDDEN_NORM_WEIGHT, -1, pfx), H_d);
             dspark.d_final_norm = req_bf16(*dld, pack::dspark_tensor_name(S16_DSPARK_PAT_FINAL_NORM_WEIGHT, -1, pfx), H_d);
-            dspark.d_markov_w1  = req_bf16(*dld, pack::dspark_tensor_name(S16_DSPARK_PAT_MARKOV_W1_WEIGHT, -1, pfx), static_cast<size_t>(V_loc) * MR);
+            const auto w1_name = pack::dspark_tensor_name(S16_DSPARK_PAT_MARKOV_W1_WEIGHT, -1, pfx);
+            const auto* w1 = dld->find_entry(w1_name);
+            const size_t full_w1 = static_cast<size_t>(cfg.vocab_size) * MR;
+            dspark.markov_w1_replicated = w1 && w1->nbytes == full_w1 * sizeof(bf16_t);
+            dspark.d_markov_w1 = req_bf16(*dld, w1_name,
+                dspark.markov_w1_replicated ? full_w1 : static_cast<size_t>(V_loc) * MR);
             dspark.d_markov_w2  = req_bf16(*dld, pack::dspark_tensor_name(S16_DSPARK_PAT_MARKOV_W2_WEIGHT, -1, pfx), static_cast<size_t>(V_loc) * MR);
             dspark.d_conf_w     = req_bf16(*dld, pack::dspark_tensor_name(S16_DSPARK_PAT_CONFIDENCE_PROJ_WEIGHT, -1, pfx), cfg.dspark_conf_in_dim());
             dspark.d_conf_b     = req_bf16(*dld, pack::dspark_tensor_name(S16_DSPARK_PAT_CONFIDENCE_PROJ_BIAS, -1, pfx), 1u);
@@ -2797,6 +3178,14 @@ s16_status_t vt_create_runner_and_load_weights(
     if (const char* cg = std::getenv("S16_CUDA_GRAPHS")) {
         r->use_cuda_graphs = (std::atoi(cg) != 0);
     }
+    if (const char* wg = std::getenv("S16_WHOLE_GRAPH")) {
+        r->use_whole_graph = std::strcmp(wg, "0") != 0;
+    }
+
+    // A blocking launch cannot return control to the host doorbell loop.
+    if (const char* blocking = std::getenv("CUDA_LAUNCH_BLOCKING")) {
+        if (std::atoi(blocking) != 0) r->use_whole_graph = false;
+    }
 
     if (!r->streams.init(r->device_ordinal)) {
         if (out_err) *out_err = "Failed initializing CUDA sm_121a streams on device";
@@ -2891,6 +3280,302 @@ s16_status_t vt_create_runner_and_load_weights(
     return S16_OK;
 }
 
+constexpr uint64_t kMlaQaMargin = 1024ULL << 20;
+
+size_t mla_qa_stride(const S16ModelConfig& cfg) {
+    return align_up_sz(static_cast<size_t>(cfg.q_lora_rank) * cfg.hidden_size * sizeof(bf16_t));
+}
+
+// Called in lockstep after allocating the KV, state and activation slabs.
+// Only a fabric fault is fatal. Votes bracket the copies so no rank can
+// publish a partial replica or drop a collective on its own.
+bool replicate_mla_qa(GpuRunnerHandle* r) {
+    constexpr uint32_t W = 16u;
+    const auto& cfg = r->cfg;
+    const uint32_t local_rows = cfg.q_lora_rank / W;
+    const size_t row_bytes = static_cast<size_t>(cfg.hidden_size) * sizeof(bf16_t);
+    const size_t stride = mla_qa_stride(cfg);
+    const size_t total = cfg.num_mla_layers * stride;
+    const uint64_t floor = std::max<uint64_t>(r->uma_floor, S16_GB10_UMA_SAFE_FLOOR_BYTES) + kMlaQaMargin;
+    auto& slab = r->mla_qa_repl_slab;
+    uint64_t init_seq = 1u;  // The fabric maintains its own monotonic wire sequence.
+    std::array<uint32_t, W> votes{};
+    auto vote = [&](uint32_t local) {
+        return r->fabric->pair_ag16(init_seq++, &local, sizeof(local), votes.data());
+    };
+
+    // A zero capacity vetoes replication. Smaller activation workspaces may
+    // hold only part of a full [Rq,H] matrix in the coherent RX half.
+    uint32_t capacity = row_bytes ? static_cast<uint32_t>(
+        std::min<size_t>(local_rows, r->coll_half_bytes / (W * row_bytes))) : 0u;
+    if (capacity && !slab.allocate(total, r->device_ordinal, floor)) {
+        (void)cudaGetLastError();
+        capacity = 0u;
+    }
+    if (!vote(capacity)) return false;
+    const uint32_t chunk_rows = *std::min_element(votes.begin(), votes.end());
+    if (!chunk_rows) {
+        slab.release();
+        return true;
+    }
+
+    auto* base = static_cast<uint8_t*>(slab.data());
+    const auto stream = r->streams.compute_stream();
+    bool copied = true;
+    for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+        if (!cfg.is_mla_layer(l)) continue;
+        const auto* src = r->layers[l].d_mla_q_a_proj;
+        auto* dst = base + stride * cfg.mla_ordinal(l);
+        for (uint32_t first = 0; first < local_rows; first += chunk_rows) {
+            const size_t bytes = std::min(chunk_rows, local_rows - first) * row_bytes;
+            if (copied) {
+                copied = rt::memcpy_d2d_async(r->h_coll_tx, src + static_cast<size_t>(first) * cfg.hidden_size,
+                                              bytes, stream) == cudaSuccess &&
+                         rt::stream_sync(stream) == cudaSuccess;
+            }
+            // Keep the wire schedule identical even if a local copy failed.
+            if (!copied) std::memset(r->h_coll_tx, 0, bytes);
+            if (!r->fabric->pair_ag16(init_seq++, r->h_coll_tx, bytes, r->h_coll_rx)) return false;
+            if (!copied) continue;
+            // Rank k owns rows [k*local_rows,(k+1)*local_rows). A full gather
+            // is already [Rq,H]. Only partial gathers need a strided copy.
+            if (chunk_rows == local_rows) {
+                copied = rt::memcpy_d2d_async(dst, r->h_coll_rx, W * bytes, stream) == cudaSuccess;
+            } else {
+                for (uint32_t rk = 0; copied && rk < W; ++rk) {
+                    copied = rt::memcpy_d2d_async(dst + (rk * local_rows + first) * row_bytes,
+                                                  r->h_coll_rx + rk * bytes, bytes, stream) == cudaSuccess;
+                }
+            }
+            if (rt::stream_sync(stream) != cudaSuccess) copied = false;
+        }
+    }
+    if (!copied) (void)cudaGetLastError();
+    if (!vote(copied && cuda_runtime::verify_uma_allocation_headroom(0u, floor))) return false;
+    if (std::find(votes.begin(), votes.end(), 0u) != votes.end()) {
+        slab.release();
+        return true;
+    }
+    for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+        if (!cfg.is_mla_layer(l)) continue;
+        auto& ly = r->layers[l];
+        ly.d_mla_q_a_proj_repl = reinterpret_cast<const bf16_t*>(base + stride * cfg.mla_ordinal(l));
+        ly.mla_qa_replicated = true;
+    }
+    if (r->init_cfg.rank == 0u && std::getenv("S16_PROFILE")) {
+        std::fprintf(stderr, "[mla] replicated q_a layers=%u bytes=%zu\n", cfg.num_mla_layers, total);
+    }
+    return true;
+}
+
+// The original BF16 span is writable during bind. A skipped matrix keeps its
+// null descriptor and continues to use the original BF16 bytes.
+bool quantize_dense_matrix_in_place(
+    const bf16_t* src, uint32_t N, uint32_t K, Mxfp8Mat& dst,
+    DeviceWeightSlabAllocator& tmp, cudaStream_t stream)
+{
+    if (!src || !N || !K || (K & 31u)) return true;
+    const size_t elems = static_cast<size_t>(N) * K;
+    if (elems > std::numeric_limits<size_t>::max() / sizeof(bf16_t)) return false;
+    const size_t padded_kb4 = Mxfp8Mat::scale_stride(K);
+    const size_t scale_offset = align_up_sz(elems);
+    const size_t scale_bytes = N * padded_kb4;
+    const size_t src_bytes = elems * sizeof(bf16_t);
+    if (scale_offset + scale_bytes > src_bytes) return true;
+
+    auto* base = reinterpret_cast<uint8_t*>(const_cast<bf16_t*>(src));
+    auto* fp8 = reinterpret_cast<fp8_e4m3_t*>(base);
+    auto* scales = reinterpret_cast<ue8m0_t*>(base + scale_offset);
+    auto* scratch = static_cast<uint8_t*>(tmp.data());
+
+    // FP8 advances at half the BF16 rate. Scales start near the middle of
+    // the source, so for multi-chunk matrices stage them at the end of tmp
+    // until every BF16 row has been read. All operations use the same stream.
+    const bool chunked = src_bytes > tmp.size();
+    const size_t reserved = chunked ? align_up_sz(scale_bytes) : 0u;
+    const size_t row_bytes = static_cast<size_t>(K) * sizeof(bf16_t);
+    if (reserved + row_bytes > tmp.size()) return true;
+    const size_t capacity = (tmp.size() - reserved) / row_bytes;
+    auto* scale_out = chunked ? reinterpret_cast<ue8m0_t*>(scratch + tmp.size() - reserved) : scales;
+    for (size_t first = 0; first < N; ) {
+        const auto count = static_cast<uint32_t>(std::min<size_t>(N - first, capacity));
+        if (rt::memcpy_d2d_async(scratch, src + first * K, count * row_bytes, stream) != cudaSuccess ||
+            kernels::launch_quantize_bf16_weight_to_mxfp8_rowmajor(
+                reinterpret_cast<const bf16_t*>(scratch), fp8 + first * K,
+                scale_out + first * padded_kb4, count, K, stream) != cudaSuccess) return false;
+        first += count;
+    }
+    if (chunked && rt::memcpy_d2d_async(scales, scale_out, scale_bytes, stream) != cudaSuccess) return false;
+    dst = {fp8, scales};
+    return true;
+}
+
+s16_status_t quantize_dense_weights_mxfp8(GpuRunnerHandle* r) {
+    const auto& cfg = r->cfg;
+    const uint32_t W = r->init_cfg.world_size;
+    const uint32_t H = cfg.hidden_size;
+    uint64_t init_seq = 1u;
+    auto unanimous = [&](bool& ok) {
+        if (W != 16u || !r->fabric) return true;
+        const uint32_t local = ok ? 1u : 0u;
+        std::array<uint32_t, 16> votes{};
+        if (!r->fabric->pair_ag16(init_seq++, &local, sizeof(local), votes.data())) return false;
+        ok = std::find(votes.begin(), votes.end(), 0u) == votes.end();
+        return true;
+    };
+
+    // Match engine_c_api.cpp's probe policy. Parity probes need the original
+    // weights, so a probe request also vetoes destructive conversion.
+    const bool probes = (r->init_cfg.init_flags & (S16_INIT_FLAG_CPU_BACKEND | S16_INIT_FLAG_MICRO_16RANK |
+                                                  S16_INIT_FLAG_MINI_GOLDEN)) != 0u ||
+                        std::getenv("S16_ENABLE_PARITY_PROBES") != nullptr;
+    DeviceWeightSlabAllocator tmp_q_slab;
+    bool ready = !probes && tmp_q_slab.allocate(64ULL << 20, r->device_ordinal, r->uma_floor);
+    if (!ready && !probes) (void)cudaGetLastError();
+    if (!unanimous(ready)) return S16_ERR_RDMA_FAULT;
+    if (!ready) {
+        tmp_q_slab.release();
+        return S16_OK;
+    }
+
+    const auto stream = r->streams.compute_stream();
+    bool ok = true;
+    auto pack = [&](const bf16_t* src, uint32_t n, uint32_t k, Mxfp8Mat& dst) {
+        if (ok) ok = quantize_dense_matrix_in_place(src, n, k, dst, tmp_q_slab, stream);
+    };
+    for (uint32_t l = 0; ok && l < cfg.num_hidden_layers; ++l) {
+        auto& ly = r->layers[l];
+        if (cfg.is_kda_layer(l)) {
+            const uint32_t H_loc = cfg.kda_num_heads / W;
+            const uint32_t P_loc = H_loc * cfg.kda_head_dim;
+            const uint32_t Rf = cfg.kda_forget_rank;
+            const uint32_t Rf_loc = ly.kda_fa_replicated ? Rf : Rf / W;
+            if (ly.kda_in_fused_6) {
+                pack(ly.d_kda_q_proj, 4u * P_loc + H_loc + Rf_loc, H, ly.mx_kda_q);
+            } else {
+                pack(ly.d_kda_q_proj, P_loc, H, ly.mx_kda_q);
+                pack(ly.d_kda_k_proj, P_loc, H, ly.mx_kda_k);
+                pack(ly.d_kda_v_proj, P_loc, H, ly.mx_kda_v);
+                pack(ly.d_attn_g_proj, P_loc, H, ly.mx_attn_g);
+                pack(ly.d_kda_b_proj, H_loc, H, ly.mx_kda_b);
+                pack(ly.d_kda_f_a_proj, Rf_loc, H, ly.mx_kda_fa);
+            }
+            pack(ly.d_kda_f_b_proj, P_loc, Rf, ly.mx_kda_fb);
+            pack(ly.d_attn_o_proj, H, P_loc, ly.mx_attn_o);
+        } else {
+            const uint32_t H_loc = cfg.mla_num_heads / W;
+            const uint32_t O_loc = H_loc * cfg.v_head_dim;
+            const uint32_t Rq = cfg.q_lora_rank;
+            const uint32_t Hidx = cfg.dsa_index_num_heads;
+            const uint32_t Didx = cfg.dsa_index_head_dim;
+            const bool owned = r->mla_ord_to_owned[cfg.mla_ordinal(l)] >= 0;
+            const uint32_t Kva = owned ? cfg.mla_kv_a_dim() : 0u;
+            if (ly.mla_qa_replicated) pack(ly.d_mla_q_a_proj_repl, Rq, H, ly.mx_mla_qa);
+            if (ly.mla_front_fused) {
+                const uint32_t prefix = ly.mla_qa_replicated ? 0u : Rq / W;
+                const auto* front = ly.mla_qa_replicated ? ly.d_dsa_wk : ly.d_mla_q_a_proj;
+                pack(front, prefix + Didx + Hidx + O_loc + Kva, H, ly.mx_mla_front);
+            } else {
+                if (!ly.mla_qa_replicated) pack(ly.d_mla_q_a_proj, Rq / W, H, ly.mx_mla_qa);
+                pack(ly.d_dsa_wk, Didx, H, ly.mx_dsa_wk);
+                pack(ly.d_attn_g_proj, O_loc, H, ly.mx_attn_g);
+                if (owned) pack(ly.d_mla_kv_a_proj, Kva, H, ly.mx_mla_kva);
+                if (ly.d_dsa_w_proj_all) pack(ly.d_dsa_w_proj_all, Hidx, H, ly.mx_dsa_w_proj);
+                else pack(ly.d_dsa_w_proj_loc, Hidx / W, H, ly.mx_dsa_w_proj);
+            }
+            // A short context reads just the q_b prefix. Both row-major
+            // arrays retain their original base addresses for that prefix.
+            const uint32_t qb = H_loc * cfg.mla_qk_head_dim();
+            const uint32_t wqb = (Hidx / W) * Didx;
+            pack(ly.d_mla_q_b_proj, qb + (ly.mla_qb_wqb_fused ? wqb : 0u), Rq, ly.mx_mla_qb);
+            if (!ly.mla_qb_wqb_fused) pack(ly.d_dsa_wq_b, wqb, Rq, ly.mx_dsa_wqb);
+            pack(ly.d_attn_o_proj, H, O_loc, ly.mx_attn_o);
+        }
+
+        if (cfg.is_dense_mlp_layer(l)) {
+            const uint32_t I_loc = cfg.intermediate_size / W;
+            pack(ly.d_dense_gate, ly.dense_gu_fused ? 2u * I_loc : I_loc, H, ly.mx_dense_gate);
+            if (!ly.dense_gu_fused) pack(ly.d_dense_up, I_loc, H, ly.mx_dense_up);
+            pack(ly.d_dense_down, H, I_loc, ly.mx_dense_down);
+        } else {
+            // Keep the router and its fused routed-down views in BF16.
+            const uint32_t Ish_loc = cfg.shared_intermediate_size / W;
+            pack(ly.d_moe_sh_gate, ly.moe_sh_gu_fused ? 2u * Ish_loc : Ish_loc, H, ly.mx_moe_sh_gate);
+            if (!ly.moe_sh_gu_fused) pack(ly.d_moe_sh_up, Ish_loc, H, ly.mx_moe_sh_up);
+            pack(ly.d_moe_sh_down, H, Ish_loc, ly.mx_moe_sh_down);
+            pack(ly.d_moe_routed_up, H, cfg.routed_expert_hidden_size / W, ly.mx_moe_routed_up);
+        }
+    }
+
+    const uint32_t V_loc = cfg.vocab_size / W;
+    auto& ds = r->dspark;
+    if (ok && ds.loaded) {
+        const uint32_t H_d = cfg.dspark_hidden_size;
+        const uint32_t Q_loc = (cfg.dspark_num_q_heads / W) * cfg.dspark_head_dim;
+        const uint32_t K_loc = (cfg.dspark_num_kv_heads / W) * cfg.dspark_head_dim;
+        const uint32_t I_loc = cfg.dspark_intermediate_size / W;
+        pack(ds.d_fc, H_d, cfg.dspark_fusion_in_dim() / W, ds.mx_fc);
+        for (auto& dl : ds.layers) {
+            if (dl.qkv_fused) {
+                pack(dl.d_q_proj, Q_loc + 2u * K_loc, H_d, dl.mx_q);
+                // Committed rows project only the KV suffix of the packed QKV.
+                if (dl.mx_q) {
+                    dl.mx_k = {dl.mx_q.fp8 + static_cast<size_t>(Q_loc) * H_d,
+                               dl.mx_q.sc + Q_loc * Mxfp8Mat::scale_stride(H_d)};
+                }
+            } else {
+                pack(dl.d_q_proj, Q_loc, H_d, dl.mx_q);
+                pack(dl.d_k_proj, K_loc, H_d, dl.mx_k);
+                pack(dl.d_v_proj, K_loc, H_d, dl.mx_v);
+            }
+            pack(dl.d_o_proj, H_d, Q_loc, dl.mx_o);
+            pack(dl.d_gate_proj, dl.gu_fused ? 2u * I_loc : I_loc, H_d, dl.mx_gate);
+            if (!dl.gu_fused) pack(dl.d_up_proj, I_loc, H_d, dl.mx_up);
+            pack(dl.d_down_proj, H_d, I_loc, dl.mx_down);
+        }
+        pack(ds.d_markov_w2, V_loc, cfg.dspark_markov_rank, ds.mx_markov_w2);
+    }
+
+    // Drain even after a failed enqueue. Once any weights have been
+    // overwritten, an error must stop startup on every rank.
+    if (rt::stream_sync(stream) != cudaSuccess) ok = false;
+    tmp_q_slab.release();
+    if (!unanimous(ok)) return S16_ERR_RDMA_FAULT;
+    if (!ok) return S16_ERR_INTERNAL;
+
+    // The verifier still needs the original BF16 head. Vote before publishing
+    // a separate draft copy so every rank falls back together under UMA pressure.
+    auto& lm_slab = r->dspark_lm_mxfp8_slab;
+    const size_t scale_offset = align_up_sz(static_cast<size_t>(V_loc) * H);
+    const size_t scale_bytes = align_up_sz(V_loc * Mxfp8Mat::scale_stride(H));
+    bool lm_ready = ds.loaded && (H & 31u) == 0u;
+    if (lm_ready && !lm_slab.allocate(scale_offset + scale_bytes, r->device_ordinal, r->uma_floor)) {
+        (void)cudaGetLastError();
+        lm_ready = false;
+    }
+    if (!unanimous(lm_ready)) return S16_ERR_RDMA_FAULT;
+    if (!lm_ready) {
+        lm_slab.release();
+    } else {
+        auto* base = static_cast<uint8_t*>(lm_slab.data());
+        auto* fp8 = reinterpret_cast<fp8_e4m3_t*>(base);
+        auto* scales = reinterpret_cast<ue8m0_t*>(base + scale_offset);
+        ok = kernels::launch_quantize_bf16_weight_to_mxfp8_rowmajor(
+            r->d_lm_head_shard, fp8, scales, V_loc, H, stream) == cudaSuccess;
+        if (rt::stream_sync(stream) != cudaSuccess) ok = false;
+        if (!unanimous(ok)) return S16_ERR_RDMA_FAULT;
+        if (!ok) {
+            lm_slab.release();
+            return S16_ERR_INTERNAL;
+        }
+        ds.mx_lm_head = {fp8, scales};
+    }
+    r->dense_mxfp8_active = true;
+    return S16_OK;
+}
+
+bool prewarm_whole_pass_graphs(GpuRunnerHandle* r);
+
 s16_status_t vt_bind_fabric_and_alloc_state(
     GpuRunnerHandle* r,
     const S16ClusterTopology& topo,
@@ -2899,7 +3584,7 @@ s16_status_t vt_bind_fabric_and_alloc_state(
     const DirectSlabLayout& slab_layout,
     std::string* out_err)
 {
-    if (!r) return S16_ERR_INVALID_ARG;
+    if (!r || r->dense_mxfp8_active) return S16_ERR_INVALID_ARG;
     (void)cudaSetDevice(r->device_ordinal);
 
     r->topo          = topo;
@@ -2984,7 +3669,10 @@ s16_status_t vt_bind_fabric_and_alloc_state(
         if (out_err) *out_err = "Failed allocating GPU 69-layer KDA SSM/Delta-Log state slab";
         return S16_ERR_OOM_UMA_FLOOR;
     }
-    (void)cudaMemsetAsync(r->state_slab.data(), 0, r->state_slab.size(), r->streams.compute_stream());
+    if (cudaMemsetAsync(r->state_slab.data(), 0, r->state_slab.size(), r->streams.compute_stream()) != cudaSuccess) {
+        if (out_err) *out_err = "Failed clearing GPU state and page tables";
+        return S16_ERR_INTERNAL;
+    }
     SlabSubAllocator st_real;
     st_real.reset(r->state_slab.data(), r->state_slab.size());
     layout_state(st_real);
@@ -2996,14 +3684,44 @@ s16_status_t vt_bind_fabric_and_alloc_state(
     r->dspark_pending_rows.assign(max_slots, 0u);
     r->dspark_valid_from.assign(max_slots, 0u);
 
+    const bool prewarm = W == 16u && r->fabric && r->use_cuda_graphs && r->use_whole_graph &&
+                         r->cfg.num_hidden_layers >= 60u && !(r->init_cfg.init_flags & S16_INIT_FLAG_REPLICATE_MLA);
     const uint32_t init_act_rows = std::max<uint32_t>(
         64u, std::min<uint32_t>(256u, max_slots * std::max<uint32_t>(1u, r->init_cfg.max_tree_nodes)));
+    // Workspace growth invalidates all captured addresses. Cover the first
+    // prefill chunk up front when it fits alongside the optional replica.
+    if (prewarm) {
+        const uint32_t chunk = std::min(kv_tokens, r->init_cfg.prefill_chunk_tokens);
+        const size_t reserve = kMlaQaMargin + r->cfg.num_mla_layers * mla_qa_stride(r->cfg);
+        // If the full chunk won't fit, still try the two-page warm tail.
+        for (const uint32_t n : {chunk, 2u * kKvPageTokens}) {
+            if (n <= init_act_rows || r->ensure_activation_workspace(n, reserve)) break;
+            (void)cudaGetLastError();
+            if (chunk <= 2u * kKvPageTokens) break;
+        }
+    }
     if (!r->ensure_activation_workspace(init_act_rows)) {
         if (out_err) *out_err = "Failed allocating GPU activation + coherent HOST_NUMA workspace";
         return S16_ERR_OOM_UMA_FLOOR;
     }
 
-    (void)rt::stream_sync(r->streams.compute_stream());
+    if (rt::stream_sync(r->streams.compute_stream()) != cudaSuccess) return S16_ERR_INTERNAL;
+    if (W == 16u && r->fabric && r->cfg.num_mla_layers && !replicate_mla_qa(r)) {
+        if (out_err) *out_err = "MLA q_a startup all-gather failed";
+        return S16_ERR_RDMA_FAULT;
+    }
+    if ((r->init_cfg.init_flags & S16_INIT_FLAG_DENSE_MXFP8) != 0u) {
+        const auto status = quantize_dense_weights_mxfp8(r);
+        if (status != S16_OK) {
+            if (out_err) *out_err = status == S16_ERR_RDMA_FAULT
+                ? "Dense MXFP8 startup vote failed" : "Dense MXFP8 quantization failed";
+            return status;
+        }
+    }
+    if (prewarm && !prewarm_whole_pass_graphs(r)) {
+        if (out_err) *out_err = "Failed initializing CUDA graph scratch metadata";
+        return S16_ERR_INTERNAL;
+    }
     return S16_OK;
 }
 
@@ -3589,7 +4307,7 @@ bool vt_encode_vision_into_slot(
             (void)kernels::launch_gemm_bf16_sm121_f32(
                 d_aout, blk.d_wo, d_f32, npatch, vH, qH, st);
             S16_LAUNCH_KERNEL(
-                s16_add_f32_into_bf16_kernel,
+                s16_add_into_bf16_kernel<float>,
                 static_cast<uint32_t>((static_cast<size_t>(npatch) * vH + 255u) / 256u), 256u, 0u, st,
                 d_x, d_f32, static_cast<size_t>(npatch) * vH);
 
@@ -3605,7 +4323,7 @@ bool vt_encode_vision_into_slot(
             (void)kernels::launch_gemm_bf16_sm121_f32(
                 d_fc_act, blk.d_fc1, d_f32, npatch, vH, vI, st);
             S16_LAUNCH_KERNEL(
-                s16_add_f32_into_bf16_kernel,
+                s16_add_into_bf16_kernel<float>,
                 static_cast<uint32_t>((static_cast<size_t>(npatch) * vH + 255u) / 256u), 256u, 0u, st,
                 d_x, d_f32, static_cast<size_t>(npatch) * vH);
         }
@@ -3626,8 +4344,7 @@ bool vt_encode_vision_into_slot(
 
         bf16_t* dst_slot_vis = static_cast<bf16_t*>(sv.slab.data()) + static_cast<size_t>(out_tok_off) * H;
         S16_LAUNCH_KERNEL(
-            s16_cast_f32_to_bf16_kernel,
-            static_cast<uint32_t>((static_cast<size_t>(nmerg) * H + 255u) / 256u), 256u, 0u, st,
+            s16_cast_f32_to_bf16_kernel, s16_vec4_blocks(static_cast<size_t>(nmerg) * H), 256u, 0u, st,
             d_f32, dst_slot_vis, static_cast<size_t>(nmerg) * H);
         S16_LAUNCH_KERNEL(
             s16_rmsnorm_bf16_rows_kernel, nmerg, 256u, 0u, st,
@@ -3640,6 +4357,30 @@ bool vt_encode_vision_into_slot(
     sv.total_tokens = out_tok_off;
     sv.cursor       = 0u;
     return true;
+}
+
+// In-place packing replaces the BF16 bytes. Prefill, committed rows and
+// draft blocks must all select the same representation for each projection.
+bool dspark_gemm(const bf16_t* in, const bf16_t* weights, const Mxfp8Mat& mx,
+                 bf16_t* out, uint32_t m, uint32_t n, uint32_t k, cudaStream_t stream)
+{
+    if (mx) {
+        return kernels::launch_gemm_dense_mxfp8_sm121_bf16(
+            in, mx.fp8, mx.sc, out, m, n, k, stream) == cudaSuccess;
+    }
+    return kernels::launch_dense_gemm_bf16_or_mxfp8_wormhole(
+        in, nullptr, nullptr, weights, nullptr, nullptr, out, m, n, k,
+        false, nullptr, nullptr, 0ULL, stream) == cudaSuccess;
+}
+
+bool dspark_gemm(const bf16_t* in, const bf16_t* weights, const Mxfp8Mat& mx,
+                 float* out, uint32_t m, uint32_t n, uint32_t k, cudaStream_t stream)
+{
+    if (mx) {
+        return kernels::launch_gemm_dense_mxfp8_sm121_f32(
+            in, mx.fp8, mx.sc, out, m, n, k, stream) == cudaSuccess;
+    }
+    return kernels::launch_gemm_bf16_sm121_f32(in, weights, out, m, n, k, stream) == cudaSuccess;
 }
 
 /* A target row goes through fc and hidden_norm once. Each draft layer
@@ -3656,31 +4397,22 @@ bool cache_dspark_target_rows(GpuRunnerHandle* r, const float* fc_output,
     bf16_t* hidden = r->d_running_p;
     bf16_t* k = r->d_res_bank;
     const size_t elems = static_cast<size_t>(count) * H;
-    S16_LAUNCH_KERNEL(s16_cast_f32_to_bf16_kernel,
-                      static_cast<uint32_t>((elems + 255u) / 256u), 256u, 0u, st,
+    S16_LAUNCH_KERNEL(s16_cast_f32_to_bf16_kernel, s16_vec4_blocks(elems), 256u, 0u, st,
                       fc_output, hidden, elems);
     S16_LAUNCH_KERNEL(s16_rmsnorm_bf16_rows_kernel, count, 256u, 0u, st,
                       hidden, r->dspark.d_hid_norm, hidden, count, H, cfg.rms_norm_eps);
 
-    auto project = [&](const bf16_t* weights, bf16_t* out, uint32_t cols) {
-        return kernels::launch_dense_gemm_bf16_or_mxfp8_wormhole(
-            hidden, nullptr, nullptr, weights, nullptr, nullptr, out,
-            count, cols, H, false, nullptr, nullptr, 0ULL, st) == cudaSuccess;
-    };
     for (uint32_t l = 0u; l < cfg.dspark_num_layers; ++l) {
         const auto& dl = r->dspark.layers[l];
         bf16_t* v = k + (dl.qkv_fused ? K : static_cast<size_t>(count) * K);
-        if (dl.qkv_fused) {
-            if (!project(dl.d_k_proj, k, 2u * K)) return false;
-        } else if (!project(dl.d_k_proj, k, K) || !project(dl.d_v_proj, v, K)) {
-            return false;
-        }
+        const uint32_t stride = dl.qkv_fused ? 2u * K : K;
+        if (!dspark_gemm(hidden, dl.d_k_proj, dl.mx_k, k, count, stride, H, st) ||
+            (!dl.qkv_fused && !dspark_gemm(hidden, dl.d_v_proj, dl.mx_v, v, count, K, H, st))) return false;
         auto ring = r->dspark_ring(slot, l);
         ring.rows = rows;
         ring.slot_stride = r->dspark_slot_elems();
         if (kernels::launch_dspark_ring_store(
-                k, v, dl.d_k_norm, ring, pos, count,
-                dl.qkv_fused ? 2u * K : K, false, st) != cudaSuccess) return false;
+                k, v, dl.d_k_norm, ring, pos, count, stride, false, st) != cudaSuccess) return false;
     }
     return true;
 }
@@ -3688,6 +4420,101 @@ bool cache_dspark_target_rows(GpuRunnerHandle* r, const float* fc_output,
 /* ============================================================================
  * 7. Full 93-Layer Native `sm_121a` Distributed Forward Pass (`vt_execute_forward`)
  * ============================================================================ */
+
+// The target and draft share one ordered fabric sequence and one doorbell.
+// Only one pass may use the coherent buffers at a time.
+struct DoorbellRun {
+    GpuCpuDoorbell* db;
+    cudaStream_t cstream;
+    uint64_t target = 0u;
+    bool active = false;
+
+    void begin(uint64_t base);
+    bool signal_eager(uint64_t seq);
+    bool launch_graph(const WholePassGraph& graph);
+    bool wait_ready();
+    bool abort_and_drain();
+    void acknowledge() {
+        __atomic_store_n(&db->cpu_done_seq, target, __ATOMIC_RELEASE);
+    }
+    // The final signal (also the only signal in eager mode) has no GPU wait.
+    bool finish() {
+        if (!wait_ready()) return false;
+        active = false;
+        return true;
+    }
+    ~DoorbellRun();
+};
+
+struct CollectivePass {
+    GpuRunnerHandle* r;
+    uint64_t& inout_rdma_seq;
+    const uint32_t W = r->init_cfg.world_size;
+    cudaStream_t cstream = r->streams.compute_stream();
+    float* tx_f32   = reinterpret_cast<float*>(r->h_coll_tx);
+    float* rx_f32   = reinterpret_cast<float*>(r->h_coll_rx);
+    bf16_t* tx_bf16 = reinterpret_cast<bf16_t*>(r->h_coll_tx);
+    bf16_t* rx_bf16 = reinterpret_cast<bf16_t*>(r->h_coll_rx);
+
+    WholePassGraph* recording = nullptr;
+    DoorbellRun doorbell{r->d_doorbell, cstream};
+    ForwardCollective pending_step{};
+    ForwardStage stage = ForwardStage::Embed;
+    bool launch_ok = true;
+    bool eager_doorbell = false;
+    double attn_us = 0, ffn_us = 0, kda_us = 0, rdma_us_accum = 0;
+
+    bool run_collective(const ForwardCollective& step);
+    bool record_collective(const ForwardCollective& step, bool split);
+    bool collective(ForwardOp op, size_t count, uint32_t mla_ordinal = 0u);
+    bool collective_begin(ForwardOp op, size_t count, uint32_t mla_ordinal = 0u);
+    bool collective_end();
+    template <class Enqueue>
+    bool capture_graph(WholePassGraph& graph, Enqueue&& enqueue);
+    bool run_doorbell(const WholePassGraph& graph);
+};
+
+// Row and slot metadata change on replay. Row count, span count and the DSA
+// score stride determine the captured launch shapes for this activation slab.
+struct ForwardPass : CollectivePass {
+    const WireRowMeta* rows;
+    uint32_t num_rows;
+    bool sp16_ep16_prefill_mode;
+    bool need_full_logits;
+    bool record_layer_probes;
+    bool is_prefill_step;
+    engine::StepForwardResult& out_result;
+
+    const S16ModelConfig& cfg = r->cfg;
+    const uint32_t R          = r->init_cfg.rank;
+    const uint32_t H          = cfg.hidden_size;
+    const uint32_t V          = cfg.vocab_size;
+    const uint32_t V_loc      = V / W;
+    const uint32_t V_off      = R * V_loc;
+    const uint32_t NB         = cfg.attn_res_num_blocks;
+    const uint32_t max_slots  = static_cast<uint32_t>(r->host_slot_seq_lens.size());
+    cudaStream_t sstream      = r->streams.shared_stream();
+
+    const size_t tap_dim = static_cast<size_t>(cfg.dspark_num_taps) * H;
+    const bool owner_cache = r->fabric && W == 16u && !(r->init_cfg.init_flags & S16_INIT_FLAG_REPLICATE_MLA);
+    const int32_t first_slot = rows[0].slot;
+    bool is_contiguous_prefill = (rows[0].parent_row < 0) && (is_prefill_step || num_rows > 1u);
+    bool single_slot_batch = true;
+    bool any_visual = false;
+    bool has_any_long_dsa = false;
+    uint32_t max_possible_vis = 0u;
+    uint32_t score_tile_rows = 0u;
+    std::vector<kernels::KdaVerifySpan> kda_spans{};
+    std::vector<int32_t> host_vis_idx{};
+
+    bool seg_graph_active = false;
+
+    bool prepare();
+    bool enqueue_layers();
+    bool capture_whole_pass_graph(WholePassGraph& graph);
+    const WholePassGraph* cached_whole_pass_graph();
+    bool run();
+};
 
 bool vt_execute_forward(
     GpuRunnerHandle* r,
@@ -3701,58 +4528,17 @@ bool vt_execute_forward(
     engine::StepForwardResult& out_result)
 {
     if (!r || !rows || num_rows == 0u) return false;
+    // A late probe cannot use a BF16 view after in-place conversion.
+    if (record_layer_probes && r->dense_mxfp8_active) return false;
     (void)cudaSetDevice(r->device_ordinal);
 
     if (!r->ensure_activation_workspace(num_rows)) return false;
 
-    const uint64_t seq_start = inout_rdma_seq;
-    double attn_us = 0, ffn_us = 0, kda_us = 0;
-    const auto t_fwd_start = std::chrono::steady_clock::now();
-    double rdma_us_accum   = 0.0;
+    return ForwardPass{{r, inout_rdma_seq}, rows, num_rows, sp16_ep16_prefill_mode,
+                       need_full_logits, record_layer_probes, is_prefill_step, out_result}.run();
+}
 
-    const S16ModelConfig& cfg = r->cfg;
-    const uint32_t W          = r->init_cfg.world_size;
-    const uint32_t R          = r->init_cfg.rank;
-    const uint32_t H          = cfg.hidden_size;
-    const uint32_t V          = cfg.vocab_size;
-    const uint32_t V_loc      = V / W;
-    const uint32_t V_off      = R * V_loc;
-    const uint32_t NB         = cfg.attn_res_num_blocks;
-    const uint32_t max_slots  = static_cast<uint32_t>(r->host_slot_seq_lens.size());
-    cudaStream_t cstream      = r->streams.compute_stream();
-    cudaStream_t sstream      = r->streams.shared_stream();
-
-    auto sync_and_ar16_f32 = [&](float* tx_f32, float* rx_f32, size_t count) {
-        if (r->fabric && W > 1u) {
-            if (rt::stream_sync(cstream) != cudaSuccess) return false;
-            const auto t0 = std::chrono::steady_clock::now();
-            if (!r->fabric->ar16_f32(inout_rdma_seq++, tx_f32, rx_f32, count)) return false;
-            const auto t1 = std::chrono::steady_clock::now();
-            rdma_us_accum += std::chrono::duration<double, std::micro>(t1 - t0).count();
-        } else if (tx_f32 != rx_f32) {
-            return rt::memcpy_d2d_async(rx_f32, tx_f32, count * sizeof(float), cstream) == cudaSuccess;
-        }
-        return true;
-    };
-
-    auto sync_and_ag16_bytes = [&](const void* loc_buf, size_t loc_bytes, void* all_buf) {
-        if (r->fabric && W > 1u) {
-            if (rt::stream_sync(cstream) != cudaSuccess) return false;
-            const auto t0 = std::chrono::steady_clock::now();
-            if (!r->fabric->pair_ag16(inout_rdma_seq++, loc_buf, loc_bytes, all_buf)) return false;
-            const auto t1 = std::chrono::steady_clock::now();
-            rdma_us_accum += std::chrono::duration<double, std::micro>(t1 - t0).count();
-        } else if (loc_buf != all_buf) {
-            return rt::memcpy_d2d_async(all_buf, loc_buf, loc_bytes, cstream) == cudaSuccess;
-        }
-        return true;
-    };
-
-    const int32_t first_slot = rows[0].slot;
-    bool is_contiguous_prefill = (rows[0].parent_row < 0) && (is_prefill_step || num_rows > 1u);
-    bool single_slot_batch = true;
-    uint32_t max_possible_vis = 0u;
-
+bool ForwardPass::prepare() {
     for (uint32_t i = 0u; i < num_rows; ++i) {
         const uint32_t sl = static_cast<uint32_t>(rows[i].slot);
         if (rows[i].slot != first_slot) single_slot_batch = false;
@@ -3769,7 +4555,6 @@ bool vt_execute_forward(
     // Pack each slot once per step. KDA reads global parent indices directly
     // from the same row metadata used by MLA, including for ragged trees.
     std::fill(r->last_verify_slot_nodes.begin(), r->last_verify_slot_nodes.end(), 0u);
-    std::vector<kernels::KdaVerifySpan> kda_spans;
     if (static_cast<uint32_t>(first_slot) >= max_slots) return false;
     if (!is_contiguous_prefill) {
         if (num_rows > r->delta_pool_rows) return false;
@@ -3796,8 +4581,6 @@ bool vt_execute_forward(
     }
     if (rt::memcpy_h2d_async(r->d_row_meta, rows, num_rows * sizeof(WireRowMeta), cstream) != cudaSuccess) return false;
 
-    bool any_visual = false;
-    std::vector<int32_t> host_vis_idx(num_rows, -1);
     uint32_t vis_batch_cnt = 0u;
     for (uint32_t i = 0u; i < num_rows; ++i) {
         if (rows[i].token_id == cfg.media_placeholder_token_id) {
@@ -3805,11 +4588,12 @@ bool vt_execute_forward(
             if (sl < r->slot_visuals.size()) {
                 auto& sv = r->slot_visuals[sl];
                 if (sv.cursor < sv.total_tokens && sv.slab.data() != nullptr) {
+                    if (!any_visual) host_vis_idx.assign(num_rows, -1);
                     const bf16_t* src_v =
                         static_cast<const bf16_t*>(sv.slab.data()) + static_cast<size_t>(sv.cursor) * H;
-                    (void)rt::memcpy_d2d_async(
+                    if (rt::memcpy_d2d_async(
                         r->d_visual_batch_rows + static_cast<size_t>(vis_batch_cnt) * H,
-                        src_v, H * sizeof(bf16_t), cstream);
+                        src_v, H * sizeof(bf16_t), cstream) != cudaSuccess) return false;
                     host_vis_idx[i] = static_cast<int32_t>(vis_batch_cnt++);
                     ++sv.cursor;
                     any_visual = true;
@@ -3818,9 +4602,101 @@ bool vt_execute_forward(
         }
     }
     if (any_visual) {
-        (void)rt::memcpy_h2d_async(r->d_row_visual_idx, host_vis_idx.data(), num_rows * sizeof(int32_t), cstream);
+        if (rt::memcpy_h2d_async(r->d_row_visual_idx, host_vis_idx.data(),
+                                 num_rows * sizeof(int32_t), cstream) != cudaSuccess) return false;
     }
 
+    // Bucket just the score stride. Device metadata supplies exact visible lengths.
+    has_any_long_dsa = max_possible_vis > cfg.dsa_index_topk;
+    if (!is_contiguous_prefill && num_rows <= 32u && has_any_long_dsa) {
+        max_possible_vis = std::min(std::bit_ceil(max_possible_vis), cfg.max_position_embeddings);
+    }
+    score_tile_rows = std::min(num_rows, std::max(1u, kDsaScoreBudget / std::max(1u, max_possible_vis)));
+    return !has_any_long_dsa || r->ensure_dsa_score_scratch(score_tile_rows * max_possible_vis);
+}
+
+bool CollectivePass::run_collective(const ForwardCollective& step) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const uint64_t seq = inout_rdma_seq++;
+    bool ok = false;
+    switch (step.op) {
+        case ForwardOp::ReduceF32:
+            ok = r->fabric->ar16_f32(seq, tx_f32, rx_f32, step.count);
+            break;
+        case ForwardOp::ReduceBF16:
+            ok = r->fabric->ar16_bf16(seq, tx_bf16, rx_bf16, step.count);
+            break;
+        case ForwardOp::ReduceToBF16:
+            ok = r->fabric->ar16_f32_to_bf16(seq, tx_f32, rx_bf16, step.count);
+            break;
+        case ForwardOp::PairGather:
+            ok = r->fabric->pair_ag16(seq, r->h_coll_tx, step.count, r->h_coll_rx);
+            break;
+        case ForwardOp::OwnerGather:
+            ok = r->fabric->owner_cache_gather_queries(seq, step.mla_ordinal, r->h_coll_tx, step.count, r->h_coll_rx);
+            break;
+        case ForwardOp::OwnerScatter:
+            ok = r->fabric->owner_cache_scatter_outputs(seq, step.mla_ordinal, r->h_coll_tx, step.count, r->h_coll_rx);
+            break;
+    }
+    rdma_us_accum += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    return ok;
+}
+
+bool CollectivePass::record_collective(const ForwardCollective& step, bool split) {
+    // One entry per fabric call, even when signal and wait are separate nodes.
+    if (recording->steps.size() + 2u >= kDoorbellStride) return false;
+    recording->steps.push_back(step);
+    const uint32_t step_idx = static_cast<uint32_t>(recording->steps.size());
+    if (split) {
+        S16_LAUNCH_KERNEL(s16_gpu_doorbell_signal_only_kernel, 1u, 1u, 0u, cstream, r->d_doorbell, step_idx);
+    } else {
+        S16_LAUNCH_KERNEL(s16_gpu_doorbell_handoff_kernel, 1u, 1u, 0u, cstream, r->d_doorbell, step_idx);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool CollectivePass::collective(ForwardOp op, size_t count, uint32_t mla_ordinal) {
+    if (!launch_ok) return false;
+    const ForwardCollective step{op, count, mla_ordinal, stage};
+    if (recording) return record_collective(step, false);
+    if (!r->fabric || W == 1u) {
+        const size_t bytes = op == ForwardOp::ReduceF32 ? count * sizeof(float) :
+                             op == ForwardOp::ReduceBF16 ? count * sizeof(bf16_t) : count;
+        if (stage == ForwardStage::Dspark) {
+            // Local rollout reads packets and rewrites transitions on the host.
+            if (rt::stream_sync(cstream) != cudaSuccess) return false;
+            std::memcpy(r->h_coll_rx, r->h_coll_tx, bytes);
+            return true;
+        }
+        return rt::memcpy_d2d_async(r->h_coll_rx, r->h_coll_tx, bytes, cstream) == cudaSuccess;
+    }
+    const bool ready = eager_doorbell ? doorbell.signal_eager(inout_rdma_seq) && doorbell.finish()
+                                      : rt::stream_sync(cstream) == cudaSuccess;
+    return ready && run_collective(step);
+}
+
+bool CollectivePass::collective_begin(ForwardOp op, size_t count, uint32_t mla_ordinal) {
+    if (!launch_ok) return false;
+    pending_step = {op, count, mla_ordinal, stage};
+    if (recording) return record_collective(pending_step, true);
+    if (r->fabric && W > 1u && eager_doorbell) return doorbell.signal_eager(inout_rdma_seq);
+    return true;
+}
+
+bool CollectivePass::collective_end() {
+    if (!launch_ok) return false;
+    if (recording) {
+        S16_LAUNCH_KERNEL(s16_gpu_doorbell_wait_only_kernel, 1u, 1u, 0u, cstream,
+                          r->d_doorbell, static_cast<uint32_t>(recording->steps.size()));
+        return cudaGetLastError() == cudaSuccess;
+    }
+    // No eager consumer has been enqueued yet, so only the CPU needs to wait.
+    if (doorbell.active) return doorbell.finish() && run_collective(pending_step);
+    return collective(pending_step.op, pending_step.count, pending_step.mla_ordinal);
+}
+
+bool ForwardPass::enqueue_layers() {
     /* Build physical `write_kv_slots` & short-context (`vis_len <= dsa_index_topk`) `d_phys_topk` on GPU */
     S16_LAUNCH_KERNEL(
         s16_build_mla_write_and_short_phys_topk_kernel, num_rows, 256u, 0u, cstream,
@@ -3828,43 +4704,35 @@ bool vt_execute_forward(
         r->d_write_kv_slots, r->d_phys_topk, r->d_row_need_long_dsa,
         num_rows, r->max_pages_per_slot, cfg.dsa_index_topk, is_contiguous_prefill);
 
-    /* The row kernel already computed the exact visible lengths on the GPU.
-     * Bound score tiles to 16 MiB even at the maximum supported context. */
-    const bool has_any_long_dsa = max_possible_vis > cfg.dsa_index_topk;
-    constexpr uint32_t score_budget = (16u << 20u) / sizeof(float);
-    const uint32_t score_tile_rows = std::min(num_rows, std::max(1u, score_budget / std::max(1u, max_possible_vis)));
-    if (has_any_long_dsa && !r->ensure_dsa_score_scratch(score_tile_rows * max_possible_vis)) return false;
-
-    /* Segmented CUDA Graph eligibility: single-slot (`slot == 0`), exact bucket M <= 32,
-     * short/medium context (`<= dsa_index_topk`), decode/tree-verify without probes */
     const int32_t graph_bkt = sm121::graph_bucket_index(num_rows);
-    const bool seg_graph_active =
-        r->use_cuda_graphs &&
-        (graph_bkt >= 0) &&
-        (num_rows <= 32u) &&
-        single_slot_batch &&
-        (first_slot == 0) &&
-        !is_contiguous_prefill &&
-        !sp16_ep16_prefill_mode &&
-        !record_layer_probes &&
-        !has_any_long_dsa &&
-        !any_visual;
     uint32_t seg_cursor = 0u;
 
+    // Kernel wrappers consume their launch errors. Latch them before a
+    // later successful launch can hide a missing node in a cached graph.
+    auto check_launch = [&](cudaError_t status) {
+        if (status != cudaSuccess) launch_ok = false;
+    };
     auto exec_gpu_segment = [&](auto&& body_fn) {
+        if (!launch_ok) return;
         if (!seg_graph_active) {
             body_fn();
             return;
         }
         const uint32_t sid = seg_cursor++;
         if (r->streams.has_captured_segment(graph_bkt, sid)) {
-            (void)r->streams.launch_captured_segment(graph_bkt, sid);
+            launch_ok = r->streams.launch_captured_segment(graph_bkt, sid) == cudaSuccess;
             return;
         }
         if (r->streams.begin_segment_capture(graph_bkt, sid)) {
             body_fn();
-            if (r->streams.end_segment_capture(graph_bkt, sid)) {
-                (void)r->streams.launch_captured_segment(graph_bkt, sid);
+            check_launch(cudaGetLastError());
+            const bool captured = r->streams.end_segment_capture(graph_bkt, sid);
+            if (!launch_ok) {
+                r->streams.invalidate_all_graphs();
+                return;
+            }
+            if (captured) {
+                launch_ok = r->streams.launch_captured_segment(graph_bkt, sid) == cudaSuccess;
                 return;
             }
         }
@@ -3872,11 +4740,6 @@ bool vt_execute_forward(
     };
 
     /* 1. Vocab-Parallel Embedding Lookup + AR16 + Multimodal Scatter */
-    auto* tx_f32  = reinterpret_cast<float*>(r->h_coll_tx);
-    auto* rx_f32  = reinterpret_cast<float*>(r->h_coll_rx);
-    auto* tx_bf16 = reinterpret_cast<bf16_t*>(r->h_coll_tx);
-    auto* rx_bf16 = reinterpret_cast<bf16_t*>(r->h_coll_rx);
-
     exec_gpu_segment([&]() {
         const dim3 egrid((H + 255u) / 256u, num_rows, 1u);
         S16_LAUNCH_KERNEL(
@@ -3884,10 +4747,9 @@ bool vt_execute_forward(
             r->d_row_meta, r->d_embed_vocab_shard, tx_f32,
             num_rows, H, V_off, V_loc);
     });
-    if (!sync_and_ar16_f32(tx_f32, rx_f32, static_cast<size_t>(num_rows) * H)) return false;
+    if (!collective(ForwardOp::ReduceF32, static_cast<size_t>(num_rows) * H)) return false;
 
     /* Prepare probe & DSpark tap containers */
-    const size_t tap_dim = static_cast<size_t>(cfg.dspark_num_taps) * H;
     if (record_layer_probes) {
         out_result.probe_attn_out.assign(cfg.num_hidden_layers, {});
         out_result.probe_ffn_out.assign(cfg.num_hidden_layers, {});
@@ -3912,24 +4774,48 @@ bool vt_execute_forward(
 
     uint32_t nvb = 0u;
 
-    // Only attention and FFN outputs round immediately after AR16. Read the
-    // completed BF16 shard directly from coherent RX in the next AttnRes.
-    // Every subsequent fabric writer waits on this same compute stream.
+    // AttnRes consumes the BF16 result directly from coherent RX. Probes
+    // and small models retain FP32 inputs to the mixed-precision reduction.
+    const bool fast_bf16_wire = (W == 16u) && (r->fabric != nullptr) &&
+                                !record_layer_probes && (cfg.hidden_size >= 4096u);
     const bool use_mixed_ar = r->fabric && W > 1u;
     bf16_t* sublayer_out = use_mixed_ar ? rx_bf16 : r->d_sublayer_out;
+    auto gemm_bf16_out = [&](const bf16_t* act, const bf16_t* w_bf16, const Mxfp8Mat& w_mxfp8,
+                             bf16_t* out, uint32_t m, uint32_t n, uint32_t k, cudaStream_t st) {
+        if (r->dense_mxfp8_active && !record_layer_probes && w_mxfp8) {
+            check_launch(kernels::launch_gemm_dense_mxfp8_sm121_bf16(
+                act, w_mxfp8.fp8, w_mxfp8.sc, out, m, n, k, st));
+        } else {
+            check_launch(kernels::launch_dense_gemm_bf16_or_mxfp8_wormhole(
+                act, nullptr, nullptr, w_bf16, nullptr, nullptr, out, m, n, k,
+                false, nullptr, nullptr, 0ULL, st));
+        }
+    };
+    auto gemm_f32_out = [&](const bf16_t* act, const bf16_t* w_bf16, const Mxfp8Mat& w_mxfp8,
+                            float* out, uint32_t m, uint32_t n, uint32_t k, cudaStream_t st) {
+        if (r->dense_mxfp8_active && !record_layer_probes && w_mxfp8) {
+            check_launch(kernels::launch_gemm_dense_mxfp8_sm121_f32(
+                act, w_mxfp8.fp8, w_mxfp8.sc, out, m, n, k, st));
+        } else {
+            check_launch(kernels::launch_gemm_bf16_sm121_f32(act, w_bf16, out, m, n, k, st));
+        }
+    };
+    auto project_sublayer = [&](const bf16_t* in, const bf16_t* weights, const Mxfp8Mat& mx, uint32_t k) {
+        if (fast_bf16_wire) {
+            gemm_bf16_out(in, weights, mx, tx_bf16, num_rows, H, k, cstream);
+        } else {
+            gemm_f32_out(in, weights, mx, tx_f32, num_rows, H, k, cstream);
+        }
+    };
     auto reduce_sublayer = [&]() {
         const size_t count = static_cast<size_t>(num_rows) * H;
+        if (fast_bf16_wire) return collective(ForwardOp::ReduceBF16, count);
         if (use_mixed_ar) {
-            if (rt::stream_sync(cstream) != cudaSuccess) return false;
-            const auto t0 = std::chrono::steady_clock::now();
-            if (!r->fabric->ar16_f32_to_bf16(inout_rdma_seq++, tx_f32, rx_bf16, count)) return false;
-            const auto t1 = std::chrono::steady_clock::now();
-            rdma_us_accum += std::chrono::duration<double, std::micro>(t1 - t0).count();
+            return collective(ForwardOp::ReduceToBF16, count);
         } else {
             exec_gpu_segment([&]() {
                 S16_LAUNCH_KERNEL(
-                    s16_cast_f32_to_bf16_kernel,
-                    static_cast<uint32_t>((count + 255u) / 256u), 256u, 0u, cstream,
+                    s16_cast_f32_to_bf16_kernel, s16_vec4_blocks(count), 256u, 0u, cstream,
                     tx_f32, sublayer_out, count);
             });
         }
@@ -3940,6 +4826,7 @@ bool vt_execute_forward(
     for (uint32_t l = 0u; l < cfg.num_hidden_layers; ++l) {
         const auto& ly = r->layers[l];
 
+        stage = cfg.is_kda_layer(l) ? ForwardStage::Kda : ForwardStage::Mla;
         const auto t_attn = std::chrono::steady_clock::now();
         /* 2A. Pre-Attention AttnResidual (`NB=8`) + DSpark Tap Capture + Front-End Projections! */
         const uint32_t cur_nvb    = nvb;
@@ -3964,28 +4851,27 @@ bool vt_execute_forward(
                         any_visual ? r->d_visual_batch_rows : nullptr,
                         any_visual ? r->d_row_visual_idx : nullptr,
                         r->d_x_embed, num_rows, H);
-                    (void)kernels::launch_attn_res_init_l0(
+                    check_launch(kernels::launch_attn_res_init_l0(
                         r->d_x_embed, ly.d_input_ln, r->d_running_p, r->d_res_bank,
-                        r->d_h_in, nullptr, nullptr, num_rows, H, NB, cfg.rms_norm_eps, false, cstream);
+                        r->d_h_in, nullptr, nullptr, num_rows, H, NB, cfg.rms_norm_eps, false, cstream));
                 } else {
                     bf16_t* tap_dst =
                         (prev_tap >= 0 && static_cast<uint32_t>(prev_tap) < cfg.dspark_num_taps)
                             ? (r->d_dspark_planar + static_cast<size_t>(prev_tap) * num_rows * H)
                             : nullptr;
-                    (void)kernels::launch_attn_res_fused_aggregate(
+                    check_launch(kernels::launch_attn_res_fused_aggregate(
                         sublayer_out, r->d_running_p, r->d_res_bank,
                         cur_nvb, snap_after,
                         ly.d_self_res_norm, ly.d_self_res_proj, ly.d_input_ln,
                         record_layer_probes ? r->d_mix_scratch : nullptr, r->d_h_in, nullptr, nullptr, nullptr,
-                        num_rows, H, NB, cfg.rms_norm_eps, false, cstream, tap_dst);
+                        num_rows, H, NB, cfg.rms_norm_eps, false, cstream, tap_dst));
                 }
 
                 /* Fused 6-way `[q; k; v; g; b; f_a]` GEMM when contiguous in slab! */
                 if (ly.kda_in_fused_6) {
                     const uint32_t n_tot = 4u * P_loc + H_loc + Rf_loc;
-                    (void)kernels::launch_gemm_bf16_sm121_f32(
-                        r->d_h_in, ly.d_kda_q_proj, r->d_proj_f32_scratch,
-                        num_rows, n_tot, H, cstream);
+                    gemm_f32_out(r->d_h_in, ly.d_kda_q_proj, ly.mx_kda_q,
+                                 r->d_proj_f32_scratch, num_rows, n_tot, H, cstream);
                     FusedSplit6Desc sp{};
                     sp.num_outs   = 6u;
                     sp.total_cols = n_tot;
@@ -4000,12 +4886,13 @@ bool vt_execute_forward(
                         s16_split_fused_f32_outputs_kernel, sgrid, 256u, 0u, cstream,
                         r->d_proj_f32_scratch, sp, num_rows);
                 } else {
-                    (void)kernels::launch_dense_gemm_bf16_or_mxfp8_wormhole(r->d_h_in, nullptr, nullptr, ly.d_kda_q_proj, nullptr, nullptr, r->d_q_raw, num_rows, P_loc, H, false, nullptr, nullptr, 0ULL, cstream);
-                    (void)kernels::launch_dense_gemm_bf16_or_mxfp8_wormhole(r->d_h_in, nullptr, nullptr, ly.d_kda_k_proj, nullptr, nullptr, r->d_k_raw, num_rows, P_loc, H, false, nullptr, nullptr, 0ULL, cstream);
-                    (void)kernels::launch_dense_gemm_bf16_or_mxfp8_wormhole(r->d_h_in, nullptr, nullptr, ly.d_kda_v_proj, nullptr, nullptr, r->d_v_raw, num_rows, P_loc, H, false, nullptr, nullptr, 0ULL, cstream);
-                    (void)kernels::launch_dense_gemm_bf16_or_mxfp8_wormhole(r->d_h_in, nullptr, nullptr, ly.d_attn_g_proj, nullptr, nullptr, r->d_g_out, num_rows, P_loc, H, false, nullptr, nullptr, 0ULL, cstream);
-                    (void)kernels::launch_dense_gemm_bf16_or_mxfp8_wormhole(r->d_h_in, nullptr, nullptr, ly.d_kda_b_proj, nullptr, nullptr, r->d_b_raw, num_rows, H_loc, H, false, nullptr, nullptr, 0ULL, cstream);
-                    (void)kernels::launch_dense_gemm_bf16_or_mxfp8_wormhole(r->d_h_in, nullptr, nullptr, ly.d_kda_f_a_proj, nullptr, nullptr, fa_dst, num_rows, Rf_loc, H, false, nullptr, nullptr, 0ULL, cstream);
+                    gemm_bf16_out(r->d_h_in, ly.d_kda_q_proj, ly.mx_kda_q, r->d_q_raw, num_rows, P_loc, H, cstream);
+                    gemm_bf16_out(r->d_h_in, ly.d_kda_k_proj, ly.mx_kda_k, r->d_k_raw, num_rows, P_loc, H, cstream);
+                    gemm_bf16_out(r->d_h_in, ly.d_kda_v_proj, ly.mx_kda_v, r->d_v_raw, num_rows, P_loc, H, cstream);
+                    gemm_bf16_out(r->d_h_in, ly.d_attn_g_proj, ly.mx_attn_g,
+                                  r->d_g_out, num_rows, P_loc, H, cstream);
+                    gemm_bf16_out(r->d_h_in, ly.d_kda_b_proj, ly.mx_kda_b, r->d_b_raw, num_rows, H_loc, H, cstream);
+                    gemm_bf16_out(r->d_h_in, ly.d_kda_f_a_proj, ly.mx_kda_fa, fa_dst, num_rows, Rf_loc, H, cstream);
                 }
             });
 
@@ -4022,7 +4909,7 @@ bool vt_execute_forward(
 
             /* 2-Hop `PAIR_AG16` on forget bottleneck `f_a` (`[num_rows, Rf_loc]` BF16 = `16 B/row`) */
             if (!ly.kda_fa_replicated) {
-                if (!sync_and_ag16_bytes(tx_bf16, static_cast<size_t>(num_rows) * Rf_loc * sizeof(bf16_t), rx_bf16)) return false;
+                if (!collective(ForwardOp::PairGather, static_cast<size_t>(num_rows) * Rf_loc * sizeof(bf16_t))) return false;
             }
 
             exec_gpu_segment([&]() {
@@ -4035,9 +4922,8 @@ bool vt_execute_forward(
                     (void)rt::memcpy_d2d_async(r->d_fa_full, rx_bf16, static_cast<size_t>(num_rows) * Rf * sizeof(bf16_t), cstream);
                 }
 
-                (void)kernels::launch_dense_gemm_bf16_or_mxfp8_wormhole(
-                    r->d_fa_full, nullptr, nullptr, ly.d_kda_f_b_proj, nullptr, nullptr,
-                    r->d_a_raw, num_rows, P_loc, Rf, false, nullptr, nullptr, 0ULL, cstream);
+                gemm_bf16_out(r->d_fa_full, ly.d_kda_f_b_proj, ly.mx_kda_fb,
+                              r->d_a_raw, num_rows, P_loc, Rf, cstream);
 
                 // Linear prefill points at the one active slot. Packed verification
                 // passes the layer base and selects physical slots inside the kernels.
@@ -4045,18 +4931,18 @@ bool vt_execute_forward(
                     (is_contiguous_prefill ? static_cast<uint32_t>(first_slot) : 0u);
                 bf16_t* conv = r->d_kda_conv_state + state_idx * 9u * P_loc;
                 float* ssm = r->d_kda_ssm_state + state_idx * P_loc * D_kda;
-                (void)kernels::launch_kda_fused_conv_silu_l2_gate(
+                check_launch(kernels::launch_kda_fused_conv_silu_l2_gate(
                     r->d_q_raw, r->d_k_raw, r->d_v_raw, nullptr,
                     ly.d_kda_q_conv1d, ly.d_kda_k_conv1d, ly.d_kda_v_conv1d, conv,
                     r->d_a_raw, ly.d_kda_a_log, ly.d_kda_dt_bias, r->d_b_raw,
                     r->d_q_hat, r->d_k_hat, r->d_v_conv, r->d_g_log, r->d_beta,
                     num_rows, H_loc, D_kda, cfg.kda_l2_norm_eps, cfg.kda_gate_lower_bound,
-                    cstream, is_contiguous_prefill ? nullptr : r->d_row_meta);
+                    cstream, is_contiguous_prefill ? nullptr : r->d_row_meta));
 
                 if (is_contiguous_prefill) {
-                    (void)kernels::launch_kda_linear_prefill(
+                    check_launch(kernels::launch_kda_linear_prefill(
                         r->d_q_hat, r->d_k_hat, r->d_v_conv, r->d_g_log, r->d_beta,
-                        ssm, r->d_kda_attn_f32, num_rows, H_loc, D_kda, cstream);
+                        ssm, r->d_kda_attn_f32, num_rows, H_loc, D_kda, cstream));
                     S16_LAUNCH_KERNEL(
                         s16_kda_update_prefill_conv_hist_kernel,
                         (P_loc + 127u) / 128u, 128u, 0u, cstream,
@@ -4064,12 +4950,12 @@ bool vt_execute_forward(
                 } else {
                     const size_t vec = static_cast<size_t>(ko) * r->delta_pool_rows * P_loc;
                     const size_t sc = static_cast<size_t>(ko) * r->delta_pool_rows * H_loc;
-                    (void)kernels::launch_kda_delta_log_tree_verify(
+                    check_launch(kernels::launch_kda_delta_log_tree_verify(
                         r->d_q_hat, r->d_k_hat, r->d_v_conv, r->d_g_log, r->d_beta,
                         nullptr, ssm, r->d_kda_attn_f32,
                         r->d_delta_k_f32 + vec, r->d_delta_v_f32 + vec, r->d_delta_g_f32 + vec,
                         r->d_delta_beta_f32 + sc, static_cast<uint32_t>(kda_spans.size()),
-                        num_rows, H_loc, D_kda, cstream, r->d_kda_spans, r->d_row_meta);
+                        num_rows, H_loc, D_kda, cstream, r->d_kda_spans, r->d_row_meta));
                     const dim3 pgrid((P_loc + 127u) / 128u, num_rows, 1u);
                     S16_LAUNCH_KERNEL(
                         s16_kda_pack_verify_raw_qkv_kernel, pgrid, 128u, 0u, cstream,
@@ -4077,13 +4963,11 @@ bool vt_execute_forward(
                         r->d_raw_qkv_bf16 + vec * 3u, 0u, num_rows, P_loc);
                 }
 
-                (void)kernels::launch_kda_fused_rmsnorm_gated(
+                check_launch(kernels::launch_kda_fused_rmsnorm_gated(
                     r->d_kda_attn_f32, r->d_g_out, ly.d_kda_o_norm,
-                    r->d_attn_gated_bf16, num_rows, H_loc, D_kda, cfg.rms_norm_eps, cstream);
+                    r->d_attn_gated_bf16, num_rows, H_loc, D_kda, cfg.rms_norm_eps, cstream));
 
-                (void)kernels::launch_gemm_bf16_sm121_f32(
-                    r->d_attn_gated_bf16, ly.d_attn_o_proj, tx_f32,
-                    num_rows, H, P_loc, cstream);
+                project_sublayer(r->d_attn_gated_bf16, ly.d_attn_o_proj, ly.mx_attn_o, P_loc);
             });
 
             if (!reduce_sublayer()) return false;
@@ -4114,54 +4998,71 @@ bool vt_execute_forward(
                         any_visual ? r->d_visual_batch_rows : nullptr,
                         any_visual ? r->d_row_visual_idx : nullptr,
                         r->d_x_embed, num_rows, H);
-                    (void)kernels::launch_attn_res_init_l0(
+                    check_launch(kernels::launch_attn_res_init_l0(
                         r->d_x_embed, ly.d_input_ln, r->d_running_p, r->d_res_bank,
-                        r->d_h_in, nullptr, nullptr, num_rows, H, NB, cfg.rms_norm_eps, false, cstream);
+                        r->d_h_in, nullptr, nullptr, num_rows, H, NB, cfg.rms_norm_eps, false, cstream));
                 } else {
                     bf16_t* tap_dst =
                         (prev_tap >= 0 && static_cast<uint32_t>(prev_tap) < cfg.dspark_num_taps)
                             ? (r->d_dspark_planar + static_cast<size_t>(prev_tap) * num_rows * H)
                             : nullptr;
-                    (void)kernels::launch_attn_res_fused_aggregate(
+                    check_launch(kernels::launch_attn_res_fused_aggregate(
                         sublayer_out, r->d_running_p, r->d_res_bank,
                         cur_nvb, snap_after,
                         ly.d_self_res_norm, ly.d_self_res_proj, ly.d_input_ln,
                         record_layer_probes ? r->d_mix_scratch : nullptr, r->d_h_in, nullptr, nullptr, nullptr,
-                        num_rows, H, NB, cfg.rms_norm_eps, false, cstream, tap_dst);
+                        num_rows, H, NB, cfg.rms_norm_eps, false, cstream, tap_dst));
                 }
 
+                // Use the same (N=Rq,K=H) projection for every verification
+                // width. The aligned GEMM picks its K partition from N,K.
+                if (ly.mla_qa_replicated) {
+                    gemm_bf16_out(r->d_h_in, ly.d_mla_q_a_proj_repl, ly.mx_mla_qa,
+                                  r->d_cq_norm, num_rows, Rq, H, cstream);
+                }
                 if (ly.mla_front_fused) {
-                    const uint32_t n_tot = Rq_loc + Didx + Hidx + O_loc + ((owned_slot >= 0) ? Kva : 0u);
-                    (void)kernels::launch_gemm_bf16_sm121_f32(
-                        r->d_h_in, ly.d_mla_q_a_proj, r->d_proj_f32_scratch,
-                        num_rows, n_tot, H, cstream);
+                    // Binding checked that wk starts the contiguous tail
+                    // immediately after the local q_a rows.
+                    const uint32_t prefix = ly.mla_qa_replicated ? 0u : Rq_loc;
+                    const auto* front = ly.mla_qa_replicated ? ly.d_dsa_wk : ly.d_mla_q_a_proj;
+                    const uint32_t n_tot = prefix + Didx + Hidx + O_loc + ((owned_slot >= 0) ? Kva : 0u);
+                    gemm_f32_out(r->d_h_in, front, ly.mx_mla_front,
+                                 r->d_proj_f32_scratch, num_rows, n_tot, H, cstream);
                     FusedSplit6Desc sp{};
-                    sp.num_outs   = (owned_slot >= 0) ? 5u : 4u;
                     sp.total_cols = n_tot;
-                    sp.dst[0] = tx_bf16;         sp.cols[0] = Rq_loc; sp.col_offs[0] = 0u;
-                    sp.dst[1] = r->d_dsa_k_raw;  sp.cols[1] = Didx;   sp.col_offs[1] = Rq_loc;
-                    sp.dst[2] = r->d_dsa_w_full; sp.cols[2] = Hidx;   sp.col_offs[2] = Rq_loc + Didx;
-                    sp.dst[3] = r->d_g_out;      sp.cols[3] = O_loc;  sp.col_offs[3] = Rq_loc + Didx + Hidx;
-                    if (owned_slot >= 0) {
-                        sp.dst[4] = r->d_mla_kva;
-                        sp.cols[4] = Kva;
-                        sp.col_offs[4] = Rq_loc + Didx + Hidx + O_loc;
-                    }
+                    auto add_output = [&](bf16_t* dst, uint32_t cols) {
+                        const uint32_t i = sp.num_outs++;
+                        sp.dst[i] = dst;
+                        sp.cols[i] = cols;
+                        if (i) sp.col_offs[i] = sp.col_offs[i - 1u] + sp.cols[i - 1u];
+                    };
+                    if (prefix) add_output(tx_bf16, prefix);
+                    add_output(r->d_dsa_k_raw, Didx);
+                    add_output(r->d_dsa_w_full, Hidx);
+                    add_output(r->d_g_out, O_loc);
+                    if (owned_slot >= 0) add_output(r->d_mla_kva, Kva);
                     const dim3 sgrid((n_tot + 255u) / 256u, num_rows, 1u);
                     S16_LAUNCH_KERNEL(
                         s16_split_fused_f32_outputs_kernel, sgrid, 256u, 0u, cstream,
                         r->d_proj_f32_scratch, sp, num_rows);
                 } else {
-                    (void)kernels::launch_dense_gemm_bf16_or_mxfp8_wormhole(r->d_h_in, nullptr, nullptr, ly.d_mla_q_a_proj, nullptr, nullptr, tx_bf16, num_rows, Rq_loc, H, false, nullptr, nullptr, 0ULL, cstream);
-                    (void)kernels::launch_dense_gemm_bf16_or_mxfp8_wormhole(r->d_h_in, nullptr, nullptr, ly.d_dsa_wk, nullptr, nullptr, r->d_dsa_k_raw, num_rows, Didx, H, false, nullptr, nullptr, 0ULL, cstream);
-                    (void)kernels::launch_dense_gemm_bf16_or_mxfp8_wormhole(r->d_h_in, nullptr, nullptr, ly.d_attn_g_proj, nullptr, nullptr, r->d_g_out, num_rows, O_loc, H, false, nullptr, nullptr, 0ULL, cstream);
+                    if (!ly.mla_qa_replicated) {
+                        gemm_bf16_out(r->d_h_in, ly.d_mla_q_a_proj, ly.mx_mla_qa,
+                                      tx_bf16, num_rows, Rq_loc, H, cstream);
+                    }
+                    gemm_bf16_out(r->d_h_in, ly.d_dsa_wk, ly.mx_dsa_wk, r->d_dsa_k_raw, num_rows, Didx, H, cstream);
+                    gemm_bf16_out(r->d_h_in, ly.d_attn_g_proj, ly.mx_attn_g,
+                                  r->d_g_out, num_rows, O_loc, H, cstream);
                     if (owned_slot >= 0) {
-                        (void)kernels::launch_dense_gemm_bf16_or_mxfp8_wormhole(r->d_h_in, nullptr, nullptr, ly.d_mla_kv_a_proj, nullptr, nullptr, r->d_mla_kva, num_rows, Kva, H, false, nullptr, nullptr, 0ULL, cstream);
+                        gemm_bf16_out(r->d_h_in, ly.d_mla_kv_a_proj, ly.mx_mla_kva,
+                                      r->d_mla_kva, num_rows, Kva, H, cstream);
                     }
                     if (ly.d_dsa_w_proj_all != nullptr) {
-                        (void)kernels::launch_dense_gemm_bf16_or_mxfp8_wormhole(r->d_h_in, nullptr, nullptr, ly.d_dsa_w_proj_all, nullptr, nullptr, r->d_dsa_w_full, num_rows, Hidx, H, false, nullptr, nullptr, 0ULL, cstream);
+                        gemm_bf16_out(r->d_h_in, ly.d_dsa_w_proj_all, ly.mx_dsa_w_proj,
+                                      r->d_dsa_w_full, num_rows, Hidx, H, cstream);
                     } else if (has_any_long_dsa) {
-                        (void)kernels::launch_dense_gemm_bf16_or_mxfp8_wormhole(r->d_h_in, nullptr, nullptr, ly.d_dsa_w_proj_loc, nullptr, nullptr, r->d_dsa_w_full, num_rows, Hidx_loc, H, false, nullptr, nullptr, 0ULL, cstream);
+                        gemm_bf16_out(r->d_h_in, ly.d_dsa_w_proj_loc, ly.mx_dsa_w_proj,
+                                      r->d_dsa_w_full, num_rows, Hidx_loc, H, cstream);
                     }
                 }
             });
@@ -4177,8 +5078,8 @@ bool vt_execute_forward(
                 if (!record_bf16_probe(mix_src, static_cast<size_t>(num_rows) * H, out_result.probe_attnres_mix[l])) return false;
             }
 
-            /* `PAIR_AG16` on `q_a_proj` (`[num_rows, Rq_loc]` BF16) */
-            if (!sync_and_ag16_bytes(tx_bf16, static_cast<size_t>(num_rows) * Rq_loc * sizeof(bf16_t), rx_bf16)) return false;
+            if (!ly.mla_qa_replicated &&
+                !collective(ForwardOp::PairGather, static_cast<size_t>(num_rows) * Rq_loc * sizeof(bf16_t))) return false;
 
             DsaIndexKTokenEntry* dsa_layer_pool =
                 r->d_dsa_kv_pool + static_cast<size_t>(mo) * r->max_kv_pages * kKvPageTokens;
@@ -4188,24 +5089,21 @@ bool vt_execute_forward(
                     : nullptr;
 
             exec_gpu_segment([&]() {
-                if (W > 1u) {
-                    const dim3 tgrid((Rq + 255u) / 256u, num_rows, 1u);
+                if (!ly.mla_qa_replicated && W > 1u) {
                     S16_LAUNCH_KERNEL(
-                        s16_transpose_ag16_bf16_kernel, tgrid, 256u, 0u, cstream,
-                        rx_bf16, r->d_cq_raw, W, num_rows, Rq_loc);
+                        s16_transpose_ag16_rmsnorm_bf16_kernel, num_rows, 256u, Rq * sizeof(bf16_t), cstream,
+                        rx_bf16, ly.d_mla_q_a_ln, r->d_cq_norm, num_rows, Rq, Rq_loc, cfg.rms_norm_eps);
                 } else {
-                    (void)rt::memcpy_d2d_async(r->d_cq_raw, rx_bf16, static_cast<size_t>(num_rows) * Rq * sizeof(bf16_t), cstream);
+                    S16_LAUNCH_KERNEL(
+                        s16_rmsnorm_bf16_rows_kernel, num_rows, 256u, 0u, cstream,
+                        ly.mla_qa_replicated ? r->d_cq_norm : rx_bf16,
+                        ly.d_mla_q_a_ln, r->d_cq_norm, num_rows, Rq, cfg.rms_norm_eps);
                 }
-
-                S16_LAUNCH_KERNEL(
-                    s16_rmsnorm_bf16_rows_kernel, num_rows, 256u, 0u, cstream,
-                    r->d_cq_raw, ly.d_mla_q_a_ln, r->d_cq_norm, num_rows, Rq, cfg.rms_norm_eps);
 
                 if (ly.mla_qb_wqb_fused && has_any_long_dsa) {
                     const uint32_t n_tot = H_loc * D_qk + Hidx_loc * Didx;
-                    (void)kernels::launch_gemm_bf16_sm121_f32(
-                        r->d_cq_norm, ly.d_mla_q_b_proj, r->d_proj_f32_scratch,
-                        num_rows, n_tot, Rq, cstream);
+                    gemm_f32_out(r->d_cq_norm, ly.d_mla_q_b_proj, ly.mx_mla_qb,
+                                 r->d_proj_f32_scratch, num_rows, n_tot, Rq, cstream);
                     FusedSplit6Desc sp{};
                     sp.num_outs   = 2u;
                     sp.total_cols = n_tot;
@@ -4216,23 +5114,21 @@ bool vt_execute_forward(
                         s16_split_fused_f32_outputs_kernel, sgrid, 256u, 0u, cstream,
                         r->d_proj_f32_scratch, sp, num_rows);
                 } else {
-                    (void)kernels::launch_dense_gemm_bf16_or_mxfp8_wormhole(
-                        r->d_cq_norm, nullptr, nullptr, ly.d_mla_q_b_proj, nullptr, nullptr,
-                        r->d_mla_qb, num_rows, H_loc * D_qk, Rq, false, nullptr, nullptr, 0ULL, cstream);
+                    gemm_bf16_out(r->d_cq_norm, ly.d_mla_q_b_proj, ly.mx_mla_qb,
+                                  r->d_mla_qb, num_rows, H_loc * D_qk, Rq, cstream);
                     if (has_any_long_dsa) {
-                        (void)kernels::launch_dense_gemm_bf16_or_mxfp8_wormhole(
-                            r->d_cq_norm, nullptr, nullptr, ly.d_dsa_wq_b, nullptr, nullptr,
-                            r->d_dsa_q_loc, num_rows, Hidx_loc * Didx, Rq, false, nullptr, nullptr, 0ULL, cstream);
+                        gemm_bf16_out(r->d_cq_norm, ly.d_dsa_wq_b, ly.mx_dsa_wqb,
+                                      r->d_dsa_q_loc, num_rows, Hidx_loc * Didx, Rq, cstream);
                     }
                 }
 
                 /* Write replicated 132B FP8 `DsaIndexKTokenEntry` on ALL ranks (pass total_kv_len=0 to skip scan here!) */
-                (void)kernels::launch_dsa_indexer_strict_nope(
+                check_launch(kernels::launch_dsa_indexer_strict_nope(
                     r->d_dsa_q_loc, r->d_dsa_k_raw, r->d_dsa_w_full,
                     ly.d_dsa_k_gamma, ly.d_dsa_k_beta,
                     dsa_layer_pool, r->d_write_kv_slots, nullptr, nullptr,
                     nullptr, nullptr,
-                    num_rows, 0u, Hidx, Didx, cfg.dsa_index_topk, cfg.dsa_layernorm_eps, cstream);
+                    num_rows, 0u, Hidx, Didx, cfg.dsa_index_topk, cfg.dsa_layernorm_eps, cstream));
 
                 /* Owner rank writes 656B `MlaFp8TokenEntry` into local `OwnerCache` page pool */
                 if (owned_slot >= 0) {
@@ -4249,8 +5145,7 @@ bool vt_execute_forward(
                     (void)rt::memcpy_d2d_async(
                         tx_bf16, r->d_dsa_q_loc,
                         static_cast<size_t>(num_rows) * Hidx_loc * Didx * sizeof(bf16_t), cstream);
-                    if (!sync_and_ag16_bytes(
-                        tx_bf16, static_cast<size_t>(num_rows) * Hidx_loc * Didx * sizeof(bf16_t), rx_bf16)) return false;
+                    if (!collective(ForwardOp::PairGather, static_cast<size_t>(num_rows) * Hidx_loc * Didx * sizeof(bf16_t))) return false;
                     const dim3 tgrid((Hidx * Didx + 255u) / 256u, num_rows, 1u);
                     S16_LAUNCH_KERNEL(
                         s16_transpose_ag16_bf16_kernel, tgrid, 256u, 0u, cstream,
@@ -4260,8 +5155,7 @@ bool vt_execute_forward(
                         (void)rt::memcpy_d2d_async(
                             tx_bf16, r->d_dsa_w_full,
                             static_cast<size_t>(num_rows) * Hidx_loc * sizeof(bf16_t), cstream);
-                        if (!sync_and_ag16_bytes(
-                            tx_bf16, static_cast<size_t>(num_rows) * Hidx_loc * sizeof(bf16_t), rx_bf16)) return false;
+                        if (!collective(ForwardOp::PairGather, static_cast<size_t>(num_rows) * Hidx_loc * sizeof(bf16_t))) return false;
                         const dim3 twgrid((Hidx + 255u) / 256u, num_rows, 1u);
                         S16_LAUNCH_KERNEL(
                             s16_transpose_ag16_bf16_kernel, twgrid, 256u, 0u, cstream,
@@ -4273,10 +5167,21 @@ bool vt_execute_forward(
                         static_cast<size_t>(num_rows) * Hidx * Didx * sizeof(bf16_t), cstream);
                 }
 
-                // Only an MLA owner dereferences the selected physical pages.
-                // All ranks still participate in the query gather above.
-                const uint32_t score_rows = owned_slot >= 0 ? num_rows : 0u;
-                for (uint32_t base = 0u; base < score_rows; base += score_tile_rows) {
+                // The owner gather lays out slice p at p * chunk_rows, so
+                // padding is strictly beyond num_rows even for empty slices.
+                constexpr uint32_t ways = S16ClusterTopology::kOwnerCacheWays;
+                const uint32_t chunk_rows = (num_rows + ways - 1u) / ways;
+                const size_t row_bytes = cfg.dsa_index_topk * sizeof(int32_t);
+                const size_t slice_bytes = chunk_rows * row_bytes;
+                const bool split = owner_cache && num_rows >= ways &&
+                    static_cast<size_t>(num_rows) * max_possible_vis >= 131072u &&
+                    slice_bytes <= r->coll_half_bytes / ways;
+                const uint32_t begin = split ? std::min(num_rows, r->topo.entry(R).island_pos * chunk_rows) : 0u;
+                const uint32_t end = split ? std::min(num_rows, begin + chunk_rows)
+                                           : (owned_slot >= 0 ? num_rows : 0u);
+                // Score in device memory. The scorer uses this buffer as packed
+                // query scratch and leaves precomputed short rows untouched.
+                for (uint32_t base = begin; base < end; base += score_tile_rows) {
                     const kernels::DsaPagedBatch batch{
                         r->d_row_meta, r->d_row_need_long_dsa, r->d_slot_seq_lens,
                         r->max_pages_per_slot, base};
@@ -4286,59 +5191,80 @@ bool vt_execute_forward(
                         dsa_layer_pool, r->d_slot_page_tables, batch,
                         static_cast<float*>(r->dsa_score_slab.data()),
                         r->d_phys_topk + static_cast<size_t>(base) * cfg.dsa_index_topk,
-                        std::min(num_rows - base, score_tile_rows), max_possible_vis,
+                        std::min(end - base, score_tile_rows), max_possible_vis,
                         Hidx, Didx, cfg.dsa_index_topk, cstream);
                     if (status != cudaSuccess) return false;
+                }
+                if (split) {
+                    const size_t bytes = (end - begin) * row_bytes;
+                    const auto* indices = r->d_phys_topk + static_cast<size_t>(begin) * cfg.dsa_index_topk;
+                    if (rt::memcpy_d2d_async(r->h_coll_tx, indices, bytes, cstream) != cudaSuccess) return false;
+                    if (bytes < slice_bytes && cudaMemsetAsync(r->h_coll_tx + bytes, 0xff,
+                            slice_bytes - bytes, cstream) != cudaSuccess) return false;
+                    if (!collective(ForwardOp::OwnerGather, slice_bytes, mo)) return false;
+                    if (owned_slot >= 0 && rt::memcpy_d2d_async(r->d_phys_topk, r->h_coll_rx,
+                            num_rows * row_bytes, cstream) != cudaSuccess) return false;
                 }
             }
 
             /* Matrix-absorbed `q_abs_local = [q_nope * W_kc | q_pe]` -> 1-hop OwnerCache Gather/Scatter */
             const size_t q_abs_elems = static_cast<size_t>(num_rows) * H_loc * Kva;
             const size_t ctx_elems   = static_cast<size_t>(num_rows) * H_loc * Rkv;
+            const bool owner_bf16 = owner_cache && fast_bf16_wire;
+            const size_t wire_bytes = owner_bf16 ? sizeof(bf16_t) : sizeof(float);
+            // Each coherent half holds all eight FP32 shards, even for prefill.
+            // Alternate halves for expansion and packing so no cast aliases its
+            // input. Only a single local shard needs projection scratch.
+            float* local_q = owner_bf16 ? (H_loc * Kva <= H ? r->d_proj_f32_scratch : rx_f32) : tx_f32;
+            float* local_ctx = owner_bf16 ? (H_loc * Rkv <= H ? r->d_proj_f32_scratch : tx_f32) : rx_f32;
+            auto pack_tx = [&](const float* src, size_t n) {
+                S16_LAUNCH_KERNEL(s16_cast_f32_to_bf16_kernel, s16_vec4_blocks(n),
+                                  256u, 0u, cstream, src, tx_bf16, n);
+            };
+            auto expand_rx = [&](float* dst, size_t n) {
+                S16_LAUNCH_KERNEL(s16_cast_bf16_to_f32_kernel, s16_vec4_blocks(n),
+                                  256u, 0u, cstream, rx_bf16, dst, n);
+            };
 
             exec_gpu_segment([&]() {
-                (void)kernels::launch_owner_mla_absorb(
-                    r->d_mla_qb, ly.d_w_kc, tx_f32, num_rows, H_loc, D_nope, D_pe, Rkv, cstream);
+                check_launch(kernels::launch_owner_mla_absorb(
+                    r->d_mla_qb, ly.d_w_kc, local_q, num_rows, H_loc, D_nope, D_pe, Rkv, cstream));
+                if (owner_bf16) pack_tx(local_q, q_abs_elems);
             });
 
-            if (r->fabric && W == 16u && !(r->init_cfg.init_flags & S16_INIT_FLAG_REPLICATE_MLA)) {
-                if (rt::stream_sync(cstream) != cudaSuccess) return false;
-                const auto t0 = std::chrono::steady_clock::now();
-                if (!r->fabric->owner_cache_gather_queries(
-                    inout_rdma_seq++, mo, tx_f32, q_abs_elems * sizeof(float), rx_f32)) return false;
-                const auto t1 = std::chrono::steady_clock::now();
-                rdma_us_accum += std::chrono::duration<double, std::micro>(t1 - t0).count();
+            if (owner_cache) {
+                // Non-owners record both handoffs with no intervening MLA kernel.
+                if (!collective(ForwardOp::OwnerGather, q_abs_elems * wire_bytes, mo)) return false;
 
                 if (owned_slot >= 0) {
                     exec_gpu_segment([&]() {
-                        (void)kernels::launch_owner_sparse_mla(
-                            rx_f32, mla_layer_pool, r->d_phys_topk, tx_f32,
-                            8u, num_rows, H_loc, Rkv, D_nope, D_pe, cfg.dsa_index_topk, cstream);
+                        constexpr uint32_t ways = S16ClusterTopology::kOwnerCacheWays;
+                        float* queries = owner_bf16 ? tx_f32 : rx_f32;
+                        float* contexts = owner_bf16 ? rx_f32 : tx_f32;
+                        if (owner_bf16) expand_rx(queries, ways * q_abs_elems);
+                        check_launch(kernels::launch_owner_sparse_mla(
+                            queries, mla_layer_pool, r->d_phys_topk, contexts,
+                            ways, num_rows, H_loc, Rkv, D_nope, D_pe, cfg.dsa_index_topk, cstream));
+                        if (owner_bf16) pack_tx(contexts, ways * ctx_elems);
                     });
                 }
 
-                if (rt::stream_sync(cstream) != cudaSuccess) return false;
-                const auto t2 = std::chrono::steady_clock::now();
-                if (!r->fabric->owner_cache_scatter_outputs(
-                    inout_rdma_seq++, mo, tx_f32, ctx_elems * sizeof(float), rx_f32)) return false;
-                const auto t3 = std::chrono::steady_clock::now();
-                rdma_us_accum += std::chrono::duration<double, std::micro>(t3 - t2).count();
+                if (!collective(ForwardOp::OwnerScatter, ctx_elems * wire_bytes, mo)) return false;
             } else {
                 exec_gpu_segment([&]() {
-                    (void)kernels::launch_owner_sparse_mla(
+                    check_launch(kernels::launch_owner_sparse_mla(
                         tx_f32, mla_layer_pool, r->d_phys_topk, rx_f32,
-                        1u, num_rows, H_loc, Rkv, D_nope, D_pe, cfg.dsa_index_topk, cstream);
+                        1u, num_rows, H_loc, Rkv, D_nope, D_pe, cfg.dsa_index_topk, cstream));
                 });
             }
 
             exec_gpu_segment([&]() {
-                (void)kernels::launch_owner_mla_project(
-                    rx_f32, ly.d_w_vc_t, r->d_g_out, r->d_attn_gated_bf16,
-                    num_rows, H_loc, Rkv, D_v, cstream);
+                if (owner_bf16) expand_rx(local_ctx, ctx_elems);
+                check_launch(kernels::launch_owner_mla_project(
+                    local_ctx, ly.d_w_vc_t, r->d_g_out, r->d_attn_gated_bf16,
+                    num_rows, H_loc, Rkv, D_v, cstream));
 
-                (void)kernels::launch_gemm_bf16_sm121_f32(
-                    r->d_attn_gated_bf16, ly.d_attn_o_proj, tx_f32,
-                    num_rows, H, O_loc, cstream);
+                project_sublayer(r->d_attn_gated_bf16, ly.d_attn_o_proj, ly.mx_attn_o, O_loc);
             });
 
             if (!reduce_sublayer()) return false;
@@ -4348,6 +5274,7 @@ bool vt_execute_forward(
             if (!record_bf16_probe(sublayer_out, static_cast<size_t>(num_rows) * H, out_result.probe_attn_out[l])) return false;
         }
 
+        stage = ForwardStage::Ffn;
         const auto t_ffn = std::chrono::steady_clock::now();
         const double layer_attn = std::chrono::duration<double, std::micro>(t_ffn - t_attn).count();
         attn_us += layer_attn;
@@ -4358,17 +5285,16 @@ bool vt_execute_forward(
         if (cfg.is_dense_mlp_layer(l)) {
             const uint32_t I_loc = cfg.intermediate_size / W;
             exec_gpu_segment([&]() {
-                (void)kernels::launch_attn_res_fused_aggregate(
+                check_launch(kernels::launch_attn_res_fused_aggregate(
                     sublayer_out, r->d_running_p, r->d_res_bank,
                     ffn_nvb, false,
                     ly.d_mlp_res_norm, ly.d_mlp_res_proj, ly.d_post_attn_ln,
                     nullptr, r->d_h_in, nullptr, nullptr, nullptr,
-                    num_rows, H, NB, cfg.rms_norm_eps, false, cstream);
+                    num_rows, H, NB, cfg.rms_norm_eps, false, cstream));
 
                 if (ly.dense_gu_fused) {
-                    (void)kernels::launch_dense_gemm_bf16_or_mxfp8_wormhole(
-                        r->d_h_in, nullptr, nullptr, ly.d_dense_gate, nullptr, nullptr,
-                        r->d_ffn_gu_bf16, num_rows, 2u * I_loc, H, false, nullptr, nullptr, 0ULL, cstream);
+                    gemm_bf16_out(r->d_h_in, ly.d_dense_gate, ly.mx_dense_gate,
+                                  r->d_ffn_gu_bf16, num_rows, 2u * I_loc, H, cstream);
                     const dim3 sgrid((I_loc + 255u) / 256u, num_rows, 1u);
                     S16_LAUNCH_KERNEL(
                         s16_situ_and_mul_bf16_kernel, sgrid, 256u, 0u, cstream,
@@ -4377,8 +5303,8 @@ bool vt_execute_forward(
                 } else {
                     bf16_t* g_buf = r->d_ffn_gu_bf16;
                     bf16_t* u_buf = r->d_ffn_gu_bf16 + static_cast<size_t>(num_rows) * I_loc;
-                    (void)kernels::launch_dense_gemm_bf16_or_mxfp8_wormhole(r->d_h_in, nullptr, nullptr, ly.d_dense_gate, nullptr, nullptr, g_buf, num_rows, I_loc, H, false, nullptr, nullptr, 0ULL, cstream);
-                    (void)kernels::launch_dense_gemm_bf16_or_mxfp8_wormhole(r->d_h_in, nullptr, nullptr, ly.d_dense_up, nullptr, nullptr, u_buf, num_rows, I_loc, H, false, nullptr, nullptr, 0ULL, cstream);
+                    gemm_bf16_out(r->d_h_in, ly.d_dense_gate, ly.mx_dense_gate, g_buf, num_rows, I_loc, H, cstream);
+                    gemm_bf16_out(r->d_h_in, ly.d_dense_up, ly.mx_dense_up, u_buf, num_rows, I_loc, H, cstream);
                     const dim3 sgrid((I_loc + 255u) / 256u, num_rows, 1u);
                     S16_LAUNCH_KERNEL(
                         s16_situ_and_mul_bf16_kernel, sgrid, 256u, 0u, cstream,
@@ -4386,9 +5312,7 @@ bool vt_execute_forward(
                         num_rows, I_loc, I_loc, cfg.situ_beta, cfg.situ_linear_beta);
                 }
 
-                (void)kernels::launch_gemm_bf16_sm121_f32(
-                    r->d_ffn_act_bf16, ly.d_dense_down, tx_f32,
-                    num_rows, H, I_loc, cstream);
+                project_sublayer(r->d_ffn_act_bf16, ly.d_dense_down, ly.mx_dense_down, I_loc);
             });
 
             if (!reduce_sublayer()) return false;
@@ -4407,32 +5331,43 @@ bool vt_execute_forward(
                 (r->init_cfg.ep_size == W) && (r->init_cfg.moe_tp_size == 1u) &&
                 ((num_rows % W) == 0u);
 
-            const bool fuse_down_and_gate = ly.moe_down_gate_fused && !use_sp16_ep16;
             const bool gather_mxfp8 = !use_sp16_ep16 && W == 16u && r->fabric &&
                 Hlat_loc && Hlat_loc * W == H_lat && (Hlat_loc & 31u) == 0u;
             const size_t local_elems = static_cast<size_t>(num_rows) * Hlat_loc;
-            const size_t gather_bytes = gather_mxfp8 ? local_elems + (local_elems >> 5u)
-                                                      : local_elems * sizeof(bf16_t);
+            const size_t fp8_bytes = local_elems + (local_elems >> 5u);
+            const uint32_t E_loc = E / W;
+            const size_t shard_bytes = fp8_bytes + static_cast<size_t>(num_rows) * E_loc * sizeof(float);
+            // PAIR_AG16 forwards two shards per switch peer. Keep the old
+            // projection on undersized staging slabs, without another gather.
+            const bool shard_gate = gather_mxfp8 && ly.d_moe_down_gate_shard != nullptr &&
+                shard_bytes <= r->coll_half_bytes / W &&
+                shard_bytes <= std::min(r->slab_layout.tx_per_slot_bytes, r->slab_layout.rx_per_peer_bytes) / 2u;
+            const bool fuse_down_and_gate = shard_gate || (ly.moe_down_gate_fused && !use_sp16_ep16);
+            const size_t local_shard_bytes = shard_gate ? shard_bytes :
+                (gather_mxfp8 ? fp8_bytes : local_elems * sizeof(bf16_t));
+            if (local_shard_bytes > r->coll_half_bytes / W) return false;
 
             exec_gpu_segment([&]() {
-                (void)kernels::launch_attn_res_fused_aggregate(
+                check_launch(kernels::launch_attn_res_fused_aggregate(
                     sublayer_out, r->d_running_p, r->d_res_bank,
                     ffn_nvb, false,
                     ly.d_mlp_res_norm, ly.d_mlp_res_proj, ly.d_post_attn_ln,
                     nullptr, r->d_h_in, nullptr, nullptr, nullptr,
-                    num_rows, H, NB, cfg.rms_norm_eps, false, cstream);
+                    num_rows, H, NB, cfg.rms_norm_eps, false, cstream));
 
                 if (fuse_down_and_gate) {
-                    const uint32_t n_tot = Hlat_loc + E;
-                    (void)kernels::launch_gemm_bf16_sm121_f32(
-                        r->d_h_in, ly.d_moe_routed_down, r->d_proj_f32_scratch,
-                        num_rows, n_tot, H, cstream);
+                    const uint32_t gate_cols = shard_gate ? E_loc : E;
+                    const uint32_t n_tot = Hlat_loc + gate_cols;
+                    check_launch(kernels::launch_gemm_bf16_sm121_f32(
+                        r->d_h_in, shard_gate ? ly.d_moe_down_gate_shard : ly.d_moe_routed_down,
+                        r->d_proj_f32_scratch,
+                        num_rows, n_tot, H, cstream));
                     const dim3 sgrid((n_tot + 255u) / 256u, num_rows, 1u);
                     if (gather_mxfp8) {
                         S16_LAUNCH_KERNEL(
                             s16_split_moe_quantize_local_kernel, sgrid, 256u, 0u, cstream,
-                            r->d_proj_f32_scratch, r->h_coll_tx, r->d_router_logits_f32,
-                            num_rows, Hlat_loc, E);
+                            r->d_proj_f32_scratch, r->h_coll_tx, shard_gate ? nullptr : r->d_router_logits_f32,
+                            num_rows, Hlat_loc, gate_cols);
                         return;
                     }
                     FusedSplit6Desc sp{};
@@ -4450,10 +5385,10 @@ bool vt_execute_forward(
                         s16_split_fused_f32_outputs_kernel, sgrid, 256u, 0u, cstream,
                         r->d_proj_f32_scratch, sp, num_rows);
                 } else {
-                    (void)kernels::launch_dense_gemm_bf16_or_mxfp8_wormhole(
+                    check_launch(kernels::launch_dense_gemm_bf16_or_mxfp8_wormhole(
                         r->d_h_in, nullptr, nullptr, ly.d_moe_routed_down, nullptr, nullptr,
                         gather_mxfp8 ? r->d_zin_all : tx_bf16, num_rows, Hlat_loc, H,
-                        false, nullptr, nullptr, 0ULL, cstream);
+                        false, nullptr, nullptr, 0ULL, cstream));
                     if (gather_mxfp8) {
                         const dim3 qgrid((Hlat_loc + 255u) / 256u, num_rows, 1u);
                         S16_LAUNCH_KERNEL(
@@ -4464,44 +5399,33 @@ bool vt_execute_forward(
                 }
             });
 
-            /* When not inside segmented capture, fork `shared_stream` BEFORE `PAIR_AG16` so
-             * `shared_experts` overlaps BOTH `PAIR_AG16(z_in)` AND `LPT144 + AR16(latent_3584)`! */
-            auto launch_shared_experts = [&](cudaStream_t target_st, float* out_sh_f32) {
-                if (ly.moe_sh_gu_fused) {
-                    (void)kernels::launch_dense_gemm_bf16_or_mxfp8_wormhole(
-                        r->d_h_in, nullptr, nullptr, ly.d_moe_sh_gate, nullptr, nullptr,
-                        r->d_ffn_gu_bf16, num_rows, 2u * Ish_loc, H, false, nullptr, nullptr, 0ULL, target_st);
-                    const dim3 sgrid((Ish_loc + 255u) / 256u, num_rows, 1u);
-                    S16_LAUNCH_KERNEL(
-                        s16_situ_and_mul_bf16_kernel, sgrid, 256u, 0u, target_st,
-                        r->d_ffn_gu_bf16, r->d_ffn_gu_bf16 + Ish_loc, r->d_ffn_act_bf16,
-                        num_rows, Ish_loc, 2u * Ish_loc, cfg.situ_beta, cfg.situ_linear_beta);
-                } else {
-                    bf16_t* g_buf = r->d_ffn_gu_bf16;
-                    bf16_t* u_buf = r->d_ffn_gu_bf16 + static_cast<size_t>(num_rows) * Ish_loc;
-                    (void)kernels::launch_dense_gemm_bf16_or_mxfp8_wormhole(r->d_h_in, nullptr, nullptr, ly.d_moe_sh_gate, nullptr, nullptr, g_buf, num_rows, Ish_loc, H, false, nullptr, nullptr, 0ULL, target_st);
-                    (void)kernels::launch_dense_gemm_bf16_or_mxfp8_wormhole(r->d_h_in, nullptr, nullptr, ly.d_moe_sh_up, nullptr, nullptr, u_buf, num_rows, Ish_loc, H, false, nullptr, nullptr, 0ULL, target_st);
-                    const dim3 sgrid((Ish_loc + 255u) / 256u, num_rows, 1u);
-                    S16_LAUNCH_KERNEL(
-                        s16_situ_and_mul_bf16_kernel, sgrid, 256u, 0u, target_st,
-                        g_buf, u_buf, r->d_ffn_act_bf16,
-                        num_rows, Ish_loc, Ish_loc, cfg.situ_beta, cfg.situ_linear_beta);
-                }
-                (void)kernels::launch_gemm_bf16_sm121_f32(
-                    r->d_ffn_act_bf16, ly.d_moe_sh_down, out_sh_f32,
-                    num_rows, H, Ish_loc, target_st);
-            };
-
-            if (!seg_graph_active) {
-                (void)r->streams.fork_shared_stream();
-                launch_shared_experts(sstream, r->d_shared_out_f32);
+            // Fork outside individual segments, after publishing the gather.
+            // The activation stays on the shared stream until the latent reduction.
+            if (!use_sp16_ep16 && !collective_begin(ForwardOp::PairGather, local_shard_bytes)) return false;
+            if (!r->streams.fork_shared_stream()) return false;
+            const uint32_t sh_stride = ly.moe_sh_gu_fused ? 2u * Ish_loc : Ish_loc;
+            bf16_t* sh_gate = r->d_ffn_gu_bf16;
+            bf16_t* sh_up = sh_gate + (ly.moe_sh_gu_fused ? Ish_loc : static_cast<size_t>(num_rows) * Ish_loc);
+            gemm_bf16_out(r->d_h_in, ly.d_moe_sh_gate, ly.mx_moe_sh_gate, sh_gate, num_rows, sh_stride, H, sstream);
+            if (!ly.moe_sh_gu_fused) {
+                gemm_bf16_out(r->d_h_in, ly.d_moe_sh_up, ly.mx_moe_sh_up, sh_up, num_rows, Ish_loc, H, sstream);
             }
-
-            // Seven complete block32 groups per 224-column shard use 231 bytes per row.
-            if (!sync_and_ag16_bytes(r->h_coll_tx, gather_bytes, r->h_coll_rx)) return false;
+            const dim3 sh_grid((Ish_loc + 255u) / 256u, num_rows, 1u);
+            S16_LAUNCH_KERNEL(
+                s16_situ_and_mul_bf16_kernel, sh_grid, 256u, 0u, sstream,
+                sh_gate, sh_up, r->d_ffn_act_bf16, num_rows, Ish_loc, sh_stride,
+                cfg.situ_beta, cfg.situ_linear_beta);
+            check_launch(cudaGetLastError());
+            auto launch_shared_down = [&]() {
+                gemm_f32_out(r->d_ffn_act_bf16, ly.d_moe_sh_down, ly.mx_moe_sh_down,
+                             r->d_shared_out_f32, num_rows, H, Ish_loc, sstream);
+            };
+            if (use_sp16_ep16) launch_shared_down();
+            else if (!collective_end()) return false;
 
             if (use_sp16_ep16) {
                 /* `SP=16 + EP=16` Sequence-Parallel AllToAll Prefill Path (268x less switch RDMA!) */
+                if (!collective(ForwardOp::PairGather, local_shard_bytes)) return false;
                 const uint32_t M_loc = num_rows / W;
                 const dim3 tgrid((H_lat + 255u) / 256u, num_rows, 1u);
                 S16_LAUNCH_KERNEL(
@@ -4652,8 +5576,7 @@ bool vt_execute_forward(
 
                     /* `d_spout` now holds `[num_recv, H_lat]` FP32 expert outputs (`top_k == 1` per recv slot)! */
                     S16_LAUNCH_KERNEL(
-                        s16_cast_f32_to_bf16_kernel,
-                        static_cast<uint32_t>((num_recv * H_lat + 255u) / 256u), 256u, 0u, cstream,
+                        s16_cast_f32_to_bf16_kernel, s16_vec4_blocks(num_recv * H_lat), 256u, 0u, cstream,
                         d_spout, d_pout, num_recv * H_lat);
                     (void)rt::memcpy_d2h_async(
                         comb_outs.data(), d_pout, comb_outs.size() * sizeof(bf16_t), cstream);
@@ -4670,22 +5593,22 @@ bool vt_execute_forward(
                 /* Reduce 3584-D BEFORE `routed_expert_norm` -> `PAIR_AG16` `[W, M_loc, H_lat]` */
                 (void)kernels::launch_moe_post_combine_rmsnorm3584(
                     rx_f32, ly.d_moe_routed_norm, tx_bf16, M_loc, H_lat, cfg.rms_norm_eps, cstream);
-                if (!sync_and_ag16_bytes(tx_bf16, static_cast<size_t>(M_loc) * H_lat * sizeof(bf16_t), rx_bf16)) return false;
+                if (!collective(ForwardOp::PairGather, static_cast<size_t>(M_loc) * H_lat * sizeof(bf16_t))) return false;
                 (void)rt::memcpy_d2d_async(
                     r->d_znorm_all, rx_bf16, static_cast<size_t>(num_rows) * H_lat * sizeof(bf16_t), cstream);
             } else {
                 /* Replicated-Token Decode / Tree-Verify Path (`EP=8 x MoE-TP=2` AND `EP=16`) */
+                // TX cannot be narrowed in place across independent CTAs.
+                float* latent = fast_bf16_wire ? (H_lat <= H ? r->d_proj_f32_scratch : rx_f32) : tx_f32;
+                const size_t latent_elems = static_cast<size_t>(num_rows) * H_lat;
                 exec_gpu_segment([&]() {
-                    if (seg_graph_active) {
-                        (void)r->streams.fork_shared_stream();
-                        launch_shared_experts(sstream, r->d_shared_out_f32);
-                    }
-
                     if (gather_mxfp8) {
-                        const dim3 tgrid((Hlat_loc + 255u) / 256u, num_rows, W);
+                        const uint32_t gate_cols = shard_gate ? E_loc : 0u;
+                        const dim3 tgrid((std::max(Hlat_loc, gate_cols) + 255u) / 256u, num_rows, W);
                         S16_LAUNCH_KERNEL(
                             s16_transpose_ag16_mxfp8_kernel, tgrid, 256u, 0u, cstream,
-                            r->h_coll_rx, r->d_zin_fp8, r->d_zin_scales_rm, num_rows, Hlat_loc, W);
+                            r->h_coll_rx, r->d_zin_fp8, r->d_zin_scales_rm, r->d_router_logits_f32,
+                            num_rows, Hlat_loc, gate_cols, W);
                     } else {
                         if (W > 1u) {
                             const dim3 tgrid((H_lat + 255u) / 256u, num_rows, 1u);
@@ -4704,26 +5627,26 @@ bool vt_execute_forward(
                     }
 
                     if (fuse_down_and_gate) {
-                        (void)kernels::launch_moe_router_topk16_from_logits_lpt_csr(
+                        check_launch(kernels::launch_moe_router_topk16_from_logits_lpt_csr(
                             r->d_router_logits_f32, ly.d_moe_corr_bias,
                             r->d_topk_ids, r->d_topk_weights,
                             r->d_exp_offsets, r->d_exp_rows, r->d_exp_kslots, r->d_exp_rweights,
                             r->d_lpt_active_exps, r->d_num_active_exps,
                             num_rows, E, TopK_moe,
                             ly.local_expert_begin, ly.local_expert_count,
-                            cfg.routed_scaling_factor, cstream);
+                            cfg.routed_scaling_factor, cstream));
                     } else {
-                        (void)kernels::launch_moe_router_topk16_lpt_csr(
+                        check_launch(kernels::launch_moe_router_topk16_lpt_csr(
                             r->d_h_in, ly.d_moe_gate_w, ly.d_moe_corr_bias,
                             r->d_topk_ids, r->d_topk_weights,
                             r->d_exp_offsets, r->d_exp_rows, r->d_exp_kslots, r->d_exp_rweights,
                             r->d_lpt_active_exps, r->d_num_active_exps,
                             num_rows, H, E, TopK_moe,
                             ly.local_expert_begin, ly.local_expert_count,
-                            cfg.routed_scaling_factor, cstream);
+                            cfg.routed_scaling_factor, cstream));
                     }
 
-                    (void)kernels::launch_moe_lpt144_mxfp8_mxfp4_grouped(
+                    check_launch(kernels::launch_moe_lpt144_mxfp8_mxfp4_grouped(
                         r->d_zin_fp8, r->d_zin_scales_rm,
                         r->d_exp_offsets, r->d_exp_rows, r->d_exp_kslots, r->d_exp_rweights,
                         r->d_lpt_active_exps, r->d_num_active_exps,
@@ -4731,46 +5654,64 @@ bool vt_execute_forward(
                         ly.d_w2_packed, ly.d_w2_sfatom, nullptr, nullptr, nullptr,
                         r->d_moe_inter_fp8, r->d_moe_inter_scales,
                         r->d_moe_pair_out, r->d_moe_work_counters,
-                        tx_f32,
-                        num_rows, TopK_moe, H_lat, I_exp_loc, cstream);
-
-                    if (seg_graph_active) {
-                        /* Join forked shared_stream inside the captured segment before EndCapture! */
-                        (void)r->streams.join_shared_stream();
-                    }
+                        fast_bf16_wire ? nullptr : latent,
+                        num_rows, TopK_moe, H_lat, I_exp_loc, cstream,
+                        fast_bf16_wire ? tx_bf16 : nullptr));
                 });
 
                 /* CRITICAL INVARIANT: Reduce 3584-D latent partial sums across all 16 GPUs
                  * (summing BOTH MoE-TP=2 halves `{2g, 2g+1}` AND EP=8/16 groups) STRICTLY
                  * BEFORE `routed_expert_norm`! */
-                if (!sync_and_ar16_f32(tx_f32, rx_f32, static_cast<size_t>(num_rows) * H_lat)) return false;
+                if (!collective_begin(fast_bf16_wire ? ForwardOp::ReduceBF16 : ForwardOp::ReduceF32,
+                                      latent_elems)) return false;
+                // This second wait orders down after both SiTU and the ready
+                // signal. The compute stream only joins after routed up.
+                if (!r->streams.fork_shared_stream()) return false;
+                launch_shared_down();
+                if (!collective_end()) return false;
 
                 exec_gpu_segment([&]() {
-                    (void)kernels::launch_moe_post_combine_rmsnorm3584(
-                        rx_f32, ly.d_moe_routed_norm, r->d_znorm_all,
-                        num_rows, H_lat, cfg.rms_norm_eps, cstream);
+                    if (record_layer_probes) {
+                        check_launch(kernels::launch_moe_post_combine_rmsnorm3584(
+                            rx_f32, ly.d_moe_routed_norm, r->d_znorm_all,
+                            num_rows, H_lat, cfg.rms_norm_eps, cstream));
+                    } else if (fast_bf16_wire) {
+                        S16_LAUNCH_KERNEL(s16_moe_rmsnorm3584_to_local_slice_kernel<bf16_t>,
+                            num_rows, 256u, 0u, cstream, rx_bf16, ly.d_moe_routed_norm,
+                            r->d_znorm_slice, num_rows, H_lat, Hlat_off, Hlat_loc, cfg.rms_norm_eps);
+                    } else {
+                        S16_LAUNCH_KERNEL(s16_moe_rmsnorm3584_to_local_slice_kernel<float>,
+                            num_rows, 256u, 0u, cstream, rx_f32, ly.d_moe_routed_norm,
+                            r->d_znorm_slice, num_rows, H_lat, Hlat_off, Hlat_loc, cfg.rms_norm_eps);
+                    }
                 });
             }
 
             /* `TP_COL` `routed_expert_up_proj` + join `shared_stream` + single fused `M * H` `AR16`! */
             const size_t mh_elems = static_cast<size_t>(num_rows) * H;
+            float* routed = fast_bf16_wire ? r->d_proj_f32_scratch : tx_f32;
             exec_gpu_segment([&]() {
-                const dim3 sl_grid((Hlat_loc + 255u) / 256u, num_rows, 1u);
-                S16_LAUNCH_KERNEL(
-                    s16_slice_bf16_cols_kernel, sl_grid, 256u, 0u, cstream,
-                    r->d_znorm_all, r->d_znorm_slice, num_rows, H_lat, Hlat_off, Hlat_loc);
-
-                (void)kernels::launch_gemm_bf16_sm121_f32(
-                    r->d_znorm_slice, ly.d_moe_routed_up, tx_f32,
-                    num_rows, H, Hlat_loc, cstream);
-
-                if (!seg_graph_active) {
-                    (void)r->streams.join_shared_stream();
+                if (use_sp16_ep16 || record_layer_probes) {
+                    const dim3 sl_grid((Hlat_loc + 255u) / 256u, num_rows, 1u);
+                    S16_LAUNCH_KERNEL(
+                        s16_slice_bf16_cols_kernel, sl_grid, 256u, 0u, cstream,
+                        r->d_znorm_all, r->d_znorm_slice, num_rows, H_lat, Hlat_off, Hlat_loc);
                 }
-                S16_LAUNCH_KERNEL(
-                    s16_sum_ffn_partials_kernel,
-                    static_cast<uint32_t>((mh_elems + 255u) / 256u), 256u, 0u, cstream,
-                    tx_f32, r->d_shared_out_f32, mh_elems);
+
+                gemm_f32_out(r->d_znorm_slice, ly.d_moe_routed_up, ly.mx_moe_routed_up,
+                             routed, num_rows, H, Hlat_loc, cstream);
+            });
+            if (!r->streams.join_shared_stream()) return false;
+            exec_gpu_segment([&]() {
+                if (fast_bf16_wire) {
+                    const uint32_t blocks = s16_vec4_blocks(mh_elems);
+                    S16_LAUNCH_KERNEL(s16_sum_ffn_partials_to_bf16_kernel, blocks, 256u, 0u, cstream,
+                                      routed, r->d_shared_out_f32, tx_bf16, mh_elems);
+                } else {
+                    const uint32_t blocks = static_cast<uint32_t>((mh_elems + 255u) / 256u);
+                    S16_LAUNCH_KERNEL(s16_sum_ffn_partials_kernel, blocks, 256u, 0u, cstream,
+                                      routed, r->d_shared_out_f32, mh_elems);
+                }
             });
 
             if (!reduce_sublayer()) return false;
@@ -4798,12 +5739,12 @@ bool vt_execute_forward(
             (final_tap >= 0 && static_cast<uint32_t>(final_tap) < cfg.dspark_num_taps)
                 ? (r->d_dspark_planar + static_cast<size_t>(final_tap) * num_rows * H)
                 : nullptr;
-        (void)kernels::launch_attn_res_fused_aggregate(
+        check_launch(kernels::launch_attn_res_fused_aggregate(
             sublayer_out, r->d_running_p, r->d_res_bank,
             final_nvb, false,
             r->d_out_res_norm, r->d_out_res_proj, r->d_final_norm,
             nullptr, r->d_h_final, nullptr, nullptr, nullptr,
-            num_rows, H, NB, cfg.rms_norm_eps, false, cstream, tap_dst);
+            num_rows, H, NB, cfg.rms_norm_eps, false, cstream, tap_dst));
 
         if (cfg.has_dspark && cfg.dspark_num_taps > 0u) {
             const dim3 dt_grid((static_cast<uint32_t>(tap_dim) + 255u) / 256u, num_rows, 1u);
@@ -4818,20 +5759,254 @@ bool vt_execute_forward(
         const bool tail = is_contiguous_prefill && !record_layer_probes;
         if (!tail || need_full_logits) {
             const size_t first = tail ? num_rows - 1u : 0u;
-            (void)kernels::launch_gemm_bf16_sm121_f32(
+            check_launch(kernels::launch_gemm_bf16_sm121_f32(
                 r->d_h_final + first * H, r->d_lm_head_shard, r->d_local_logits + first * V_loc,
-                tail ? 1u : num_rows, V_loc, H, cstream);
+                tail ? 1u : num_rows, V_loc, H, cstream));
         }
         if (!record_layer_probes) return;
-        (void)kernels::launch_certified_lmhead_2stage(
+        check_launch(kernels::launch_certified_lmhead_2stage(
             r->d_h_final, r->d_lm_head_shard,
             r->d_cert_wt_packed, r->d_cert_wt_scales_rm,
             r->d_cert_tilde_l2, r->d_cert_resid_l2,
             r->d_cert_ub_scratch, r->d_cert_survivors,
             r->d_cert_surv_counts, r->d_cert_thresholds,
             r->d_cert_best_ids, r->d_cert_best_scores,
-            num_rows, V_loc, H, V_off, cstream);
+            num_rows, V_loc, H, V_off, cstream));
     });
+
+    return launch_ok && cudaGetLastError() == cudaSuccess;
+}
+
+bool ForwardPass::capture_whole_pass_graph(WholePassGraph& graph) {
+    // Pre-warm dynamic-SMEM kernel attributes and persistent MLA Split-K scratch
+    // outside capture so stream capture never invokes non-capturable runtime calls.
+    if (kernels::launch_owner_sparse_mla(
+        nullptr, nullptr, nullptr, nullptr, 8u, 0u,
+        cfg.mla_num_heads / std::max(1u, W), cfg.kv_lora_rank,
+        cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.dsa_index_topk, cstream) != cudaSuccess) return false;
+    if (kernels::launch_kda_delta_log_tree_verify(
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr, 0u, S16_DSPARK_MAX_TREE_NODES,
+        cfg.kda_num_heads / std::max(1u, W), cfg.kda_head_dim, cstream) != cudaSuccess) return false;
+
+    static thread_local std::shared_ptr<const int> scratch_owner;
+    if (!scratch_owner || *scratch_owner != r->device_ordinal) {
+        scratch_owner = std::make_shared<const int>(r->device_ordinal);
+    }
+    graph.mla_scratch_owner = scratch_owner;
+    graph.steps.reserve(kDoorbellStride);
+    return capture_graph(graph, [&] { return enqueue_layers(); });
+}
+
+template <class Enqueue>
+bool CollectivePass::capture_graph(WholePassGraph& graph, Enqueue&& enqueue) {
+    if (cudaStreamBeginCapture(cstream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return false;
+    recording = &graph;
+    bool ok = enqueue();
+    recording = nullptr;
+    if (ok) {
+        S16_LAUNCH_KERNEL(s16_gpu_doorbell_signal_only_kernel, 1u, 1u, 0u, cstream,
+                          r->d_doorbell, static_cast<uint32_t>(graph.steps.size()) + 1u);
+        ok = cudaGetLastError() == cudaSuccess;
+    }
+    // Always end an attempted capture, including a failed launch or fork.
+    cudaGraph_t captured = nullptr;
+    const cudaError_t status = cudaStreamEndCapture(cstream, &captured);
+    ok = ok && status == cudaSuccess && captured &&
+         cudaGraphInstantiate(&graph.exec, captured, 0ULL) == cudaSuccess;
+    if (captured) (void)cudaGraphDestroy(captured);
+#ifdef __CUDACC__
+    // Upload once, before any doorbell can run. With a large graph, a lazy
+    // first launch can block in the driver while the GPU waits for this CPU.
+    if (ok) ok = cudaGraphUpload(graph.exec, cstream) == cudaSuccess &&
+                 rt::stream_sync(cstream) == cudaSuccess;
+#endif
+    if (!ok && graph.exec) {
+        (void)cudaGraphExecDestroy(graph.exec);
+        graph.exec = nullptr;
+    }
+    return ok;
+}
+
+void DoorbellRun::begin(uint64_t base) {
+    // Graphs reserve a stride, while eager signals use the fabric sequence.
+    // On a backwards jump the last signal has already been consumed. Rebase
+    // both words so a stale signal or acknowledgement cannot satisfy a wait.
+    if (__atomic_load_n(&db->gpu_ready_seq, __ATOMIC_ACQUIRE) > base) {
+        __atomic_store_n(&db->gpu_ready_seq, base, __ATOMIC_RELAXED);
+        __atomic_store_n(&db->cpu_done_seq, base, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&db->abort_flag, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&db->run_base_seq, base, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    target = base;
+    active = true;
+}
+
+bool DoorbellRun::signal_eager(uint64_t seq) {
+    begin(seq);
+    S16_LAUNCH_KERNEL(s16_gpu_doorbell_signal_only_kernel, 1u, 1u, 0u, cstream, db, 1u);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool DoorbellRun::launch_graph(const WholePassGraph& graph) {
+    const uint64_t base = db->run_base_seq + kDoorbellStride;
+    begin(base > UINT64_MAX - kDoorbellStride ? 0u : base);
+    return cudaGraphLaunch(graph.exec, cstream) == cudaSuccess;
+}
+
+bool DoorbellRun::abort_and_drain() {
+    if (!active) return true;
+    // Release all pending GPU waits without issuing any more fabric calls.
+    // Leave the sentinel set on failure to prevent workspace reuse.
+    __atomic_store_n(&db->abort_flag, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&db->cpu_done_seq, UINT64_MAX, __ATOMIC_RELEASE);
+    active = false;
+    if (rt::stream_sync(cstream) != cudaSuccess) return false;
+    *db = GpuCpuDoorbell{};
+    return true;
+}
+
+DoorbellRun::~DoorbellRun() {
+    (void)abort_and_drain();
+}
+
+bool DoorbellRun::wait_ready() {
+    ++target;
+#ifdef __CUDACC__
+    uint32_t spins = 0u;
+#endif
+    while (__atomic_load_n(&db->gpu_ready_seq, __ATOMIC_ACQUIRE) < target) {
+#if defined(__aarch64__)
+        asm volatile("yield" ::: "memory");
+#endif
+#ifdef __CUDACC__
+        // Surface asynchronous device faults without a driver call on
+        // the normal short wait. A completed stream must have signalled.
+        if ((++spins & 0xffffu) == 0u) {
+            const cudaError_t status = cudaStreamQuery(cstream);
+            if (status != cudaErrorNotReady) {
+                return status == cudaSuccess &&
+                       __atomic_load_n(&db->gpu_ready_seq, __ATOMIC_ACQUIRE) >= target;
+            }
+        }
+#endif
+    }
+    return true;
+}
+
+bool CollectivePass::run_doorbell(const WholePassGraph& graph) {
+    if (!doorbell.launch_graph(graph)) return false;
+    auto start = std::chrono::steady_clock::now();
+    for (const auto& step : graph.steps) {
+        if (!doorbell.wait_ready() || !run_collective(step)) return false;
+        doorbell.acknowledge();
+        const auto end = std::chrono::steady_clock::now();
+        const double us = std::chrono::duration<double, std::micro>(end - start).count();
+        if (step.stage == ForwardStage::Kda) kda_us += us;
+        if (step.stage == ForwardStage::Kda || step.stage == ForwardStage::Mla) attn_us += us;
+        if (step.stage == ForwardStage::Ffn) ffn_us += us;
+        start = end;
+    }
+    return doorbell.finish();
+}
+
+const WholePassGraph* ForwardPass::cached_whole_pass_graph() {
+    const uint32_t spans = static_cast<uint32_t>(kda_spans.size());
+    const uint32_t vis = has_any_long_dsa ? max_possible_vis : 0u;
+    const auto key = std::make_tuple(num_rows, spans, vis);
+    auto& cache = r->whole_graphs;
+    auto it = cache.find(key);
+    if (it != cache.end()) {
+        if (!it->second.exec) return nullptr;
+        if (!it->second.mla_scratch_owner.expired()) return &it->second;
+        cache.erase(it);
+    }
+
+    // Each executable consumes about 7-8 MiB of driver UMA memory.
+    constexpr size_t kMaxCachedWholeGraphs = 36u;
+    if (cache.size() >= kMaxCachedWholeGraphs) cache.erase(cache.begin());
+    auto& graph = cache.try_emplace(key).first->second;
+    const bool ok = capture_whole_pass_graph(graph);
+    const cudaError_t err = ok ? cudaSuccess : cudaGetLastError();
+    if (R == 0u && std::getenv("S16_PROFILE")) {
+        std::fprintf(stderr, "[whole_graph] M=%u spans=%u vis=%u %s steps=%zu err=%d\n",
+                     num_rows, spans, vis, ok ? "CAPTURED" : "CAPTURE_FAILED",
+                     graph.steps.size(), static_cast<int>(err));
+    }
+    // Failed captures leave an empty executable and fall back to eager work.
+    launch_ok = true;
+    attn_us = ffn_us = kda_us = 0.0;
+    return ok ? &graph : nullptr;
+}
+
+bool prewarm_whole_pass_graphs(GpuRunnerHandle* r) {
+    // Allow room for graph executables, the owner split-K pool and DSA scores.
+    if (!cuda_runtime::verify_uma_allocation_headroom(128ULL << 20, r->uma_floor)) return true;
+
+    // Use a slot-zero verification chain on the already zeroed page table.
+    // Bypass prepare() to leave host verify history and slot cursors untouched.
+    std::array<WireRowMeta, 12> rows{};
+    for (int32_t i = 0; i < static_cast<int32_t>(rows.size()); ++i) rows[i] = {0, i, 0, i - 1};
+    const auto stream = r->streams.compute_stream();
+    if (rt::memcpy_h2d_async(r->d_row_meta, rows.data(), sizeof(rows), stream) != cudaSuccess) return false;
+
+    uint64_t unused_seq = 0u;
+    engine::StepForwardResult unused_result{};
+    for (const uint32_t m : {1u, 4u, 6u, 8u, 10u, 12u}) {
+        if (m > r->delta_pool_rows) continue;
+        const kernels::KdaVerifySpan span{0u, 0u, m};
+        if (rt::memcpy_h2d_async(r->d_kda_spans, &span, sizeof(span), stream) != cudaSuccess ||
+            rt::stream_sync(stream) != cudaSuccess) return false;
+        // An 8K warm tail can also fall just below the bit_ceil boundary.
+        for (const uint32_t vis : {0u, 16384u, 8192u}) {
+            if (vis == 16384u && m == 12u) continue;
+            if (vis == 8192u && m != 6u && m != 8u) continue;
+            if (vis) {
+                if (vis <= r->cfg.dsa_index_topk || vis > r->cfg.max_position_embeddings ||
+                    vis > static_cast<size_t>(r->max_kv_pages) * kKvPageTokens) continue;
+                if (!r->ensure_dsa_score_scratch(m * vis)) {
+                    (void)cudaGetLastError();
+                    continue;
+                }
+            }
+            ForwardPass pass{{r, unused_seq}, rows.data(), m, false, false, false, false, unused_result};
+            pass.is_contiguous_prefill = false;
+            pass.kda_spans.push_back(span);
+            pass.has_any_long_dsa = vis != 0u;
+            pass.max_possible_vis = vis;
+            pass.score_tile_rows = m;
+            // Capture, instantiate and upload only. Never launch or service a doorbell.
+            (void)pass.cached_whole_pass_graph();
+        }
+    }
+    return cudaMemsetAsync(r->d_row_meta, 0, sizeof(rows), stream) == cudaSuccess &&
+           cudaMemsetAsync(r->d_kda_spans, 0, sizeof(kernels::KdaVerifySpan), stream) == cudaSuccess &&
+           rt::stream_sync(stream) == cudaSuccess;
+}
+
+bool ForwardPass::run() {
+    const uint64_t seq_start = inout_rdma_seq;
+    const auto t_fwd_start = std::chrono::steady_clock::now();
+    if (!prepare()) return false;
+    eager_doorbell = r->use_whole_graph && r->fabric != nullptr && W > 1u;
+
+    const bool graph_eligible = r->use_cuda_graphs && num_rows <= 32u &&
+        !is_contiguous_prefill && !sp16_ep16_prefill_mode && !record_layer_probes &&
+        (!has_any_long_dsa || score_tile_rows == num_rows) && !any_visual;
+    const WholePassGraph* whole = (graph_eligible && r->use_whole_graph && owner_cache && !need_full_logits)
+        ? cached_whole_pass_graph() : nullptr;
+    if (whole) {
+        if (!run_doorbell(*whole)) return false;
+    } else {
+        // Segment keys omit the extra DSA projections used for long contexts.
+        seg_graph_active = graph_eligible && !has_any_long_dsa && single_slot_batch && first_slot == 0 &&
+                           sm121::graph_bucket_index(num_rows) >= 0;
+        if (!enqueue_layers()) {
+            (void)rt::stream_sync(sstream);
+            return false;
+        }
+    }
 
     if (is_contiguous_prefill && r->d_dspark_rings) {
         const uint32_t count = std::min(num_rows, cfg.dspark_sliding_window);
@@ -4841,10 +6016,9 @@ bool vt_execute_forward(
         S16_LAUNCH_KERNEL(s16_slice_bf16_cols_kernel, slice_grid, 256u, 0u, cstream,
                           r->d_dspark_row_major + static_cast<size_t>(start) * tap_dim,
                           r->d_dspark_planar, count, cfg.dspark_fusion_in_dim(), R * f_local, f_local);
-        if (kernels::launch_gemm_bf16_sm121_f32(
-                r->d_dspark_planar, r->dspark.d_fc, tx_f32, count, H, f_local, cstream) != cudaSuccess)
-            return false;
-        if (!sync_and_ar16_f32(tx_f32, rx_f32, static_cast<size_t>(count) * H)) return false;
+        if (!dspark_gemm(r->d_dspark_planar, r->dspark.d_fc, r->dspark.mx_fc,
+                         tx_f32, count, H, f_local, cstream)) return false;
+        if (!collective(ForwardOp::ReduceF32, static_cast<size_t>(count) * H)) return false;
         if (!cache_dspark_target_rows(r, rx_f32, first_slot, rows[start].pos, count)) return false;
         r->dspark_pending_rows[first_slot] = 0u;
     }
@@ -4895,7 +6069,7 @@ bool vt_execute_forward(
         for (uint32_t i = 0u; i < num_rows; ++i) {
             my_pkts[i] = LocalArgmaxPkt{h_best_ids[i], h_best_scores[i]};
         }
-        if (!sync_and_ag16_bytes(my_pkts, num_rows * sizeof(LocalArgmaxPkt), all_pkts)) return false;
+        if (!collective(ForwardOp::PairGather, num_rows * sizeof(LocalArgmaxPkt))) return false;
 
         out_result.certified_argmax_ids.resize(num_rows);
         for (uint32_t i = 0u; i < num_rows; ++i) {
@@ -4930,7 +6104,7 @@ bool vt_execute_forward(
         for (size_t row = 0; row < g_rows; row += cap) {
             const size_t n = std::min<size_t>(cap, g_rows - row);
             (void)rt::memcpy_d2d_async(tx_f32, d_src_logits + row * V_loc, n * V_loc * sizeof(float), cstream);
-            if (!sync_and_ag16_bytes(tx_f32, n * V_loc * sizeof(float), rx_f32)) return false;
+            if (!collective(ForwardOp::PairGather, n * V_loc * sizeof(float))) return false;
             if (W == 1u && rt::stream_sync(cstream) != cudaSuccess) return false;
             for (size_t j = 0; j < n; ++j) {
                 for (size_t rank = 0; rank < W; ++rank) {
@@ -4959,8 +6133,8 @@ bool vt_execute_forward(
         const bool first = num_rows < 2049 && !seen[num_rows];
         if (!is_contiguous_prefill && first) seen[num_rows] = true;
         if (is_contiguous_prefill || ++steps <= 20 || first || steps % 128 == 0) {
-            std::fprintf(stderr, "[forward] M=%u prefill=%d calls=%llu total_us=%.0f kda_us=%.0f mla_us=%.0f ffn_us=%.0f other_us=%.0f fabric_us=%.0f\n",
-                         num_rows, int(is_contiguous_prefill), static_cast<unsigned long long>(inout_rdma_seq - seq_start),
+            std::fprintf(stderr, "[forward] M=%u prefill=%d whole=%d calls=%llu total_us=%.0f kda_us=%.0f mla_us=%.0f ffn_us=%.0f other_us=%.0f fabric_us=%.0f\n",
+                         num_rows, int(is_contiguous_prefill), int(whole != nullptr), static_cast<unsigned long long>(inout_rdma_seq - seq_start),
                          tot_us, kda_us, attn_us-kda_us, ffn_us, tot_us-attn_us-ffn_us, rdma_us_accum);
         }
     }
@@ -5420,6 +6594,8 @@ bool vt_run_dspark_draft_gpu(
 {
     if (!r || !r->cfg.has_dspark || !r->dspark.loaded || !r->d_dspark_rings ||
         !drafts || !branches || !count || count > r->dspark_pending_rows.size()) return false;
+    const uint32_t D = drafts[0].depth;
+    bool uniform_depth = true;
     std::array<bool, S16_MAX_SLOTS> seen{};
     std::vector<kernels::DsparkRow> committed, draft_rows;
     draft_rows.reserve(static_cast<size_t>(count) * r->cfg.dspark_block_size);
@@ -5428,6 +6604,7 @@ bool vt_run_dspark_draft_gpu(
         if (d.slot >= r->dspark_pending_rows.size() || seen[d.slot] || d.anchor_pos < 0 ||
             static_cast<uint32_t>(d.anchor_token) >= r->cfg.vocab_size ||
             !d.depth || d.depth > r->cfg.dspark_block_size || d.depth > S16_DSPARK_BLOCK_SIZE) return false;
+        if (d.depth != D) uniform_depth = false;
         seen[d.slot] = true;
         const uint32_t anchor = static_cast<uint32_t>(d.anchor_pos);
         const uint32_t pending = r->dspark_pending_rows[d.slot];
@@ -5459,19 +6636,36 @@ bool vt_run_dspark_draft_gpu(
         return false;
     }
 
-    auto* tx_f32 = reinterpret_cast<float*>(r->h_coll_tx);
-    auto* rx_f32 = reinterpret_cast<float*>(r->h_coll_rx);
-
-    auto ar_f32 = [&](float* tx, float* rx, size_t cnt) {
-        if (rt::stream_sync(cstream) != cudaSuccess) return false;
-        if (r->fabric && W > 1u) {
-            if (!r->fabric->ar16_f32(inout_rdma_seq++, tx, rx, cnt)) return false;
-        } else if (tx != rx) {
-            std::memcpy(rx, tx, cnt * sizeof(float));
+    CollectivePass pass{r, inout_rdma_seq};
+    pass.stage = ForwardStage::Dspark;
+    const bool graph_enabled = r->use_cuda_graphs && r->use_whole_graph && r->fabric && W == 16u;
+    const bool fast_bf16_wire = W == 16u && r->fabric && cfg.hidden_size >= 4096u;
+    pass.eager_doorbell = graph_enabled;
+    auto cached_graph = [&](auto& cache, auto key, auto&& enqueue) -> const WholePassGraph* {
+        auto [it, fresh] = cache.try_emplace(key);
+        auto& graph = it->second;
+        if (fresh && !pass.capture_graph(graph, enqueue)) {
+            // Capture does no fabric work. Remember failures and use the same
+            // wire format eagerly. A failed replay must never be retried.
+            const cudaError_t err = cudaGetLastError();
+            if (R == 0u && std::getenv("S16_PROFILE")) {
+                std::fprintf(stderr, "[dspark] capture failed count=%u B=%u steps=%zu err=%d\n",
+                             count, B, graph.steps.size(), static_cast<int>(err));
+            }
         }
-        return true;
+        return graph.exec ? &graph : nullptr;
+    };
+    auto run_cached = [&](auto& cache, auto key, bool eligible, auto&& enqueue) {
+        if (!graph_enabled || !eligible) return enqueue();
+        const auto* graph = cached_graph(cache, key, enqueue);
+        return graph ? pass.run_doorbell(*graph) : enqueue();
     };
 
+    // Keep the seed's RX address stable across different accepted lengths.
+    // The pending FC rows share the initial FP32 reduction after the embeddings.
+    const size_t fc_offset = static_cast<size_t>(count + 1u) * H;
+    const size_t input_elems = fc_offset + static_cast<size_t>(pending) * H;
+    if (input_elems * sizeof(float) + count * sizeof(WireDsparkDraft) > r->coll_half_bytes) return false;
     bf16_t* d_hblk = r->d_h_in;
     bf16_t* d_hnorm = r->d_sublayer_out;
     if (pending) {
@@ -5484,147 +6678,139 @@ bool vt_run_dspark_draft_gpu(
                               r->d_dspark_rows, r->d_dspark_pending, r->d_dspark_planar, F_loc);
             fc_input = r->d_dspark_planar;
         }
-        if (kernels::launch_gemm_bf16_sm121_f32(
-                fc_input, r->dspark.d_fc, tx_f32, pending, H, F_loc, cstream) != cudaSuccess) return false;
+        if (!dspark_gemm(fc_input, r->dspark.d_fc, r->dspark.mx_fc,
+                         pass.tx_f32 + fc_offset, pending, H, F_loc, cstream)) return false;
     }
 
-    const size_t off = static_cast<size_t>(pending) * H;
-    const size_t embed_end = off + static_cast<size_t>(count + 1u) * H;
-    if (embed_end * sizeof(float) + count * sizeof(WireDsparkDraft) > r->coll_half_bytes) return false;
-    auto* h_drafts = reinterpret_cast<WireDsparkDraft*>(tx_f32 + embed_end);
+    auto* h_drafts = reinterpret_cast<WireDsparkDraft*>(pass.tx_f32 + input_elems);
     std::memcpy(h_drafts, drafts, count * sizeof(WireDsparkDraft));
     const dim3 embed_grid((H + 255u) / 256u, count + 1u);
     S16_LAUNCH_KERNEL(s16_dspark_lookup_embed_f32_kernel, embed_grid, 256u, 0u, cstream,
-                      r->d_embed_vocab_shard, tx_f32 + off, h_drafts, count, cfg.pad_token_id, V_off, V_loc, H);
-    if (!ar_f32(tx_f32, rx_f32, embed_end)) return false;
-    if (!cache_dspark_target_rows(r, rx_f32, 0u, 0u, pending, r->d_dspark_rows)) return false;
+                      r->d_embed_vocab_shard, pass.tx_f32, h_drafts, count, cfg.pad_token_id, V_off, V_loc, H);
+    if (!pass.collective(ForwardOp::ReduceF32, input_elems)) return false;
+    if (!cache_dspark_target_rows(r, pass.rx_f32 + fc_offset, 0u, 0u, pending, r->d_dspark_rows)) return false;
     for (uint32_t i = 0; i < count; ++i) r->dspark_pending_rows[drafts[i].slot] = 0u;
     if (rt::memcpy_h2d_async(r->d_dspark_rows, draft_rows.data(),
             B * sizeof(kernels::DsparkRow), cstream) != cudaSuccess) return false;
-    const dim3 seed_grid((H + 255u) / 256u, B);
-    S16_LAUNCH_KERNEL(s16_dspark_seed_block_kernel, seed_grid, 256u, 0u, cstream,
-                      rx_f32 + off, r->d_dspark_rows, d_hblk, count, H);
-
-    bf16_t* d_q_all = r->d_res_bank;
-    bf16_t* d_k_all = d_q_all + align_up_sz(static_cast<size_t>(B) * Q_loc);
-    bf16_t* d_v_all = d_k_all + align_up_sz(static_cast<size_t>(B) * K_loc);
-    bf16_t* d_a_out = r->d_mix_scratch;
-    for (uint32_t l = 0u; l < cfg.dspark_num_layers; ++l) {
-        const auto& dl = r->dspark.layers[l];
-        /* RMSNorm + QKV on B draft block rows */
-        S16_LAUNCH_KERNEL(
-            s16_rmsnorm_bf16_rows_kernel, B, 256u, 0u, cstream,
-            d_hblk, dl.d_input_ln, d_hnorm, B, H, cfg.rms_norm_eps);
-
-        if (dl.qkv_fused) {
-            const uint32_t n_qkv = Q_loc + 2u * K_loc;
-            (void)kernels::launch_gemm_bf16_sm121_f32(
-                d_hnorm, dl.d_q_proj, r->d_proj_f32_scratch, B, n_qkv, H, cstream);
-            FusedSplit6Desc sp{};
-            sp.num_outs   = 3u;
-            sp.total_cols = n_qkv;
-            sp.dst[0] = d_q_all;         sp.cols[0] = Q_loc; sp.col_offs[0] = 0u;
-            sp.dst[1] = d_k_all; sp.cols[1] = K_loc; sp.col_offs[1] = Q_loc;
-            sp.dst[2] = d_v_all; sp.cols[2] = K_loc; sp.col_offs[2] = Q_loc + K_loc;
-            const dim3 sgrid((n_qkv + 255u) / 256u, B, 1u);
-            S16_LAUNCH_KERNEL(s16_split_fused_f32_outputs_kernel, sgrid, 256u, 0u, cstream, r->d_proj_f32_scratch, sp, B);
-        } else {
-            (void)kernels::launch_dense_gemm_bf16_or_mxfp8_wormhole(d_hnorm, nullptr, nullptr, dl.d_q_proj, nullptr, nullptr, d_q_all, B, Q_loc, H, false, nullptr, nullptr, 0ULL, cstream);
-            (void)kernels::launch_dense_gemm_bf16_or_mxfp8_wormhole(d_hnorm, nullptr, nullptr, dl.d_k_proj, nullptr, nullptr, d_k_all, B, K_loc, H, false, nullptr, nullptr, 0ULL, cstream);
-            (void)kernels::launch_dense_gemm_bf16_or_mxfp8_wormhole(d_hnorm, nullptr, nullptr, dl.d_v_proj, nullptr, nullptr, d_v_all, B, K_loc, H, false, nullptr, nullptr, 0ULL, cstream);
-        }
-
-        auto ring = r->dspark_ring(0u, l);
-        ring.rows = r->d_dspark_rows;
-        ring.slot_stride = r->dspark_slot_elems();
-        if (kernels::launch_dspark_ring_store(
-                d_k_all, d_v_all, dl.d_k_norm, ring, 0u, B, K_loc, true, cstream) != cudaSuccess ||
-            kernels::launch_dspark_ring_attention(
-                d_q_all, dl.d_q_norm, d_a_out, ring, 0u, B, QH_loc, cstream) != cudaSuccess)
-            return false;
-
-        (void)kernels::launch_gemm_bf16_sm121_f32(d_a_out, dl.d_o_proj, tx_f32, B, H, Q_loc, cstream);
-        if (!ar_f32(tx_f32, rx_f32, static_cast<size_t>(B) * H)) return false;
-        S16_LAUNCH_KERNEL(
-            s16_add_f32_into_bf16_kernel,
-            static_cast<uint32_t>((static_cast<size_t>(B) * H + 255u) / 256u), 256u, 0u, cstream,
-            d_hblk, rx_f32, static_cast<size_t>(B) * H);
-
-        /* SwiGLU MLP + AR16 */
-        S16_LAUNCH_KERNEL(
-            s16_rmsnorm_bf16_rows_kernel, B, 256u, 0u, cstream,
-            d_hblk, dl.d_post_attn_ln, d_hnorm, B, H, cfg.rms_norm_eps);
-        if (dl.gu_fused) {
-            (void)kernels::launch_dense_gemm_bf16_or_mxfp8_wormhole(
-                d_hnorm, nullptr, nullptr, dl.d_gate_proj, nullptr, nullptr,
-                r->d_ffn_gu_bf16, B, 2u * I_loc, H, false, nullptr, nullptr, 0ULL, cstream);
-            const dim3 sw_grid((I_loc + 255u) / 256u, B, 1u);
-            S16_LAUNCH_KERNEL(
-                s16_dspark_swiglu_bf16_kernel, sw_grid, 256u, 0u, cstream,
-                r->d_ffn_gu_bf16, r->d_ffn_gu_bf16 + I_loc, r->d_ffn_act_bf16, B, I_loc, 2u * I_loc);
-        } else {
-            bf16_t* gb = r->d_ffn_gu_bf16;
-            bf16_t* ub = r->d_ffn_gu_bf16 + static_cast<size_t>(B) * I_loc;
-            (void)kernels::launch_dense_gemm_bf16_or_mxfp8_wormhole(d_hnorm, nullptr, nullptr, dl.d_gate_proj, nullptr, nullptr, gb, B, I_loc, H, false, nullptr, nullptr, 0ULL, cstream);
-            (void)kernels::launch_dense_gemm_bf16_or_mxfp8_wormhole(d_hnorm, nullptr, nullptr, dl.d_up_proj, nullptr, nullptr, ub, B, I_loc, H, false, nullptr, nullptr, 0ULL, cstream);
-            const dim3 sw_grid((I_loc + 255u) / 256u, B, 1u);
-            S16_LAUNCH_KERNEL(s16_dspark_swiglu_bf16_kernel, sw_grid, 256u, 0u, cstream, gb, ub, r->d_ffn_act_bf16, B, I_loc, I_loc);
-        }
-        (void)kernels::launch_gemm_bf16_sm121_f32(r->d_ffn_act_bf16, dl.d_down_proj, tx_f32, B, H, I_loc, cstream);
-        if (!ar_f32(tx_f32, rx_f32, static_cast<size_t>(B) * H)) return false;
-        S16_LAUNCH_KERNEL(
-            s16_add_f32_into_bf16_kernel,
-            static_cast<uint32_t>((static_cast<size_t>(B) * H + 255u) / 256u), 256u, 0u, cstream,
-            d_hblk, rx_f32, static_cast<size_t>(B) * H);
-    }
-
-    /* Final norm + shared target `lm_head` `[B, V_loc]` FP32 base logits on GPU! */
-    S16_LAUNCH_KERNEL(
-        s16_rmsnorm_bf16_rows_kernel, B, 256u, 0u, cstream,
-        d_hblk, r->dspark.d_final_norm, d_hblk, B, H, cfg.rms_norm_eps);
-    float* d_base_logits = r->d_cert_ub_scratch; /* [>= B, V_loc] scratch (never clobbers d_local_logits!) */
+    // Both the draft block and each Markov round retain device pointers only.
+    // The host refreshes row/transition data at those addresses before replay.
+    float* d_base_logits = r->d_cert_ub_scratch;
     float* d_comb_logits = reinterpret_cast<float*>(r->d_cert_survivors);
-    (void)kernels::launch_gemm_bf16_sm121_f32(d_hblk, r->d_lm_head_shard, d_base_logits, B, V_loc, H, cstream);
+    auto project_residual = [&](const bf16_t* in, const bf16_t* weights, const Mxfp8Mat& mx, uint32_t k) {
+        const size_t elems = static_cast<size_t>(B) * H;
+        const uint32_t blocks = static_cast<uint32_t>((elems + 255u) / 256u);
+        if (fast_bf16_wire) {
+            if (!dspark_gemm(in, weights, mx, pass.tx_bf16, B, H, k, cstream) ||
+                !pass.collective(ForwardOp::ReduceBF16, elems)) return false;
+            S16_LAUNCH_KERNEL(s16_add_into_bf16_kernel<bf16_t>, blocks, 256u, 0u, cstream,
+                              d_hblk, pass.rx_bf16, elems);
+        } else {
+            if (!dspark_gemm(in, weights, mx, pass.tx_f32, B, H, k, cstream) ||
+                !pass.collective(ForwardOp::ReduceF32, elems)) return false;
+            S16_LAUNCH_KERNEL(s16_add_into_bf16_kernel<float>, blocks, 256u, 0u, cstream,
+                              d_hblk, pass.rx_f32, elems);
+        }
+        return cudaGetLastError() == cudaSuccess;
+    };
 
-    // The main and alternate branches share each depth's embedding
-    // reduction, W2 projection, compact Top-2 gather and normalization.
-    auto evaluate = [&](const DsparkTransition* active, uint32_t n, DsparkCandidates* scores) {
-        if (!n || n > B) return false;
+    auto enqueue_block = [&]() {
+        const dim3 seed_grid((H + 255u) / 256u, B);
+        S16_LAUNCH_KERNEL(s16_dspark_seed_block_kernel, seed_grid, 256u, 0u, cstream,
+                          pass.rx_f32, r->d_dspark_rows, d_hblk, count, H);
+
+        bf16_t* d_q_all = r->d_res_bank;
+        bf16_t* d_k_all = d_q_all + align_up_sz(static_cast<size_t>(B) * Q_loc);
+        bf16_t* d_v_all = d_k_all + align_up_sz(static_cast<size_t>(B) * K_loc);
+        bf16_t* d_a_out = r->d_mix_scratch;
+        for (uint32_t l = 0u; l < cfg.dspark_num_layers; ++l) {
+            const auto& dl = r->dspark.layers[l];
+            S16_LAUNCH_KERNEL(s16_rmsnorm_bf16_rows_kernel, B, 256u, 0u, cstream,
+                              d_hblk, dl.d_input_ln, d_hnorm, B, H, cfg.rms_norm_eps);
+
+            if (dl.qkv_fused) {
+                const uint32_t n_qkv = Q_loc + 2u * K_loc;
+                if (!dspark_gemm(d_hnorm, dl.d_q_proj, dl.mx_q,
+                                 r->d_proj_f32_scratch, B, n_qkv, H, cstream)) return false;
+                FusedSplit6Desc sp{};
+                sp.num_outs = 3u;
+                sp.total_cols = n_qkv;
+                sp.dst[0] = d_q_all; sp.cols[0] = Q_loc; sp.col_offs[0] = 0u;
+                sp.dst[1] = d_k_all; sp.cols[1] = K_loc; sp.col_offs[1] = Q_loc;
+                sp.dst[2] = d_v_all; sp.cols[2] = K_loc; sp.col_offs[2] = Q_loc + K_loc;
+                const dim3 sgrid((n_qkv + 255u) / 256u, B);
+                S16_LAUNCH_KERNEL(s16_split_fused_f32_outputs_kernel, sgrid, 256u, 0u, cstream,
+                                  r->d_proj_f32_scratch, sp, B);
+            } else if (!dspark_gemm(d_hnorm, dl.d_q_proj, dl.mx_q, d_q_all, B, Q_loc, H, cstream) ||
+                       !dspark_gemm(d_hnorm, dl.d_k_proj, dl.mx_k, d_k_all, B, K_loc, H, cstream) ||
+                       !dspark_gemm(d_hnorm, dl.d_v_proj, dl.mx_v, d_v_all, B, K_loc, H, cstream)) {
+                return false;
+            }
+
+            auto ring = r->dspark_ring(0u, l);
+            ring.rows = r->d_dspark_rows;
+            ring.slot_stride = r->dspark_slot_elems();
+            if (kernels::launch_dspark_ring_store(
+                    d_k_all, d_v_all, dl.d_k_norm, ring, 0u, B, K_loc, true, cstream) != cudaSuccess ||
+                kernels::launch_dspark_ring_attention(
+                    d_q_all, dl.d_q_norm, d_a_out, ring, 0u, B, QH_loc, cstream) != cudaSuccess ||
+                !project_residual(d_a_out, dl.d_o_proj, dl.mx_o, Q_loc)) return false;
+
+            S16_LAUNCH_KERNEL(s16_rmsnorm_bf16_rows_kernel, B, 256u, 0u, cstream,
+                              d_hblk, dl.d_post_attn_ln, d_hnorm, B, H, cfg.rms_norm_eps);
+            bf16_t* gate = r->d_ffn_gu_bf16;
+            bf16_t* up = gate + (dl.gu_fused ? I_loc : static_cast<size_t>(B) * I_loc);
+            const uint32_t stride = dl.gu_fused ? 2u * I_loc : I_loc;
+            if (!dspark_gemm(d_hnorm, dl.d_gate_proj, dl.mx_gate, gate, B, stride, H, cstream) ||
+                (!dl.gu_fused && !dspark_gemm(d_hnorm, dl.d_up_proj, dl.mx_up, up, B, I_loc, H, cstream)))
+                return false;
+            const dim3 sw_grid((I_loc + 255u) / 256u, B);
+            S16_LAUNCH_KERNEL(s16_dspark_swiglu_bf16_kernel, sw_grid, 256u, 0u, cstream,
+                              gate, up, r->d_ffn_act_bf16, B, I_loc, stride);
+            if (!project_residual(r->d_ffn_act_bf16, dl.d_down_proj, dl.mx_down, I_loc)) return false;
+        }
+
+        S16_LAUNCH_KERNEL(s16_rmsnorm_bf16_rows_kernel, B, 256u, 0u, cstream,
+                          d_hblk, r->dspark.d_final_norm, d_hblk, B, H, cfg.rms_norm_eps);
+        return dspark_gemm(d_hblk, r->d_lm_head_shard, r->dspark.mx_lm_head,
+                           d_base_logits, B, V_loc, H, cstream);
+    };
+    if (!run_cached(r->dspark_whole_graphs, std::make_pair(count, B), B <= 64u, enqueue_block)) return false;
+
+    const bool replicated = r->dspark.markov_w1_replicated;
+    auto* local = reinterpret_cast<DsparkInlineTop2Pkt*>(r->h_coll_tx);
+    auto* all = reinterpret_cast<const DsparkInlineTop2Pkt*>(r->h_coll_rx);
+    // Reserve one aligned transition array beyond every TX packet and vector
+    // in the graph. RX can reuse the vectors once top-2 has consumed them.
+    auto transition_buffer = [&](uint32_t n) -> DsparkTransition* {
+        if (!n || n > B) return nullptr;
         const size_t vec_elems = static_cast<size_t>(n) * MR;
-        const size_t pkts_off = align_up_sz(vec_elems * sizeof(float));
-        if (pkts_off + static_cast<size_t>(n) * (W * sizeof(DsparkInlineTop2Pkt) + 32u) >
-            r->coll_half_bytes) return false;
-        auto* local = reinterpret_cast<DsparkInlineTop2Pkt*>(r->h_coll_tx + pkts_off);
-        auto* all = reinterpret_cast<DsparkInlineTop2Pkt*>(r->h_coll_rx + pkts_off);
-        auto* transitions = reinterpret_cast<DsparkTransition*>(local + n);
-        auto* confidence = reinterpret_cast<float*>(transitions + n);
-        auto* maxima = confidence + n;
-        auto* local_sum = maxima + n;
-        auto* total_sum = reinterpret_cast<float*>(all + static_cast<size_t>(n) * W);
-        std::memcpy(transitions, active, n * sizeof(DsparkTransition));
+        const size_t packet_bytes = static_cast<size_t>(n) * sizeof(DsparkInlineTop2Pkt);
+        const size_t transition_off = align_up_sz(std::max(packet_bytes, vec_elems * sizeof(float)));
+        if (transition_off + n * sizeof(DsparkTransition) > r->coll_half_bytes ||
+            packet_bytes > r->coll_half_bytes / W) return nullptr;
+        return reinterpret_cast<DsparkTransition*>(r->h_coll_tx + transition_off);
+    };
+    auto enqueue_markov = [&](const DsparkTransition* transitions, uint32_t n) {
+        const size_t vec_elems = static_cast<size_t>(n) * MR;
         const dim3 lookup_grid((MR + 127u) / 128u, n);
-        S16_LAUNCH_KERNEL(s16_dspark_lookup_markov_w1_shard_kernel,
-                          lookup_grid, 128u, 0u, cstream,
-                          r->dspark.d_markov_w1, transitions, tx_f32, V_off, V_loc, MR);
-        if (!ar_f32(tx_f32, rx_f32, vec_elems)) return false;
-        S16_LAUNCH_KERNEL(s16_cast_f32_to_bf16_kernel,
-                          static_cast<uint32_t>((vec_elems + 255u) / 256u), 256u, 0u, cstream,
-                          rx_f32, r->d_x_embed, vec_elems);
-        if (kernels::launch_gemm_bf16_sm121_f32(
-                r->d_x_embed, r->dspark.d_markov_w2, d_comb_logits,
-                n, V_loc, MR, cstream) != cudaSuccess) return false;
+        S16_LAUNCH_KERNEL(s16_dspark_lookup_markov_w1_kernel, lookup_grid, 128u, 0u, cstream,
+                          r->dspark.d_markov_w1, transitions, replicated ? pass.rx_f32 : pass.tx_f32,
+                          replicated ? r->d_x_embed : nullptr, replicated ? 0u : V_off,
+                          replicated ? cfg.vocab_size : V_loc, MR);
+        if (!replicated) {
+            if (!pass.collective(ForwardOp::ReduceF32, vec_elems)) return false;
+            S16_LAUNCH_KERNEL(s16_cast_f32_to_bf16_kernel, s16_vec4_blocks(vec_elems), 256u, 0u, cstream,
+                              pass.rx_f32, r->d_x_embed, vec_elems);
+        }
+        if (!dspark_gemm(r->d_x_embed, r->dspark.d_markov_w2, r->dspark.mx_markov_w2,
+                         d_comb_logits, n, V_loc, MR, cstream)) return false;
         S16_LAUNCH_KERNEL(
             s16_dspark_local_markov_top2_and_conf_kernel, n, 256u, 0u, cstream,
-            transitions, d_base_logits, d_hblk, rx_f32, r->dspark.d_conf_w, r->dspark.d_conf_b,
-            d_comb_logits, local, confidence, V_loc, V_off, H, MR);
-        if (rt::stream_sync(cstream) != cudaSuccess) return false;
-        if (r->fabric && W > 1u) {
-            if (!r->fabric->pair_ag16(inout_rdma_seq++, local, n * sizeof(DsparkInlineTop2Pkt), all))
-                return false;
-        } else {
-            std::memcpy(all, local, n * sizeof(DsparkInlineTop2Pkt));
-        }
-
+            transitions, d_base_logits, d_hblk, pass.rx_f32, r->dspark.d_conf_w, r->dspark.d_conf_b,
+            d_comb_logits, local, V_loc, V_off, H, MR);
+        return pass.collective(ForwardOp::PairGather, n * sizeof(DsparkInlineTop2Pkt));
+    };
+    auto decode_markov = [&](uint32_t n, DsparkCandidates* scores) {
         for (uint32_t t = 0; t < n; ++t) {
             int32_t id0 = 0, id1 = 0;
             float v0 = -std::numeric_limits<float>::infinity(), v1 = v0;
@@ -5637,20 +6823,90 @@ bool vt_run_dspark_draft_gpu(
                 push(packet.id0, packet.val0);
                 push(packet.id1, packet.val1);
             }
-            maxima[t] = v0;
-            scores[t] = {id0, id1, 1.0f, std::exp(v1 - v0), confidence[t]};
-        }
-        S16_LAUNCH_KERNEL(s16_dspark_local_exp_sum_kernel, n, 256u, 0u, cstream,
-                          d_comb_logits, maxima, local_sum, V_loc);
-        if (!ar_f32(local_sum, total_sum, n)) return false;
-        for (uint32_t t = 0; t < n; ++t) {
-            const float z = std::max<float>(1.0f, total_sum[t]);
-            scores[t].p0 /= z;
-            scores[t].p1 /= z;
+            if (!std::isfinite(v0)) return false;
+            float total_sum = 0.0f;
+            for (uint32_t rk = 0; rk < W; ++rk) {
+                const auto& pkt = all[static_cast<size_t>(rk) * n + t];
+                if (std::isfinite(pkt.val0)) total_sum += pkt.local_exp_sum * std::exp(pkt.val0 - v0);
+            }
+            const float ratio = id1 != id0 && std::isfinite(v1) ? std::exp(v1 - v0) : 0.0f;
+            const float z = std::max(1.0f + ratio, total_sum);
+            const float p0 = 1.0f / z;
+            float p1 = ratio / z;
+            // The two divisions can still round up independently.
+            if (p0 + p1 > 1.0f) p1 = 1.0f - p0;
+            scores[t] = {id0, id1, p0, p1, all[t].conf};
         }
         return true;
     };
-    return dspark_batch_rollout(drafts, count, branches, evaluate);
+
+    GpuRunnerHandle::MarkovRows rows_per_step{};
+    DsparkTransition* chain_inputs = nullptr;
+    const WholePassGraph* chain = nullptr;
+    if (graph_enabled && replicated && uniform_depth) {
+        // Probe the planner itself. Each rollout clears the branch vectors, so
+        // the real run below replaces all dummy candidates before returning.
+        uint32_t steps = 0u;
+        auto probe = [&](const DsparkTransition*, uint32_t n, DsparkCandidates* scores) {
+            if (steps >= D || !n || n > B) return false;
+            rows_per_step[steps++] = n;
+            std::fill_n(scores, n, DsparkCandidates{0, 1, 0.7f, 0.2f, 0.8f});
+            return true;
+        };
+        if (dspark_batch_rollout(drafts, count, branches, probe) && steps == D) {
+            const uint32_t max_n = *std::max_element(rows_per_step.begin(), rows_per_step.end());
+            chain_inputs = transition_buffer(max_n);
+            if (chain_inputs) {
+                auto enqueue_chain = [&]() {
+                    for (uint32_t s = 0; s < D; ++s) {
+                        if (!enqueue_markov(chain_inputs, rows_per_step[s])) return false;
+                    }
+                    return true;
+                };
+                chain = cached_graph(r->dspark_markov_chain_graphs,
+                                     std::make_tuple(count, D, rows_per_step), enqueue_chain);
+                if (chain && chain->steps.size() != D) chain = nullptr;
+                // A drain can run unvisited nodes. Keep every row index valid.
+                if (chain) std::fill_n(chain_inputs, max_n, DsparkTransition{});
+            }
+        }
+    }
+
+    uint32_t step = 0u;
+    auto evaluate = [&](const DsparkTransition* active, uint32_t n, DsparkCandidates* scores) {
+        if (chain && (step >= D || n != rows_per_step[step])) {
+            // Keep the scores and gathers already consumed by the planner.
+            // Only the current and remaining rounds need per-round replay.
+            if (!pass.doorbell.abort_and_drain()) return false;
+            chain = nullptr;
+        }
+        if (chain) {
+            std::memcpy(chain_inputs, active, n * sizeof(DsparkTransition));
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            if (!step) {
+                if (!pass.doorbell.launch_graph(*chain)) return false;
+            } else {
+                // Allow TX/RX reuse only after staging the next transitions.
+                pass.doorbell.acknowledge();
+            }
+            if (!pass.doorbell.wait_ready() || !pass.run_collective(chain->steps[step])) return false;
+            ++step;
+            return decode_markov(n, scores);
+        }
+
+        // Ragged depths, sharded W1 and failed captures also use this path.
+        auto* transitions = transition_buffer(n);
+        if (!transitions) return false;
+        std::memcpy(transitions, active, n * sizeof(DsparkTransition));
+        auto enqueue_round = [&]() { return enqueue_markov(transitions, n); };
+        if (!run_cached(r->dspark_markov_graphs, n, replicated, enqueue_round)) return false;
+        return decode_markov(n, scores);
+    };
+    if (!dspark_batch_rollout(drafts, count, branches, evaluate)) return false;
+    if (!chain) return true;
+    if (step != D) return pass.doorbell.abort_and_drain();
+    pass.doorbell.acknowledge();
+    return pass.doorbell.finish();
 }
 
 /* ============================================================================
@@ -5716,7 +6972,9 @@ uint64_t vt_allocated_device_bytes(const GpuRunnerHandle* r) noexcept {
     uint64_t b = 0ULL;
     b += r->main_weight_slab.size();
     b += r->dspark_weight_slab.size();
+    b += r->dspark_lm_mxfp8_slab.size();
     b += r->aux_weight_slab.size();
+    b += r->mla_qa_repl_slab.size();
     b += r->mla_fallback_slab.size() + r->mla_elastic_vmm.mapped_bytes();
     b += r->dsa_fallback_slab.size() + r->dsa_elastic_vmm.mapped_bytes();
     b += r->state_slab.size();

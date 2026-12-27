@@ -47,6 +47,7 @@ void print_usage(const char* prog) {
         "  --micro-16rank            Use synthetic micro_16rank() model geometry\n"
         "  --mini-golden             Use synthetic mini_golden() model geometry\n"
         "  --dense-mxfp8             Opt-in lossy MXFP8 dense projections (default: lossless BF16)\n"
+        "  --bf16-dense              Explicitly select lossless BF16 dense projections (default)\n"
         "  --vrm-pace-c <celsius>    Closed-loop acpitz hold ceiling (default: 81.5)\n"
         "  --gpc-clock-mhz <mhz>     GB10 GPC locked clock cap (default: 2200)\n"
         "\n"
@@ -168,6 +169,8 @@ int main(int argc, char** argv) {
             if (!explicit_kv_tokens) init_cfg.kv_pool_tokens = 4096u;
         } else if (arg == "--dense-mxfp8") {
             init_cfg.init_flags |= S16_INIT_FLAG_DENSE_MXFP8;
+        } else if (arg == "--bf16-dense") {
+            init_cfg.init_flags &= ~static_cast<uint32_t>(S16_INIT_FLAG_DENSE_MXFP8);
         } else if (arg == "--vrm-pace-c") {
             init_cfg.vrm_pace_hold_c = std::strtof(need_val("--vrm-pace-c"), nullptr);
         } else if (arg == "--gpc-clock-mhz") {

@@ -175,8 +175,8 @@ __global__ void s16_kda_fused_conv_silu_l2_gate_kernel(
 /* ============================================================================
  * 2. Tree verification. Each warp owns one contiguous value row of the
  *    recurrent matrix. Four FP32 registers per lane cover a full 128-D row.
- *    A fork replays the parent's path from the original registers. A chain
- *    continues from the previous state without any reload.
+ *    A fork reuses the exact FP32 deltas of its ancestors. A chain continues
+ *    from the previous state without any reload.
  * ============================================================================ */
 
 __device__ __forceinline__ int32_t kda_parent(
@@ -188,9 +188,74 @@ __device__ __forceinline__ int32_t kda_parent(
     return global_parent < 0 ? -1 : global_parent - static_cast<int32_t>(first);
 }
 
+// One warp per independent S[v, :] row. Both launches give 16 CTAs per
+// 128-D head, or two CTAs per SM for six local heads on GB10.
+constexpr uint32_t kKdaValueRows = 8u;
+constexpr uint32_t kKdaTileSteps = 16u;
+
+struct KdaStep {
+    float q[S16_K31_KDA_HEAD_DIM];
+    float k[S16_K31_KDA_HEAD_DIM];
+    float decay[S16_K31_KDA_HEAD_DIM];
+    float v[kKdaValueRows];
+    float beta;
+    int32_t parent;
+};
+static_assert(sizeof(KdaStep) * S16_DSPARK_MAX_TREE_NODES <= 101376u);
+
+// Two 128-channel rows per CTA iteration. Each producer also writes its
+// original FP32 replay data once, before applying the exponential to g.
+template <bool Verify>
+__device__ __forceinline__ void kda_stage_steps(
+    KdaStep* tile, const float* q, const float* k, const float* v, const float* g,
+    const float* beta, float scale, uint32_t first, uint32_t count, uint32_t heads, uint32_t dim,
+    const int16_t* parents = nullptr, const WireRowMeta* rows = nullptr,
+    float* log_k = nullptr, float* log_v = nullptr, float* log_g = nullptr, float* log_beta = nullptr)
+{
+    const uint32_t tid = threadIdx.x;
+    const uint32_t h = blockIdx.y;
+    const uint32_t d = tid % S16_K31_KDA_HEAD_DIM;
+    if (tid < count) {
+        const size_t th = static_cast<size_t>(first + tid) * heads + h;
+        const float b = beta[th];
+        tile[tid].beta = b;
+        if constexpr (Verify) {
+            tile[tid].parent = kda_parent(rows, parents, first, tid);
+            if (!blockIdx.x && log_beta) log_beta[th] = b;
+        }
+    }
+    const uint32_t t = tid / kKdaValueRows;
+    const uint32_t value = blockIdx.x * kKdaValueRows + tid % kKdaValueRows;
+    if (t < count && value < dim) {
+        const size_t off = (static_cast<size_t>(first + t) * heads + h) * dim + value;
+        const float x = v[off];
+        tile[t].v[tid % kKdaValueRows] = x;
+        if constexpr (Verify) {
+            if (log_v) log_v[off] = x;
+        }
+    }
+    if (d < dim) {
+        #pragma unroll 4
+        for (uint32_t j = tid / S16_K31_KDA_HEAD_DIM; j < count;
+             j += kKdaValueRows * 32u / S16_K31_KDA_HEAD_DIM) {
+            const size_t off = (static_cast<size_t>(first + j) * heads + h) * dim + d;
+            const float key = k[off];
+            const float gate = g[off];
+            tile[j].q[d] = q[off] * scale;
+            tile[j].k[d] = key;
+            tile[j].decay[d] = expf(gate);
+            if constexpr (Verify) {
+                if (!blockIdx.x && log_k) log_k[off] = key;
+                if (!blockIdx.x && log_g) log_g[off] = gate;
+            }
+        }
+    }
+}
+
 // Use identical reduction order during verification and replay. The warp
 // owns the complete state row and all lanes participate, even for dim < 128.
-__device__ __forceinline__ void kda_warp_step(
+template <bool Staged = false>
+__device__ __forceinline__ float kda_warp_step(
     float (&state)[4], const float* k, const float* g, float v, float beta,
     uint32_t dim, uint32_t lane)
 {
@@ -202,53 +267,125 @@ __device__ __forceinline__ void kda_warp_step(
         key[i] = 0.0f;
         if (d < dim) {
             key[i] = k[d];
-            state[i] *= expf(g[d]);
+            state[i] = __fmul_rn(state[i], Staged ? g[d] : expf(g[d]));
             pred += state[i] * key[i];
         }
     }
     const float delta = beta * (v - sm121::warp_sum_f32(pred));
     #pragma unroll
-    for (uint32_t i = 0u; i < 4u; ++i) state[i] += delta * key[i];
+    for (uint32_t i = 0u; i < 4u; ++i) state[i] = __fmaf_rn(delta, key[i], state[i]);
+    return delta;
 }
 
-// A warp keeps one 128-column row resident across the entire prompt chunk.
-// The query/key/value projections and four-tap conv have already run for all rows.
+__device__ __forceinline__ float kda_readout_partial(
+    const float (&state)[4], const KdaStep& step, uint32_t dim, uint32_t lane)
+{
+    float dot = 0.0f;
+    #pragma unroll
+    for (uint32_t i = 0; i < 4u; ++i) {
+        const uint32_t d = lane + i * 32u;
+        if (d < dim) dot += state[i] * step.q[d];
+    }
+    return dot;
+}
+
+// Fuse one XOR stage for two independent readouts. The low lanes keep
+// the first sum and the high lanes keep the second, both in lane-0 order.
+template <uint32_t Offset>
+__device__ __forceinline__ float kda_fold_pair(float x, float y, uint32_t lane)
+{
+    const bool high = (lane & Offset) != 0u;
+    const float peer = __shfl_xor_sync(0xffffffffu, high ? x : y, Offset);
+    return high ? peer + y : x + peer;
+}
+
+__device__ __forceinline__ void kda_prefill_tile(
+    KdaStep* tile, float* results, float (&state)[4], const float* q, const float* k, const float* v,
+    const float* g, const float* beta, float* output, float scale, uint32_t first,
+    uint32_t count, uint32_t heads, uint32_t dim)
+{
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t value = blockIdx.x * kKdaValueRows + warp;
+    kda_stage_steps<false>(tile, q, k, v, g, beta, scale, first, count, heads, dim);
+    __syncthreads();
+    if (value < dim) {
+        // Only the state update feeds the next time step. Reduce four
+        // independent outputs in six shuffles instead of twenty, still
+        // following the 16, 8, 4, 2, 1 butterfly for every output.
+        uint32_t t = 0u;
+        #pragma unroll 1
+        for (; t + 4u <= count; t += 4u) {
+            float dot[4];
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                const KdaStep& step = tile[t + i];
+                kda_warp_step<true>(state, step.k, step.decay, step.v[warp], step.beta, dim, lane);
+                dot[i] = kda_readout_partial(state, step, dim, lane);
+            }
+            const float even = kda_fold_pair<16u>(dot[0], dot[2], lane);
+            const float odd  = kda_fold_pair<16u>(dot[1], dot[3], lane);
+            float sum = kda_fold_pair<8u>(even, odd, lane);
+            #pragma unroll
+            for (uint32_t off = 4u; off; off >>= 1u)
+                sum += __shfl_xor_sync(0xffffffffu, sum, off);
+            if ((lane & 7u) == 0u)
+                results[(t + (lane >> 3u)) * kKdaValueRows + warp] = sum;
+        }
+        for (; t < count; ++t) {
+            const KdaStep& step = tile[t];
+            kda_warp_step<true>(state, step.k, step.decay, step.v[warp], step.beta, dim, lane);
+            const float dot = sm121::warp_sum_f32(kda_readout_partial(state, step, dim, lane));
+            if (lane == 0u) results[t * kKdaValueRows + warp] = dot;
+        }
+    }
+    __syncthreads();
+    // Drain eight adjacent values together. The next tile's staging barrier
+    // protects these reads before any warp can publish another result.
+    const uint32_t t = threadIdx.x / kKdaValueRows;
+    const uint32_t col = blockIdx.x * kKdaValueRows + threadIdx.x % kKdaValueRows;
+    if (t < count && col < dim)
+        output[(static_cast<size_t>(first + t) * heads + blockIdx.y) * dim + col] = results[threadIdx.x];
+}
+
+// Keep the state in registers across tiles. Tail warps still contribute
+// to the cooperative loads and participate in both barriers.
 __global__ void s16_kda_linear_prefill_kernel(
     const float* __restrict__ q, const float* __restrict__ k,
     const float* __restrict__ v, const float* __restrict__ g,
     const float* __restrict__ beta, float* __restrict__ ssm,
     float* __restrict__ output, uint32_t rows, uint32_t heads, uint32_t dim)
 {
-    const uint32_t h = blockIdx.y;
-    const uint32_t value = (blockIdx.x * blockDim.x + threadIdx.x) >> 5u;
-    const uint32_t lane = threadIdx.x & 31u;
-    if (value >= dim) return;
-    float* state_row = ssm + (static_cast<size_t>(h) * dim + value) * dim;
+    __shared__ KdaStep tile[kKdaTileSteps];
+    __shared__ float results[kKdaTileSteps * kKdaValueRows];
+    static_assert(sizeof(tile) + sizeof(results) <= 101376u);
     const float scale = rsqrtf(static_cast<float>(dim));
+    const uint32_t h = blockIdx.y;
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t value = blockIdx.x * kKdaValueRows + warp;
+    const uint32_t lane = threadIdx.x & 31u;
+    const size_t base = (static_cast<size_t>(h) * dim + value) * dim;
     float state[4];
     #pragma unroll
     for (uint32_t i = 0; i < 4u; ++i) {
         const uint32_t d = lane + i * 32u;
-        state[i] = d < dim ? state_row[d] : 0.0f;
+        state[i] = value < dim && d < dim ? ssm[base + d] : 0.0f;
     }
-    #pragma unroll 2
-    for (uint32_t t = 0u; t < rows; ++t) {
-        const size_t th = static_cast<size_t>(t) * heads + h;
-        const size_t off = th * dim;
-        kda_warp_step(state, k + off, g + off, v[off + value], beta[th], dim, lane);
-        float dot = 0.0f;
-        #pragma unroll
-        for (uint32_t i = 0; i < 4u; ++i) {
-            const uint32_t d = lane + i * 32u;
-            if (d < dim) dot += state[i] * (q[off + d] * scale);
+    for (uint32_t first = 0; first < rows; first += kKdaTileSteps) {
+        const uint32_t count = min(kKdaTileSteps, rows - first);
+        // Specialize complete tiles, keeping rsqrtf(dim) outside this
+        // branch to match the runtime rounding used by verification.
+        if (dim == S16_K31_KDA_HEAD_DIM && count == kKdaTileSteps) {
+            kda_prefill_tile(tile, results, state, q, k, v, g, beta, output, scale, first,
+                             kKdaTileSteps, heads, S16_K31_KDA_HEAD_DIM);
+        } else {
+            kda_prefill_tile(tile, results, state, q, k, v, g, beta, output, scale, first, count, heads, dim);
         }
-        dot = sm121::warp_sum_f32(dot);
-        if (lane == 0u) output[off + value] = dot;
     }
     #pragma unroll
     for (uint32_t i = 0; i < 4u; ++i) {
         const uint32_t d = lane + i * 32u;
-        if (d < dim) state_row[d] = state[i];
+        if (value < dim && d < dim) ssm[base + d] = state[i];
     }
 }
 
@@ -272,61 +409,66 @@ __global__ void s16_kda_delta_log_tree_verify_kernel(
     const KdaVerifySpan* __restrict__ spans,
     const WireRowMeta* __restrict__ rows)
 {
+    S16_EXTERN_SHARED_BYTES(raw_steps);
+    auto* tile = reinterpret_cast<KdaStep*>(raw_steps);
     const uint32_t batch = blockIdx.z;
     const uint32_t h = blockIdx.y;
-    const uint32_t v = (blockIdx.x * blockDim.x + threadIdx.x) >> 5u;
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t v = blockIdx.x * kKdaValueRows + warp;
     const uint32_t lane = threadIdx.x & 31u;
-    if (batch >= num_active_slots || h >= local_heads || v >= head_dim) return;
+    if (batch >= num_active_slots || h >= local_heads) return;
     const KdaVerifySpan span = spans ? spans[batch] :
         KdaVerifySpan{batch, batch * num_tree_nodes, num_tree_nodes};
+    if (span.count > S16_DSPARK_MAX_TREE_NODES || span.count > num_tree_nodes) return;
     const size_t sbase = ((static_cast<size_t>(span.slot) * local_heads + h) * head_dim + v) * head_dim;
-    const float scale = rsqrtf(static_cast<float>(head_dim));
     float initial[4], state[4];
     #pragma unroll
     for (uint32_t i = 0u; i < 4u; ++i) {
         const uint32_t d = lane + 32u * i;
-        state[i] = initial[i] = d < head_dim ? committed_ssm[sbase + d] : 0.0f;
+        state[i] = initial[i] = v < head_dim && d < head_dim ? committed_ssm[sbase + d] : 0.0f;
     }
 
+    kda_stage_steps<true>(tile, q_hat, k_hat, v_conv, g_log, beta, rsqrtf(static_cast<float>(head_dim)),
+                          span.first, span.count, local_heads, head_dim, parent_idx, rows,
+                          out_delta_k_f32, out_delta_v_f32, out_delta_g_f32, out_delta_beta_f32);
+    __syncthreads();
+    if (v >= head_dim) return;
+    // The XOR sum broadcasts one delta to the entire warp. Lane u keeps it
+    // for node u, so forks can replay without another prediction reduction.
+    static_assert(S16_DSPARK_MAX_TREE_NODES <= 32u);
+    float saved_delta = 0.0f;
     for (uint32_t u = 0u; u < span.count; ++u) {
-        const int32_t parent = kda_parent(rows, parent_idx, span.first, u);
-        uint32_t path = 1u << u;
-        uint32_t start = u;
+        const int32_t parent = tile[u].parent;
         if (parent != static_cast<int32_t>(u) - 1) {
             #pragma unroll
             for (uint32_t i = 0u; i < 4u; ++i) state[i] = initial[i];
-            // Topological numbering makes the set bits a root-to-leaf path.
-            for (int32_t p = parent; p >= 0; p = kda_parent(rows, parent_idx, span.first, p)) {
-                path |= 1u << p;
-                start = static_cast<uint32_t>(p);
-            }
-        }
-        for (uint32_t node = start; node <= u; ++node) {
-            if ((path & (1u << node)) == 0u) continue;
-            const size_t th = static_cast<size_t>(span.first + node) * local_heads + h;
-            const size_t off = th * head_dim;
-            const float b = beta[th];
-            kda_warp_step(state, k_hat + off, g_log + off, v_conv[off + v], b, head_dim, lane);
-            if (node != u) continue;
-            if (v == 0u) {
-                for (uint32_t d = lane; d < head_dim; d += 32u) {
-                    if (out_delta_k_f32) out_delta_k_f32[off + d] = k_hat[off + d];
-                    if (out_delta_v_f32) out_delta_v_f32[off + d] = v_conv[off + d];
-                    if (out_delta_g_f32) out_delta_g_f32[off + d] = g_log[off + d];
+            // Topological numbering makes the set bits a root-to-parent path.
+            uint32_t path = 0u;
+            for (int32_t p = parent; p >= 0; p = tile[p].parent) path |= 1u << p;
+            for (; path; path &= path - 1u) {
+#ifdef __CUDA_ARCH__
+                const uint32_t node = __ffs(path) - 1;
+#else
+                const uint32_t node = std::countr_zero(path);
+#endif
+                const KdaStep& step = tile[node];
+                const float delta = __shfl_sync(0xffffffffu, saved_delta, node);
+                #pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    const uint32_t d = lane + i * 32u;
+                    if (d < head_dim) {
+                        const float decayed = __fmul_rn(state[i], step.decay[d]);
+                        state[i] = __fmaf_rn(delta, step.k[d], decayed);
+                    }
                 }
             }
-            float result = 0.0f;
-            #pragma unroll
-            for (uint32_t i = 0u; i < 4u; ++i) {
-                const uint32_t d = lane + i * 32u;
-                if (d < head_dim) result += state[i] * (q_hat[off + d] * scale);
-            }
-            result = sm121::warp_sum_f32(result);
-            if (lane == 0u) {
-                out_attn_f32[off + v] = result;
-                if (v == 0u && out_delta_beta_f32) out_delta_beta_f32[th] = b;
-            }
         }
+        const KdaStep& step = tile[u];
+        const float delta = kda_warp_step<true>(state, step.k, step.decay, step.v[warp], step.beta, head_dim, lane);
+        if (lane == u) saved_delta = delta;
+        const float result = sm121::warp_sum_f32(kda_readout_partial(state, step, head_dim, lane));
+        if (lane == 0u)
+            out_attn_f32[(static_cast<size_t>(span.first + u) * local_heads + h) * head_dim + v] = result;
     }
 }
 
@@ -706,13 +848,40 @@ cudaError_t launch_kda_delta_log_tree_verify(
     const KdaVerifySpan* d_spans,
     const WireRowMeta* d_rows)
 {
+#ifdef __CUDACC__
+    {
+        const size_t max_bytes = sizeof(KdaStep) * S16_DSPARK_MAX_TREE_NODES;
+        static thread_local int s_smem_dev = -1;
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
+            int dev = 0;
+            if (cudaGetDevice(&dev) == cudaSuccess && dev != s_smem_dev) {
+                const cudaError_t st = cudaFuncSetAttribute(
+                    s16_kda_delta_log_tree_verify_kernel,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize,
+                    static_cast<int>(max_bytes));
+                if (st != cudaSuccess) return st;
+                s_smem_dev = dev;
+            }
+        }
+    }
+#endif
     if (num_active_slots == 0u || num_tree_nodes == 0u || local_heads == 0u) return cudaSuccess;
     if (head_dim == 0u || head_dim > S16_K31_KDA_HEAD_DIM ||
         (!d_spans && num_tree_nodes > S16_DSPARK_MAX_TREE_NODES) ||
         (!d_rows && !d_parent_idx)) return cudaErrorInvalidValue;
-    const dim3 grid((head_dim + 3u) / 4u, local_heads, num_active_slots);
+    // Packed batches can exceed 32 rows, but each slot holds at most one tree.
+    const size_t bytes = sizeof(KdaStep) * std::min(num_tree_nodes, S16_DSPARK_MAX_TREE_NODES);
+#ifndef __CUDACC__
+    if (bytes > 48u * 1024u) {
+        const cudaError_t status = cudaFuncSetAttribute(s16_kda_delta_log_tree_verify_kernel,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes));
+        if (status != cudaSuccess) return status;
+    }
+#endif
+    const dim3 grid((head_dim + kKdaValueRows - 1u) / kKdaValueRows, local_heads, num_active_slots);
     S16_LAUNCH_KERNEL(
-        s16_kda_delta_log_tree_verify_kernel, grid, 128u, 0u, stream,
+        s16_kda_delta_log_tree_verify_kernel, grid, kKdaValueRows * 32u, bytes, stream,
         d_q_hat, d_k_hat, d_v_conv, d_g_log, d_beta, d_parent_idx,
         d_committed_ssm, d_out_attn_f32,
         d_out_delta_k_f32, d_out_delta_v_f32, d_out_delta_g_f32, d_out_delta_beta_f32,
@@ -766,9 +935,9 @@ cudaError_t launch_kda_linear_prefill(
 {
     if (!num_tokens || !local_heads) return cudaSuccess;
     if (!head_dim || head_dim > S16_K31_KDA_HEAD_DIM) return cudaErrorInvalidValue;
-    const dim3 grid((head_dim + 3u) / 4u, local_heads, 1u);
+    const dim3 grid((head_dim + kKdaValueRows - 1u) / kKdaValueRows, local_heads, 1u);
     S16_LAUNCH_KERNEL(
-        s16_kda_linear_prefill_kernel, grid, 128u, 0u, stream,
+        s16_kda_linear_prefill_kernel, grid, kKdaValueRows * 32u, 0u, stream,
         d_q_hat, d_k_hat, d_v_conv, d_g_log, d_beta, d_inout_ssm_state,
         d_out_attn_f32, num_tokens, local_heads, head_dim);
     return cudaGetLastError();

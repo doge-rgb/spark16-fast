@@ -614,14 +614,9 @@ public:
         }
         /* Always leave >= 1 uncached suffix token for target forward logit emission */
         const uint32_t max_matchable_blocks = (prompt_len - 1u) / kKvPageTokens;
-        const uint64_t now = ++tick_;
-
         uint32_t cur = 0u;
-        std::vector<uint32_t> path_pages;
-        path_pages.reserve(max_matchable_blocks);
-
+        uint32_t best_node = 0u;
         uint32_t best_blocks = 0u;
-        uint32_t best_kda_id = kInvalidKdaSnapshotId;
 
         for (uint32_t b = 0u; b < max_matchable_blocks; ++b) {
             const int32_t* blk_toks = prompt_tokens + static_cast<size_t>(b) * kKvPageTokens;
@@ -629,24 +624,31 @@ public:
             const uint32_t next_idx = find_child(cur, cache_salt_hash, h, blk_toks);
             if (next_idx == 0u) break;
 
-            nodes_[next_idx].last_access = now;
-            path_pages.push_back(nodes_[next_idx].mla_page_id);
             if (nodes_[next_idx].kda_snapshot_id != kInvalidKdaSnapshotId) {
                 best_blocks = b + 1u;
-                best_kda_id = nodes_[next_idx].kda_snapshot_id;
+                best_node = next_idx;
             }
             cur = next_idx;
         }
 
-        if (best_blocks > 0u && best_kda_id != kInvalidKdaSnapshotId) {
+        // Only resumable hits are broadcast to workers. Touch exactly the
+        // restored path so rank-only misses leave the LRU order unchanged.
+        if (best_blocks > 0u && nodes_[best_node].kda_snapshot_id != kInvalidKdaSnapshotId) {
             res.matched_tokens  = best_blocks * kKvPageTokens;
-            res.kda_snapshot_id = best_kda_id;
-            res.mla_page_ids.assign(path_pages.begin(), path_pages.begin() + best_blocks);
+            res.kda_snapshot_id = nodes_[best_node].kda_snapshot_id;
+            res.mla_page_ids.resize(best_blocks);
+            const uint64_t now = ++tick_;
+            for (uint32_t b = best_blocks; b > 0u; --b) {
+                auto& node = nodes_[best_node];
+                node.last_access = now;
+                res.mla_page_ids[b - 1u] = node.mla_page_id;
+                best_node = node.parent_idx;
+            }
         }
         return res;
     }
 
-    /* Evicts up to `max_leaves_to_evict` LRU unpinned leaf nodes, releasing BOTH MLA & KDA COW refs */
+    /* Prefer unpinned LRU leaves, then reclaim standalone internal KDA snapshots. */
     uint32_t evict_lru_leaves(uint32_t max_leaves_to_evict) {
         uint32_t evicted = 0u;
         while (evicted < max_leaves_to_evict) {
@@ -660,7 +662,25 @@ public:
                     victim = idx;
                 }
             }
-            if (victim == 0u) break;
+            if (victim == 0u) {
+                // Pinned descendants still need every ancestor's MLA page.
+                // Scan in index order so the lowest index wins LRU ties.
+                for (uint32_t idx = 1u; idx < nodes_.size(); ++idx) {
+                    const auto& n = nodes_[idx];
+                    if (!n.alive || n.children.empty() || n.active_pins > 0u ||
+                        n.kda_snapshot_id == kInvalidKdaSnapshotId) continue;
+                    if (n.last_access < oldest) {
+                        oldest = n.last_access;
+                        victim = idx;
+                    }
+                }
+                if (victim == 0u || !kda_pool_) break;
+                auto& vn = nodes_[victim];
+                kda_pool_->release(vn.kda_snapshot_id);
+                vn.kda_snapshot_id = kInvalidKdaSnapshotId;
+                ++evicted;
+                continue;
+            }
 
             auto& vn = nodes_[victim];
             if (kv_pool_ && vn.mla_page_id != kInvalidPageId) {
