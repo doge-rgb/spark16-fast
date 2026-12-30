@@ -1174,6 +1174,9 @@ public:
         std::string* out_err = nullptr) override;
 
     /* Data-Plane Collectives on K_2 □ K_8 (implemented in src/rdma/collectives_k2k8.cpp) */
+    bool exchange_sibling_bytes(
+        uint64_t seq, const void* src, void* dst, size_t bytes) override;
+
     bool pair_local_ar2_f32_to_bf16(
         uint64_t seq,
         const float* local_partial_f32,
@@ -1236,6 +1239,9 @@ public:
         const void* local_q_slice,
         size_t slice_bytes,
         void* out_owner_joined_8x) override;
+
+    bool owner_cache_broadcast(
+        uint64_t seq, uint32_t mla_ordinal, void* packet, size_t capacity) override;
 
     bool owner_cache_scatter_outputs(
         uint64_t seq,

@@ -239,8 +239,10 @@ struct PendingPost {
 };
 
 /* Reads one complete HTTP/1.1 request (supports Content-Length and Transfer-Encoding: chunked) */
+template <typename OnData>
 bool read_http_request(int fd, std::string& rx_buf, HttpRequest& out_req, int timeout_ms,
-                       PendingPost& post) {
+                       PendingPost& post, OnData on_data) {
+    if (!rx_buf.empty()) on_data(); // Pipelined request already buffered.
     out_req = HttpRequest{};
 
     auto recv_more = [&](int wait_ms) -> bool {
@@ -252,6 +254,7 @@ bool read_http_request(int fd, std::string& rx_buf, HttpRequest& out_req, int ti
         char tmp[8192];
         const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
         if (n <= 0) return false;
+        on_data();
         rx_buf.append(tmp, static_cast<size_t>(n));
         return true;
     };
@@ -1013,6 +1016,41 @@ void HttpServer::stop() noexcept {
     }
 }
 
+void HttpServer::begin_parsing() {
+    {
+        std::lock_guard lk(driver_mu_);
+        ++in_flight_parsing_connections_;
+        last_arrival_ = std::chrono::steady_clock::now();
+    }
+    driver_cv_.notify_one();
+}
+
+// The first request inherits the count acquired by accept(). Later
+// requests only count from their first byte, never during idle keep-alive.
+// A successful enqueue transfers the count to the driver until submit.
+struct HttpServer::ParsingConnection {
+    HttpServer& server;
+    bool active = true;
+
+    explicit ParsingConnection(HttpServer& owner) : server(owner) {}
+    ParsingConnection(const ParsingConnection&) = delete;
+    void begin() {
+        if (active) return;
+        server.begin_parsing();
+        active = true;
+    }
+    void finish() {
+        if (!active) return;
+        {
+            std::lock_guard lk(server.driver_mu_);
+            --server.in_flight_parsing_connections_;
+            active = false;
+        }
+        server.driver_cv_.notify_one();
+    }
+    ~ParsingConnection() { finish(); }
+};
+
 void HttpServer::driver_thread_main() {
     std::unordered_set<uint64_t> in_flight;
     // Each slot can accept its entire verify path in the same step.
@@ -1034,12 +1072,25 @@ void HttpServer::driver_thread_main() {
         {
             std::unique_lock<std::mutex> lk(driver_mu_);
             if (in_flight.empty() && driver_queue_.empty()) {
-                driver_cv_.wait_for(lk, std::chrono::milliseconds(4));
+                driver_cv_.wait_for(lk, std::chrono::milliseconds(4), [&] {
+                    return !driver_queue_.empty() || stop_flag_.load(std::memory_order_acquire);
+                });
             }
             pending.swap(driver_queue_);
         }
 
-        for (auto& sub : pending) {
+        // Re-drain a short prefill burst once, including when other slots
+        // are decoding. Bound the window by available slots on this step.
+        const size_t initial = pending.size();
+        const size_t decoding = in_flight.size();
+        const size_t limit = std::min<size_t>(slots - std::min<size_t>(slots, decoding), 32u);
+        auto short_text = [](const auto& sub) {
+            return sub && sub->image_refs.empty() && sub->token_ids.size() <= 512u;
+        };
+        const bool coalesce = initial && initial < limit &&
+                              std::all_of(pending.begin(), pending.end(), short_text);
+        for (size_t index = 0; index < pending.size(); ++index) {
+            auto& sub = pending[index];
             if (!sub) continue;
 
             /* Repoint pixels_or_bytes to owned PreparedImage buffers right before submit */
@@ -1067,6 +1118,11 @@ void HttpServer::driver_thread_main() {
                     &sub->opts);
             }
 
+            {
+                std::lock_guard lk(driver_mu_);
+                --in_flight_parsing_connections_;
+            }
+
             /* Bind per-request JSON Schema grammar immediately AFTER slot allocation and BEFORE engine_step! */
             if (st == S16_OK &&
                 !sub->grammar_schema_utf8.empty() &&
@@ -1089,6 +1145,36 @@ void HttpServer::driver_thread_main() {
                 pace_hub_.close_stream(sub->request_id);
             }
             sub->submit_promise.set_value(st);
+
+            if (coalesce && index + 1u == initial && in_flight.size() > decoding) {
+                std::unique_lock lk(driver_mu_);
+                // SSH may deliver a burst one accept at a time, with no
+                // parser left between arrivals. While decoding, retain
+                // only the short wait for parsers already in progress.
+                using Clock = std::chrono::steady_clock;
+                const auto busy_cutoff = Clock::now() + std::chrono::microseconds(1500);
+                bool waited = false;
+                while (!stop_flag_.load(std::memory_order_acquire) &&
+                       driver_queue_.size() < limit - initial &&
+                       (driver_queue_.empty() || short_text(driver_queue_.front()))) {
+                    // Queued submissions hold their count until engine_submit.
+                    const bool parsing = in_flight_parsing_connections_ > driver_queue_.size();
+                    if (decoding && !parsing) break;
+                    const auto deadline = decoding ? busy_cutoff :
+                        detail::idle_prefill_deadline(pending.front()->ready_at, last_arrival_,
+                                                     initial + driver_queue_.size(), parsing);
+                    if (Clock::now() >= deadline) break;
+                    if (!waited) ++prefill_waits_total_;
+                    waited = true;
+                    driver_cv_.wait_until(lk, deadline);
+                }
+                // Preserve arrival order even when the next request needs
+                // a separate long or multimodal forward pass.
+                while (pending.size() < limit && !driver_queue_.empty() && short_text(driver_queue_.front())) {
+                    pending.push_back(std::move(driver_queue_.front()));
+                    driver_queue_.pop_front();
+                }
+            }
         }
 
         /* 2. Drain cancellations from disconnected HTTP/SSE clients */
@@ -1139,11 +1225,14 @@ void HttpServer::driver_thread_main() {
         }
     }
 
-    /* Unblock any queued submissions if stopping mid-flight */
+    // A stop during debounce can leave submitted streams waiting for
+    // their first token. Release them as well as the queued submissions.
+    for (uint64_t rid : in_flight) pace_hub_.close_stream(rid);
     std::deque<std::unique_ptr<DriverSubmission>> leftover;
     {
         std::lock_guard<std::mutex> lk(driver_mu_);
         leftover.swap(driver_queue_);
+        in_flight_parsing_connections_ -= leftover.size();
     }
     for (auto& sub : leftover) {
         if (sub) {
@@ -1170,6 +1259,7 @@ void HttpServer::accept_thread_main() {
             if (stop_flag_.load(std::memory_order_acquire)) break;
             continue;
         }
+        begin_parsing();
         configure_accepted_socket(cfd);
 
         {
@@ -1206,12 +1296,13 @@ void HttpServer::handle_client_connection(int client_fd) {
     std::string rx_buf;
     bool keep_alive = true;
     uint32_t reqs_on_conn = 0u;
+    ParsingConnection parsing(*this);
 
     while (keep_alive && !stop_flag_.load(std::memory_order_acquire)) {
         HttpRequest req;
         const int wait_ms = (reqs_on_conn == 0u) ? 10000 : 2000;
         PendingPost post{unfinished_posts_};
-        if (!read_http_request(client_fd, rx_buf, req, wait_ms, post)) {
+        if (!read_http_request(client_fd, rx_buf, req, wait_ms, post, [&] { parsing.begin(); })) {
             break;
         }
         ++reqs_on_conn;
@@ -1221,16 +1312,18 @@ void HttpServer::handle_client_connection(int client_fd) {
         if (conn_hdr == "close" || req.http_version == "HTTP/1.0") {
             keep_alive = false;
         }
-        if (!dispatch_http_request(client_fd, req, keep_alive)) {
-            break;
-        }
+        if (req.method != "POST" || (req.path != "/v1/chat/completions" &&
+            req.path != "/v1/responses" && req.path != "/v1/messages")) parsing.finish();
+        if (!dispatch_http_request(client_fd, req, keep_alive, parsing)) break;
+        parsing.finish(); // Validation/authentication failure on a persistent connection.
     }
 }
 
 bool HttpServer::dispatch_http_request(
     int client_fd,
     const HttpRequest& req,
-    bool& inout_keep_alive)
+    bool& inout_keep_alive,
+    ParsingConnection& parsing)
 {
     const bool is_anthropic = (req.path.substr(0u, 12u) == "/v1/messages");
 
@@ -1263,17 +1356,17 @@ bool HttpServer::dispatch_http_request(
         return handle_get_metrics(client_fd, req, inout_keep_alive);
     }
     if (req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/v1/tokenize")) {
-        return handle_post_chat_completions(client_fd, req, inout_keep_alive);
+        return handle_post_chat_completions(client_fd, req, inout_keep_alive, parsing);
     }
     if (req.method == "POST" && req.path == "/v1/responses") {
-        return handle_post_responses(client_fd, req, inout_keep_alive);
+        return handle_post_responses(client_fd, req, inout_keep_alive, parsing);
     }
     if ((req.method == "GET" || req.method == "DELETE") &&
         req.path.substr(0u, 14u) == "/v1/responses/" && req.path.size() > 14u) {
         return handle_get_or_delete_response(client_fd, req, inout_keep_alive);
     }
     if (req.method == "POST" && req.path == "/v1/messages") {
-        return handle_post_anthropic_messages(client_fd, req, inout_keep_alive);
+        return handle_post_anthropic_messages(client_fd, req, inout_keep_alive, parsing);
     }
     if (req.method == "POST" && req.path == "/v1/messages/count_tokens") {
         return handle_post_anthropic_count_tokens(client_fd, req, inout_keep_alive);
@@ -1298,6 +1391,7 @@ s16_metrics_t HttpServer::snapshot_metrics() const {
 }
 
 s16_status_t HttpServer::submit_to_driver(
+    ParsingConnection& preparing,
     uint64_t req_id,
     XtmlEncodedPrompt&& encoded,
     const s16_submit_opts_t& opts,
@@ -1327,7 +1421,14 @@ s16_status_t HttpServer::submit_to_driver(
     std::future<s16_status_t> fut = sub->submit_promise.get_future();
     {
         std::lock_guard<std::mutex> lk(driver_mu_);
+        if (stop_flag_.load(std::memory_order_acquire)) {
+            pace_hub_.unregister_stream(req_id);
+            out_stream.reset();
+            return S16_ERR_INTERNAL;
+        }
+        sub->ready_at = std::chrono::steady_clock::now();
         driver_queue_.push_back(std::move(sub));
+        preparing.active = false;
     }
     driver_cv_.notify_one();
 
@@ -1343,12 +1444,21 @@ s16_status_t HttpServer::submit_to_driver(
  * 3. GET /health, GET /v1/models, GET /metrics
  * ============================================================================ */
 
+static const char* backend_name(uint64_t caps) {
+    if (caps & S16_CAP_GPU_DIRECT) return "direct";
+    if (caps & S16_CAP_GPU_CUDA) return "cuda";
+    return "cpu";
+}
+
 bool HttpServer::handle_get_health(int client_fd, bool keep_alive) {
     const s16_metrics_t m = snapshot_metrics();
     const bool healthy = (m.rdma_fault_code == 0u);
 
     JsonValue obj = JsonValue::make_object();
     obj.set("status", healthy ? "ok" : "degraded");
+    obj.set("backend", backend_name(engine_info_.capabilities));
+    obj.set("ep_size", static_cast<uint64_t>(engine_info_.ep_size));
+    obj.set("moe_tp_size", static_cast<uint64_t>(engine_info_.moe_tp_size));
     obj.set("abi_version", static_cast<uint64_t>(engine_info_.abi_version));
     obj.set("model", std::string(engine_info_.model_id));
     obj.set("world_size", static_cast<uint64_t>(engine_info_.world_size));
@@ -1390,9 +1500,17 @@ bool HttpServer::handle_get_metrics(
     const bool want_json =
         (req.query.find("format=json") != std::string::npos) ||
         (to_lower(req.header("accept")).find("application/json") != std::string::npos);
+    uint64_t queued, parsing, waits;
+    {
+        std::lock_guard lk(driver_mu_);
+        queued = driver_queue_.size();
+        parsing = in_flight_parsing_connections_;
+        waits = prefill_waits_total_;
+    }
 
     if (want_json) {
         JsonValue j = JsonValue::make_object();
+        j.set("backend", backend_name(engine_info_.capabilities));
         j.set("steps_total", m.steps_total);
         j.set("prefill_tokens_total", m.prefill_tokens_total);
         j.set("emitted_tokens_total", m.emitted_tokens_total);
@@ -1406,6 +1524,9 @@ bool HttpServer::handle_get_metrics(
         j.set("uma_allocated_bytes", m.uma_allocated_bytes);
         j.set("uma_available_bytes", m.uma_available_bytes);
         j.set("pending_requests", pending_requests());
+        j.set("queued_generations", queued);
+        j.set("in_flight_parsing_connections", parsing);
+        j.set("prefill_waits_total", waits);
         j.set("active_slots", static_cast<uint64_t>(m.active_slots));
         j.set("kv_used_pages", static_cast<uint64_t>(m.kv_used_pages));
         j.set("kv_free_pages", static_cast<uint64_t>(m.kv_free_pages));
@@ -1435,6 +1556,8 @@ bool HttpServer::handle_get_metrics(
              << name << " " << buf << "\n";
     };
 
+    prom << "# TYPE s16_backend_info gauge\ns16_backend_info{backend=\""
+         << backend_name(engine_info_.capabilities) << "\"} 1\n";
     gauge_u64("s16_steps_total",               "counter", m.steps_total);
     gauge_u64("s16_prefill_tokens_total",      "counter", m.prefill_tokens_total);
     gauge_u64("s16_emitted_tokens_total",      "counter", m.emitted_tokens_total);
@@ -1448,6 +1571,9 @@ bool HttpServer::handle_get_metrics(
     gauge_u64("s16_uma_allocated_bytes",       "gauge",   m.uma_allocated_bytes);
     gauge_u64("s16_uma_available_bytes",       "gauge",   m.uma_available_bytes);
     gauge_u64("s16_pending_requests",          "gauge",   pending_requests());
+    gauge_u64("s16_queued_generations",        "gauge",   queued);
+    gauge_u64("s16_in_flight_parsing_connections", "gauge", parsing);
+    gauge_u64("s16_prefill_waits_total",       "counter", waits);
     gauge_u64("s16_active_slots",              "gauge",   m.active_slots);
     gauge_u64("s16_kv_used_pages",             "gauge",   m.kv_used_pages);
     gauge_u64("s16_kv_free_pages",             "gauge",   m.kv_free_pages);
@@ -1473,7 +1599,8 @@ bool HttpServer::handle_get_metrics(
 bool HttpServer::handle_post_chat_completions(
     int client_fd,
     const HttpRequest& req,
-    bool& keep_alive)
+    bool& keep_alive,
+    ParsingConnection& preparing)
 {
     JsonValue body;
     std::string parse_err;
@@ -1540,7 +1667,7 @@ bool HttpServer::handle_post_chat_completions(
     const uint32_t reported_prompt_toks = encoded.reported_prompt_tokens;
     std::shared_ptr<PaceStreamHandle> stream;
     const s16_status_t sub_st = submit_to_driver(
-        req_id, std::move(encoded), sopts, std::move(grammar_schema_str), is_stream, stream);
+        preparing, req_id, std::move(encoded), sopts, std::move(grammar_schema_str), is_stream, stream);
     if (sub_st != S16_OK) {
         const int http_code = (sub_st == S16_ERR_INVALID_ARG) ? 400 : 503;
         return send_json_error(
@@ -1876,7 +2003,8 @@ bool HttpServer::handle_get_or_delete_response(
 bool HttpServer::handle_post_responses(
     int client_fd,
     const HttpRequest& req,
-    bool& keep_alive)
+    bool& keep_alive,
+    ParsingConnection& preparing)
 {
     JsonValue body;
     std::string parse_err;
@@ -2045,7 +2173,7 @@ bool HttpServer::handle_post_responses(
 
     std::shared_ptr<PaceStreamHandle> stream;
     const s16_status_t sub_st = submit_to_driver(
-        req_id, std::move(encoded), sopts, std::move(grammar_schema_str), is_stream, stream);
+        preparing, req_id, std::move(encoded), sopts, std::move(grammar_schema_str), is_stream, stream);
     if (sub_st != S16_OK) {
         const int http_code = (sub_st == S16_ERR_INVALID_ARG) ? 400 : 503;
         return send_json_error(
@@ -2349,7 +2477,8 @@ bool HttpServer::handle_post_anthropic_count_tokens(
 bool HttpServer::handle_post_anthropic_messages(
     int client_fd,
     const HttpRequest& req,
-    bool& keep_alive)
+    bool& keep_alive,
+    ParsingConnection& preparing)
 {
     JsonValue body;
     std::string err;
@@ -2395,7 +2524,7 @@ bool HttpServer::handle_post_anthropic_messages(
 
     std::shared_ptr<PaceStreamHandle> stream;
     const s16_status_t sub_st = submit_to_driver(
-        req_id, std::move(encoded), sopts, std::move(grammar_schema_str), is_stream, stream);
+        preparing, req_id, std::move(encoded), sopts, std::move(grammar_schema_str), is_stream, stream);
     if (sub_st != S16_OK) {
         const int http_code = (sub_st == S16_ERR_INVALID_ARG) ? 400 : 503;
         return send_json_error(

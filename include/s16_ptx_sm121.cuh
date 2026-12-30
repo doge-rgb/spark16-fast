@@ -25,6 +25,11 @@
 #define S16_EXTERN_SHARED_BYTES(name) extern __shared__ __align__(128) uint8_t name[]
 #define S16_LAUNCH_KERNEL(kernel_fn, grid, block, smem, stream, ...) \
     kernel_fn<<<(grid), (block), (smem), (stream)>>>(__VA_ARGS__)
+#elif defined(S16_DIRECT)
+#include "s16_direct.hpp"
+#define S16_CUDA_DEVICE_COMPILATION 1
+#define S16_LAUNCH_KERNEL(kernel_fn, grid, block, smem, stream, ...) \
+    kernel_fn((grid), (block), (smem), (stream), true, __VA_ARGS__)
 #elif defined(S16_HOST_CUDA_SYNTAX_CHECK)
 #include "s16_cuda_host_stub.hpp"
 #define S16_CUDA_DEVICE_COMPILATION 1
@@ -56,12 +61,12 @@ inline constexpr size_t   kMaxOptInSmemBytes     = S16_GB10_MAX_OPTIN_SMEM_BYTES
 inline constexpr size_t   kL2CacheBytes          = S16_GB10_L2_CACHE_BYTES;       /* 24 MiB */
 inline constexpr uint32_t kWarpSize              = 32u;
 inline constexpr uint32_t kLptPersistentMoeCtas  = 3u * kNumSms;                  /* 144 CTAs */
-inline constexpr uint32_t kNumGraphBuckets       = 24u;
+inline constexpr uint32_t kNumGraphBuckets       = 26u;
 
 inline constexpr std::array<uint32_t, kNumGraphBuckets> kCanonicalGraphBuckets = {
     1u,  2u,  3u,  4u,  5u,  6u,  7u,  8u,
     10u, 12u, 14u, 16u, 20u, 24u, 28u, 32u,
-    40u, 48u, 56u, 64u, 80u, 96u, 128u, 192u
+    40u, 48u, 56u, 64u, 80u, 96u, 128u, 160u, 192u, 256u
 };
 
 /* Quantizes persistent CTA counts to exact multiples of 48 SMs in {48, 96, 144, 192} */
@@ -72,13 +77,13 @@ constexpr uint32_t quantize_persistent_grid_48(uint32_t desired_ctas) noexcept {
     return 192u;
 }
 
-/* Maps an active decode/verify row count M in [1..192] to its canonical CUDA Graph bucket */
+/* Maps an active decode/verify row count M in [1..256] to its canonical CUDA Graph bucket */
 constexpr uint32_t select_graph_bucket_m(uint32_t active_rows) noexcept {
     const uint32_t need = (active_rows == 0u) ? 1u : active_rows;
     for (uint32_t b : kCanonicalGraphBuckets) {
         if (b >= need) return b;
     }
-    return 0u; /* > 192 uses dynamic ungraphed prefill/high-batch path */
+    return 0u; /* > 256 uses dynamic ungraphed prefill/high-batch path */
 }
 
 constexpr int32_t graph_bucket_index(uint32_t bucket_m) noexcept {
@@ -437,7 +442,12 @@ void emulate_mma_m16n8k16_bf16(
  *    Guarded by `#if S16_CUDA_DEVICE_COMPILATION` (`__CUDACC__` or host full-AST check)
  * ============================================================================ */
 
-#if S16_CUDA_DEVICE_COMPILATION
+#if defined(S16_DIRECT) && !defined(__CUDACC__)
+inline bool encode_tma_2d_u8_map(CUtensorMap&, const void*, uint64_t, uint64_t,
+                                  uint64_t, uint32_t, uint32_t, int) noexcept {
+    return false;
+}
+#elif S16_CUDA_DEVICE_COMPILATION
 
 /* Pure __device__ bit-constructors & layout helpers (zero --expt-relaxed-constexpr needed!) */
 __device__ __forceinline__ bf16_t dev_bf16_from_bits(uint16_t raw) {
@@ -759,7 +769,7 @@ __device__ __forceinline__ void quad_quantize_8x_block32_bf16_to_mxfp8(
 template <bool USE_PDL>
 __device__ __forceinline__ void pdl_wait() {
     if constexpr (USE_PDL) {
-#if S16_DEV_HAS_SM90_PLUS
+#if S16_DEV_HAS_SM90_PLUS && !defined(S16_DIRECT_DEVICE)
         asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
     }
@@ -768,7 +778,7 @@ __device__ __forceinline__ void pdl_wait() {
 template <bool USE_PDL>
 __device__ __forceinline__ void pdl_launch_dependents() {
     if constexpr (USE_PDL) {
-#if S16_DEV_HAS_SM90_PLUS
+#if S16_DEV_HAS_SM90_PLUS && !defined(S16_DIRECT_DEVICE)
         asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
     }

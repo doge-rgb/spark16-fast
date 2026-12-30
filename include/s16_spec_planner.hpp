@@ -30,13 +30,13 @@ namespace s16 {
  * via Dinkelbach's marginal survival hurdle:
  *     lambda* = R_ewma,  admit node u iff  S(u) >= marginal_cost_ms(|T|+1) * lambda*
  * where S(u) = prod_{a in ancestors(u)} q_calibrated(a) is cumulative survival
- * probability. All widths share one affine verify-time model.
+ * probability. A shared base covers both the narrow and batched slopes.
  * ============================================================================ */
 
-inline constexpr size_t kNumGraphBuckets = 24u;
+inline constexpr size_t kNumGraphBuckets = 26u;
 inline constexpr std::array<uint32_t, kNumGraphBuckets> kCanonicalGraphBuckets = {
     1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 10u, 12u, 14u, 16u,
-    20u, 24u, 28u, 32u, 40u, 48u, 56u, 64u, 80u, 96u, 128u, 192u
+    20u, 24u, 28u, 32u, 40u, 48u, 56u, 64u, 80u, 96u, 128u, 160u, 192u, 256u
 };
 
 constexpr uint32_t select_canonical_graph_bucket(uint32_t needed_rows) noexcept {
@@ -50,7 +50,7 @@ class TreeCostV2 {
 public:
     TreeCostV2() noexcept { reset_defaults(); }
 
-    void reset_defaults(float base_m1_ms = 48.0f, float slope_per_node_ms = 2.6f) noexcept {
+    void reset_defaults(float base_m1_ms = 50.0f, float slope_per_node_ms = 2.6f) noexcept {
         base_m1_ms_        = std::max(0.01f, base_m1_ms);
         slope_per_node_ms_ = std::max(0.0f, slope_per_node_ms);
         ewma_step_ms_      = predicted_step_ms(8u);
@@ -62,9 +62,8 @@ public:
         if (!total_verify_rows || !accepted_tokens || !std::isfinite(verify_ms) || verify_ms <= 0.0f) return;
         constexpr float kAlpha = 0.15f;
 
-        // A single width cannot identify both intercept and slope. Keep the
-        // calibrated row cost and solve T = b + x * row_cost_ms(b) for b.
-        const float x = static_cast<float>(total_verify_rows - 1u);
+        // Keep the relative row costs and solve T = b + x * row_cost_ms(b) for b.
+        const float x = weighted_rows(total_verify_rows);
         const float base = std::max(verify_ms - x * slope_per_node_ms_,
                                     verify_ms / (1.0f + x * kMaxSlopeFraction));
         // Limit a single capture spike to a 15% change in the shared base,
@@ -77,13 +76,13 @@ public:
     }
 
     float predicted_step_ms(uint32_t verify_rows) const noexcept {
-        const float x = static_cast<float>(std::max(verify_rows, 1u) - 1u);
-        return base_m1_ms_ + x * row_cost_ms(base_m1_ms_);
+        return base_m1_ms_ + weighted_rows(verify_rows) * row_cost_ms(base_m1_ms_);
     }
 
-    float marginal_node_cost_ms(uint32_t /*current_tree_nodes*/, uint32_t /*active_slots*/ = 1u) const noexcept {
-        // (T(M + slots) - T(M)) / slots is exactly the affine slope.
-        return row_cost_ms(base_m1_ms_);
+    float marginal_node_cost_ms(uint32_t current_tree_nodes, uint32_t active_slots = 1u) const noexcept {
+        const uint32_t slots = std::max(active_slots, 1u);
+        const uint32_t rows = std::max(current_tree_nodes, 1u) * slots;
+        return (weighted_rows(rows + slots) - weighted_rows(rows)) * row_cost_ms(base_m1_ms_) / slots;
     }
 
     /* Renewal rate lambda* = E[accepted] / E[step_ms] (tokens per millisecond) */
@@ -95,7 +94,7 @@ public:
     float admission_survival_hurdle(uint32_t current_tree_nodes, uint32_t active_slots = 1u) const noexcept {
         const float h = marginal_node_cost_ms(current_tree_nodes, active_slots) * renewal_rate_tok_per_ms();
         // A single request can follow a much larger aggregate batch.
-        return active_slots <= 1u ? std::clamp(h, 0.10f, 0.22f) : std::clamp(h, 0.05f, 0.92f);
+        return active_slots <= 1u ? std::clamp(h, 0.24f, 0.26f) : std::clamp(h, 0.05f, 0.92f);
     }
 
     bool should_admit_candidate(
@@ -113,7 +112,14 @@ public:
     uint64_t observations() const noexcept { return observations_; }
 
 private:
-    // Each additional verify row brings roughly two more local experts per layer.
+    // GB10 prior: the first seven extra rows cost about 6 ms each.
+    // More rows share active experts, with a 2.6 ms marginal batch cost.
+    static float weighted_rows(uint32_t rows) noexcept {
+        const uint32_t extra = std::max(rows, 1u) - 1u;
+        const uint32_t narrow = std::min(extra, 7u);
+        return static_cast<float>(narrow) * (6.0f / 2.6f) + static_cast<float>(extra - narrow);
+    }
+
     static constexpr float kMaxSlopeFraction = 0.052f;
     float row_cost_ms(float base) const noexcept {
         return std::min(slope_per_node_ms_, kMaxSlopeFraction * base);
@@ -148,7 +154,7 @@ public:
     void reset() {
         history_.clear();
         table_pos_.fill(-1);
-        table3_pos_.fill(-1);
+        for (auto& table : suffixes_) table.fill({});
     }
 
     void ingest_tokens(const int32_t* toks, size_t n) {
@@ -164,7 +170,7 @@ public:
             const size_t keep = kHistoryCap / 2u;
             history_.erase(history_.begin(), history_.end() - static_cast<ptrdiff_t>(keep));
             table_pos_.fill(-1);
-            table3_pos_.fill(-1);
+            for (auto& table : suffixes_) table.fill({});
             for (size_t i = 3u; i < history_.size(); ++i) index_continuation(i);
         }
         history_.push_back(tok);
@@ -181,7 +187,7 @@ public:
         float* out_confidences) const noexcept
     {
         const int32_t context[] = {prev2, prev1, anchor};
-        return lookup_chain(context, 3u, table3_pos_[hash3(prev2, prev1, anchor)],
+        return lookup_chain(context, 3u, suffixes_[0][hash3(prev2, prev1, anchor)][0],
                             std::min(6u, max_draft), out_tokens, out_confidences, 0.74f, 0.84f);
     }
 
@@ -202,11 +208,27 @@ public:
         return n ? n : propose_chain(prev2, prev1, anchor, max_draft, out_tokens, out_conf);
     }
 
+    // Read-only lookup at the anchor or after a hypothetical draft.
+    // A single identifier substitution is allowed behind an exact trigram.
+    uint32_t propose_suffix(const int32_t* context, size_t len, uint32_t max_draft,
+                            int32_t* tokens, float* confidence) const noexcept;
+
 private:
+    static constexpr uint32_t kOrders[] = {3u, 6u, 12u};
+    static uint32_t suffix_bucket(const int32_t* end, uint32_t order) noexcept {
+        uint32_t h = hash3(end[-3], end[-2], end[-1]);
+        for (uint32_t i = 4u; i <= order; ++i)
+            h = (h ^ static_cast<uint32_t>(end[-static_cast<int>(i)])) * 16777619u;
+        return h & (kHashBuckets - 1u);
+    }
+
     void index_continuation(size_t i) noexcept {
-        const int32_t a = history_[i - 3u], b = history_[i - 2u], c = history_[i - 1u];
-        table3_pos_[hash3(a, b, c)] = static_cast<int32_t>(i);
-        if (i >= 4u) table_pos_[hash4(history_[i - 4u], a, b, c)] = static_cast<int32_t>(i);
+        const auto* end = history_.data() + i;
+        for (size_t j = 0; j < std::size(kOrders) && i >= kOrders[j]; ++j) {
+            auto& hits = suffixes_[j][suffix_bucket(end, kOrders[j])];
+            hits = {static_cast<uint16_t>(i), hits[0]};
+        }
+        if (i >= 4u) table_pos_[hash4(end[-4], end[-3], end[-2], end[-1])] = static_cast<int32_t>(i);
     }
 
     uint32_t lookup_chain(const int32_t* context, size_t len, int32_t hit, uint32_t max_draft,
@@ -242,7 +264,8 @@ private:
 
     std::vector<int32_t>               history_;
     std::array<int32_t, kHashBuckets>  table_pos_{};
-    std::array<int32_t, kHashBuckets>  table3_pos_{};
+    static_assert(kHistoryCap <= UINT16_MAX);
+    std::array<std::array<uint16_t, 2>, kHashBuckets> suffixes_[3]{};
 };
 
 /* ============================================================================
@@ -364,7 +387,46 @@ struct DraftCandidateBranch {
     // SAM and PromptLookup supply per-step confidence instead.
     std::vector<float>   confidences;
     Source               source = Source::kUnspecified;
+    bool                 chained = false;
 };
+
+// Two to eight active requests fit the narrow 32-row verify path. Larger
+// batches reach at most 64 rows at C=16 and 128 rows at C=32.
+inline constexpr uint32_t gb10_tree_cap(uint32_t active_slots) noexcept {
+    return active_slots == 1u ? 24u : active_slots <= 4u ? 6u : 4u;
+}
+
+// Offline continuation experiments only. Serving issues one draft command.
+inline bool plan_dspark_continuation(const WireDsparkDraft& first, const DraftCandidateBranch& primary,
+                                     uint32_t tree_cap, WireDsparkDraft& next) noexcept {
+    constexpr uint32_t B = S16_DSPARK_BLOCK_SIZE;
+    if (tree_cap < 16u || first.proposal_offset || first.depth != B || first.anchor_pos < 0 ||
+        static_cast<uint32_t>(first.anchor_pos) > INT32_MAX - 2u * B ||
+        primary.source != DraftCandidateBranch::Source::kDSpark || primary.chained ||
+        primary.tokens.size() < B || primary.tokens.size() >= B + 6u ||
+        primary.probs.size() != primary.tokens.size() || primary.confidences.size() != primary.tokens.size() ||
+        !(primary.confidences[B - 1u] >= 0.32f && primary.probs[B - 1u] >= 0.45f)) return false;
+    next = {first.slot, first.anchor_pos + static_cast<int32_t>(B), primary.tokens[B - 1u], B, B};
+    return true;
+}
+
+// Keep block-one forks intact. Confidence is cumulative within a block,
+// so block two must first survive the entire primary path to its anchor.
+inline bool join_dspark_continuation(DraftCandidateBranch& primary, const DraftCandidateBranch& next) {
+    constexpr uint32_t B = S16_DSPARK_BLOCK_SIZE;
+    if (primary.chained || primary.tokens.size() < B || primary.probs.size() < B ||
+        primary.confidences.size() < B || next.source != DraftCandidateBranch::Source::kDSpark ||
+        next.tokens.size() != B || next.probs.size() != B || next.confidences.size() != B) return false;
+    const float survival = primary.confidences[B - 1u];
+    primary.tokens.resize(B);
+    primary.probs.resize(B);
+    primary.confidences.resize(B);
+    primary.tokens.insert(primary.tokens.end(), next.tokens.begin(), next.tokens.end());
+    primary.probs.insert(primary.probs.end(), next.probs.begin(), next.probs.end());
+    for (const float conf : next.confidences) primary.confidences.push_back(survival * conf);
+    primary.chained = true;
+    return true;
+}
 
 struct DsparkTransition {
     uint32_t row;
@@ -378,7 +440,7 @@ struct DsparkCandidates {
 
 inline constexpr uint32_t kDsparkMaxTransitionsPerSlot = 4u;
 inline constexpr uint32_t kDsparkMinLeafDepth = 6u;
-inline constexpr uint32_t kDsparkMaxLeafExtension = 4u;
+inline constexpr uint32_t kDsparkMaxLeafExtension = kMaxWireTreeNodes - 1u - kDsparkMinLeafDepth;
 
 // The GPU has scratch for sum(depth) transitions, even for mixed depths.
 // Preserve the compact mixed-depth layout for generic host callbacks. The
@@ -391,9 +453,49 @@ static constexpr bool kDsparkExpandRagged = false;
 
 // Shared with the fixed-shape Markov graph. A missing runner-up uses a
 // duplicate primary transition, so scores never affect the launch sizes.
-inline constexpr uint32_t dspark_rows_per_slot(uint32_t step) noexcept {
-    return std::min(step + 1u, kDsparkMaxTransitionsPerSlot);
+inline constexpr uint32_t dspark_rows_per_slot(uint32_t step, bool primary_only = false) noexcept {
+    return primary_only ? 1u : std::min(step + 1u, kDsparkMaxTransitionsPerSlot);
 }
+
+// The captured GPU rollout and host tree materializer must make exactly
+// the same lane choices from a score packet, including replacement ties.
+struct DsparkRolloutState {
+    static constexpr uint32_t kLanes = kDsparkMaxTransitionsPerSlot - 1u;
+    struct Lane {
+        uint32_t branch = 0u; // An unused lane follows the primary transition.
+        float survival = 0.0f;
+        float initial_p1 = 0.0f;
+        float conf_scale = 1.0f;
+    };
+    Lane lanes[kLanes]{};
+    uint32_t branch_count = 1u;
+    float primary_survival = 1.0f;
+
+    // Advance existing side paths before replacing the weakest lane.
+    // Return the new lane index or kLanes if no fork was admitted.
+    S16_HOST_DEVICE uint32_t advance(const DsparkCandidates* scores, uint32_t side_rows,
+                                     uint32_t step, uint32_t fork_steps, uint32_t vocab) noexcept {
+        const auto& cur = scores[0];
+        for (uint32_t f = 0; f < side_rows; ++f)
+            if (lanes[f].branch) lanes[f].survival *= scores[f + 1u].p0;
+        const float survival = primary_survival * cur.p1;
+        primary_survival *= cur.p0;
+        if (step >= fork_steps || static_cast<uint32_t>(cur.second) >= vocab ||
+            cur.second == cur.first || !(cur.p1 > 0.0f && cur.p1 <= 1.0f)) return kLanes;
+        uint32_t f = step;
+        if (step >= kLanes) {
+            f = 0u;
+            for (uint32_t j = 1u; j < kLanes; ++j)
+                if (lanes[j].survival < lanes[f].survival) f = j;
+        }
+        auto& lane = lanes[f];
+        if (!lane.branch || lane.initial_p1 < 0.08f || lane.survival < 0.45f * survival) {
+            lane = {branch_count++, survival, cur.p1, step ? 1.0f : 0.65f};
+            return f;
+        }
+        return kLanes;
+    }
+};
 
 template <typename Evaluate>
 static bool dspark_batch_rollout(const WireDsparkDraft* drafts, uint32_t count,
@@ -413,29 +515,20 @@ static bool dspark_batch_rollout(const WireDsparkDraft* drafts, uint32_t count,
         min_depth = std::min(min_depth, drafts[i].depth);
     }
 
-    constexpr uint32_t kLanes = kDsparkMaxTransitionsPerSlot - 1u;
-    struct Lane {
-        uint32_t branch = 0u; // Zero reads the primary token and discards the result.
-        float survival = 0.0f;
-        float initial_p1 = 0.0f;
-        float conf_scale = 1.0f;
-    };
-    struct Slot {
-        std::array<Lane, kLanes> lanes{};
-        uint32_t branch_count = 1u;
-        float primary_survival = 1.0f;
-    };
-    std::vector<Slot> slots(count);
+    // Only the first block contributes forks. A continuation supplies just
+    // its primary path to join_dspark_continuation on the driver.
+    const bool primary_only = count == 1u && drafts[0].proposal_offset != 0u;
+    std::vector<DsparkRolloutState> slots(count);
     const bool full = expand_ragged || min_depth == max_depth;
-    const uint32_t fork_steps = full ? S16_DSPARK_BLOCK_SIZE - 1u : 2u;
-    // Allocate before the first gather so lane changes never allocate while
-    // a graph is waiting for its next input. Reuse storage from a shape probe.
+    const uint32_t fork_steps = primary_only ? 0u : (full ? S16_DSPARK_BLOCK_SIZE - 1u : 2u);
+    // Reserve candidate storage once for all rounds.
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t depth = drafts[i].depth;
         branches[i].resize(1u + std::min(depth, fork_steps));
         for (size_t j = 0u; j < branches[i].size(); ++j) {
             auto& b = branches[i][j];
             b.source = DraftCandidateBranch::Source::kDSpark;
+            b.chained = false;
             b.tokens.clear();
             b.probs.clear();
             b.confidences.clear();
@@ -455,7 +548,7 @@ static bool dspark_batch_rollout(const WireDsparkDraft* drafts, uint32_t count,
     };
     for (uint32_t step = 0; step < max_depth; ++step) {
         // Legacy mixed-depth host callbacks only advance the first fork twice.
-        const uint32_t side_rows = full ? dspark_rows_per_slot(step) - 1u
+        const uint32_t side_rows = full ? dspark_rows_per_slot(step, primary_only) - 1u
                                         : (step == 1u || step == 2u ? 1u : 0u);
         active.clear();
         uint32_t offset = 0u;
@@ -485,29 +578,16 @@ static bool dspark_batch_rollout(const WireDsparkDraft* drafts, uint32_t count,
                 if (!lane.branch) continue;
                 if (!valid(alt.first)) return false;
                 append(b[lane.branch], alt.first, alt.p0, alt.confidence * lane.conf_scale);
-                lane.survival *= alt.p0;
             }
 
-            // Steps 0..2 own distinct lanes. At steps 3..5 compare the weakest
-            // advanced path with a fresh fork at the same depth. Keep retired
-            // prefixes as candidates and leave healthy lanes uninterrupted.
-            if (step < fork_steps && valid(cur.second) && cur.second != cur.first &&
-                cur.p1 > 0.0f && std::isfinite(cur.p1)) {
-                auto& lanes = slot.lanes;
-                auto& lane = step < kLanes ? lanes[step] :
-                    *std::min_element(lanes.begin(), lanes.end(), [](const Lane& a, const Lane& b) {
-                        return a.survival < b.survival;
-                    });
-                const float fork_survival = slot.primary_survival * cur.p1;
-                if (!lane.branch || lane.initial_p1 < 0.08f || lane.survival < 0.45f * fork_survival) {
-                    lane = {slot.branch_count++, fork_survival, cur.p1, step ? 1.0f : 0.65f};
-                    auto& fork = b[lane.branch];
-                    fork = b[0];
-                    append(fork, cur.second, cur.p1, cur.confidence * (step ? 0.70f : 0.65f));
-                }
+            const auto* group = scores.data() + t - side_rows - 1u;
+            const auto fresh = slot.advance(group, side_rows, step, fork_steps, vocab_size);
+            if (fresh < DsparkRolloutState::kLanes) {
+                auto& fork = b[slot.lanes[fresh].branch];
+                fork = b[0];
+                append(fork, cur.second, cur.p1, cur.confidence * (step ? 0.70f : 0.65f));
             }
             append(b[0], cur.first, cur.p0, cur.confidence);
-            slot.primary_survival *= cur.p0;
         }
     }
     for (uint32_t i = 0; i < count; ++i) branches[i].resize(slots[i].branch_count);
@@ -551,8 +631,8 @@ public:
         std::vector<DraftCandidateBranch>& out_branches);
 
     /* The primary DSpark branch, when present, comes first. Reserve its prefix
-     * and eligible exact copies. Single-slot forks use separate divergence and
-     * continuation thresholds. Batches price unreserved paths with TreeCostV2. */
+     * and eligible exact copies. TreeCostV2 prices unreserved neural paths.
+     * Single-slot lexical copies retain separate admission thresholds. */
     static WireTreeCmd assemble_speculative_tree(
         int32_t slot,
         int32_t anchor_pos,
@@ -777,6 +857,9 @@ struct DistributedKvKdaStore {
 
 /* Per-step forward activations & parity probe recording */
 struct StepForwardResult {
+    // Shared prefill plan for the host reference and the device runner.
+    std::vector<PrefillSpan> prefill_spans;
+    bool                prefill_sample = false;
     std::vector<float>  full_logits_f32;       /* [M, vocab_size] */
     std::vector<int32_t> certified_argmax_ids; /* [M] via 2-stage Cauchy-Schwarz certified filter */
     uint64_t            certified_pruned_rows  = 0ULL;
@@ -1017,10 +1100,11 @@ s16_status_t cluster_wait_thermal_ready(s16_engine_s* eng);
 void         cluster_shutdown(s16_engine_s* eng) noexcept;
 
 bool cluster_bcast_reset_slot(s16_engine_s* eng, uint32_t slot);
-bool cluster_bcast_park_radix(s16_engine_s* eng, uint32_t slot, uint64_t salt, const int32_t* toks, uint32_t num_blocks);
+bool cluster_bcast_park_radix(s16_engine_s* eng, uint32_t slot, uint64_t salt, const int32_t* toks, uint32_t num_tokens);
 bool cluster_bcast_resume_radix(s16_engine_s* eng, uint32_t slot, uint64_t salt, const int32_t* toks, uint32_t prompt_len, uint32_t& out_matched_tokens);
 bool cluster_bcast_vision_encode(s16_engine_s* eng, uint32_t slot, const s16_image_ref_t* imgs, uint32_t num_imgs);
-bool cluster_bcast_prefill_step(s16_engine_s* eng, uint32_t slot, int32_t start_pos, const int32_t* toks, uint32_t count, bool sp16_ep16, bool need_logits);
+bool cluster_bcast_prefill_batch(s16_engine_s* eng, const std::vector<WirePrefillSlice>& slices,
+                                 bool sp16, bool sample, bool sharded);
 bool cluster_bcast_dspark_draft(s16_engine_s* eng, const WireDsparkDraft* drafts, uint32_t count,
                                  std::vector<DraftCandidateBranch>* branches);
 bool cluster_bcast_tree_verify(s16_engine_s* eng, const WireTreeCmd* trees, uint32_t num_trees, bool need_full_logits);

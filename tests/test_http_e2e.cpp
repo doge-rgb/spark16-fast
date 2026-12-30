@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <future>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -920,6 +921,158 @@ JsonValue json(std::string_view text) {
     return value;
 }
 
+void test_idle_prefill_redrain() {
+    using namespace std::chrono_literals;
+    struct Engine : s16_engine_s {
+        bool decoding = false;
+        std::promise<void> submitted, resume_submit, stepping, resume_step;
+    };
+    for (bool decoding : {false, true}) {
+        Engine eng;
+        eng.decoding = decoding;
+        auto api = make_mock_api_table();
+        // Hold a submit while the other clients enter the FIFO. Synchronize
+        // on actual queue depth so this test doesn't depend on sleep timing.
+        api.engine_submit = [](s16_engine_t* e, const int32_t* toks, uint32_t n, const s16_submit_opts_t* opts) {
+            auto& engine = *static_cast<Engine*>(e);
+            const auto st = mock_submit(e, toks, n, opts);
+            if (engine.submitted_prompts.size() == (engine.decoding ? 2u : 1u)) {
+                engine.submitted.set_value();
+                S16_CHECK(engine.resume_submit.get_future().wait_for(5s) == std::future_status::ready);
+            }
+            return st;
+        };
+        api.engine_step = [](s16_engine_t* e, s16_step_token_t* tokens, uint32_t cap, uint32_t* n) {
+            auto& engine = *static_cast<Engine*>(e);
+            if (engine.decoding && !engine.steps_count.load()) {
+                engine.stepping.set_value();
+                S16_CHECK(engine.resume_step.get_future().wait_for(5s) == std::future_status::ready);
+            }
+            return mock_step(e, tokens, cap, n);
+        };
+        HttpServerConfig cfg{};
+        cfg.port = 0;
+        const unsigned batch = decoding ? 4u : 32u;
+        cfg.http_threads = batch + 2u;
+        HttpServer srv(api, &eng, cfg);
+        S16_CHECK(srv.start());
+        const auto port = srv.bound_port();
+        std::vector<std::future<int>> clients;
+        auto start = [&](unsigned count) {
+            clients.push_back(std::async(std::launch::async, [=] {
+                const std::string body = R"({"thinking":false,"max_tokens":)" + std::to_string(count) +
+                    R"(,"messages":[{"role":"user","content":"ok"}]})";
+                return http_request_raw(port, "POST", "/v1/chat/completions", body).status_code;
+            }));
+        };
+        auto await_queue = [&](uint64_t count) {
+            const auto deadline = std::chrono::steady_clock::now() + 5s;
+            while (true) {
+                const auto stats = json(http_request_raw(port, "GET", "/metrics?format=json").body);
+                if (stats.get_or_null("queued_generations").as_uint64() == count) break;
+                S16_CHECK(std::chrono::steady_clock::now() < deadline);
+            }
+        };
+        if (decoding) {
+            start(6); // Two three-token decode steps.
+            S16_CHECK(eng.stepping.get_future().wait_for(5s) == std::future_status::ready);
+        }
+        start(1);
+        if (decoding) {
+            await_queue(1);
+            eng.resume_step.set_value();
+        }
+        S16_CHECK(eng.submitted.get_future().wait_for(5s) == std::future_status::ready);
+        for (unsigned i = 1; i < batch; ++i) start(1);
+        await_queue(batch - 1u);
+        eng.resume_submit.set_value();
+        for (auto& client : clients) S16_CHECK(client.get() == 200);
+        srv.stop();
+        // All short prefills arrive before the next engine step,
+        // including when an older stream has one more decode step.
+        S16_CHECK(eng.steps_count.load() == (decoding ? 2u : 1u));
+        S16_CHECK(eng.emitted_total.load() == batch + (decoding ? 6u : 0u));
+    }
+}
+
+void test_prefill_debounce_deadlines() {
+    using namespace std::chrono_literals;
+    using detail::idle_prefill_deadline;
+    const auto first = std::chrono::steady_clock::time_point{} + 1s;
+    S16_CHECK(idle_prefill_deadline(first, first - 100us, 1, false) == first + 2ms);
+    // No parser remains between successive SSH channel opens. Each
+    // completed request still leaves a fresh 2.5 ms quiet interval.
+    for (unsigned i = 1; i <= 31; ++i) {
+        const auto arrival = first + i * 500us;
+        S16_CHECK(idle_prefill_deadline(first, arrival, i, true) == first + 22ms);
+        S16_CHECK(idle_prefill_deadline(first, arrival, i + 1, false) == arrival + 2500us);
+    }
+    S16_CHECK(idle_prefill_deadline(first, first + 21ms, 4, false) == first + 22ms);
+    S16_CHECK(idle_prefill_deadline(first, first + 21ms, 4, true) == first + 22ms);
+    S16_CHECK(idle_prefill_deadline(first, first + 1ms, 1, false) == first + 3500us);
+}
+
+void test_prefill_wait_and_parser_accounting() {
+    using namespace std::chrono_literals;
+    s16_engine_s eng;
+    HttpServerConfig cfg{};
+    cfg.port = 0;
+    HttpServer srv(make_mock_api_table(), &eng, cfg);
+    S16_CHECK(srv.start());
+    const auto port = srv.bound_port();
+    auto observe = [&](uint64_t parsing, uint64_t waits) {
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        for (;;) {
+            const auto m = json(http_request_raw(port, "GET", "/metrics?format=json").body);
+            S16_CHECK(m.get_or_null("prefill_waits_total").as_uint64(UINT64_MAX) == waits);
+            if (m.get_or_null("in_flight_parsing_connections").as_uint64(UINT64_MAX) == parsing) break;
+            S16_CHECK(std::chrono::steady_clock::now() < deadline);
+        }
+    };
+    auto generate = [&] {
+        const auto body = R"({"thinking":false,"max_tokens":1,"messages":[{"role":"user","content":"ok"}]})";
+        S16_CHECK(http_request_raw(port, "POST", "/v1/chat/completions", body).status_code == 200);
+    };
+    generate();
+    observe(0u, 1u); // Idle peek, no sibling.
+
+    // An accepted connection may precede its first byte. While it is
+    // stalled, the other request must still complete after just one wait.
+    const int sibling = connect_local(port);
+    observe(1u, 1u);
+    generate();
+    observe(1u, 2u);
+    const std::string headers = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    S16_CHECK(::send(sibling, headers.data(), headers.size(), 0) == static_cast<ssize_t>(headers.size()));
+    observe(0u, 2u);
+    generate(); // Idle keep-alive does not count as a parser.
+    observe(0u, 3u);
+    S16_CHECK(::send(sibling, "P", 1, 0) == 1);
+    observe(1u, 3u);
+    generate();
+    observe(1u, 4u);
+    ::close(sibling); // Partial request disconnect must drop its count.
+    observe(0u, 4u);
+    S16_CHECK(http_request_raw(port, "POST", "/v1/messages", "{").status_code == 400);
+    generate();
+    observe(0u, 5u);
+    srv.stop();
+
+    auto api = make_mock_api_table();
+    api.engine_info = [](const s16_engine_t* e, s16_engine_info_t* info) {
+        const auto st = mock_info(e, info);
+        info->max_slots = 1;
+        return st;
+    };
+    HttpServer single(api, &eng, cfg);
+    S16_CHECK(single.start());
+    const auto body = R"({"thinking":false,"max_tokens":1,"messages":[{"role":"user","content":"ok"}]})";
+    S16_CHECK(http_request_raw(single.bound_port(), "POST", "/v1/chat/completions", body).status_code == 200);
+    const auto stats = json(http_request_raw(single.bound_port(), "GET", "/metrics?format=json").body);
+    S16_CHECK(stats.get_or_null("prefill_waits_total").as_uint64(UINT64_MAX) == 0u);
+    single.stop();
+}
+
 void test_agent_tool_policy_streams_and_history() {
     s16_engine_s eng;
     HttpServerConfig cfg{};
@@ -1538,6 +1691,9 @@ int main() {
     S16_RUN_TEST(test_remote_bind_guardrail_and_worker_mode);
     S16_RUN_TEST(test_openai_chat_sync_sse_lru_grammar_and_vision);
     S16_RUN_TEST(test_openai_responses_and_anthropic_messages_e2e);
+    S16_RUN_TEST(test_idle_prefill_redrain);
+    S16_RUN_TEST(test_prefill_debounce_deadlines);
+    S16_RUN_TEST(test_prefill_wait_and_parser_accounting);
     S16_RUN_TEST(test_agent_tool_policy_streams_and_history);
     S16_RUN_TEST(test_live_dlopen_16rank_cluster_http_sse_e2e);
     std::printf("=== ALL %d LIVE HTTP/SSE E2E TESTS PASSED ===\n", g_tests_run);

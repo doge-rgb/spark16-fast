@@ -83,22 +83,41 @@ flowchart LR
    - **Strict Reverse-Order Teardown:** `ibv_destroy_qp -> ibv_dereg_mr -> ibv_destroy_cq -> ibv_dealloc_pd(parent) -> ibv_dealloc_td -> ibv_dealloc_pd(base) -> ibv_close_device` prevents `mlx5` `EBUSY` errors.
 3. **Dual-Rail Striping & 7-Phase $K_8$ XOR Schedule:**
    - **1-to-1 QPs (`Direct` & `PAIR_LOCAL`):** `<= 16 KiB` posts on Rail 0 (`r0`) only; `> 16 KiB` splits 50/50 on a 64-byte cacheline boundary across `r0 + r1` (`23.5 GB/s`).
-   - **Multi-Peer Switch Ops (`<= 512 KiB/peer`):** Shards peers across `sw_r0` and `sw_r1` by parity `(peer_pos + my_pos) & 1` (1 WQE/peer, saturating both PCIe Gen5 x4 domains without dual-CQ overhead).
-   - **Bulk Switch Ops (`> 512 KiB/peer`):** Executes the **7-Phase $K_8$ XOR Conflict-Free 1-Factorization Schedule**: in phase $k \in \{1..7\}$, slot `pos` exchanges full-duplex exclusively with `peer_pos = pos ^ k`. Every switch port has **at most 1 sender and 1 receiver** at every instant, guaranteeing `0` packet drops on non-PFC `CRS804` bridges.
+   - **Switch rails.** In bulk RS16 and both AR16 switch hops, phases 1 through 6 send even XOR partners on rail 0 and odd partners on rail 1. RS16 sends its two rank slices over the same ordered QP and publishes the tile sequence after the second slice. Phase 7 uses both rails for large transfers. Pair gather retains dual-rail striping. Registered RS16 inputs travel directly from the GPU transmit plane to the NIC. Other inputs use the staging pool. Peers acknowledge the final tile before the source plane can be reused.
+   - **Bulk switch transfers** use seven XOR phases. In phase `k` from 1 through 7, position `p` exchanges with `p ^ k`. The maximum peer payload determines the wave size on all ranks, including on the last tile. Up to 256 KiB per peer permits four phases per wave. Larger payloads use two. For a full 4 MiB reduction tile the peer payload is 512 KiB, so phases run in groups of 2, 2, 2 and 1.
 
 ---
 
 ## 4. $K_2 \square K_8$ Hierarchical Collective Suite & $\alpha$-$\beta$ Physics
 
+For the reduction rows below, $S$ is the size of the full BF16 input on one rank. The figures count outgoing data, excluding flags and headers. The direct link carries three FP32 subtrees per element of the reduced shard. That is 12 bytes for every 2 bytes of BF16 in the shard. The small all-reduce sends both full inputs to each switch peer. The default two-hop limit is 28 KiB and can be set with `S16_AR16_TWOHOP_MAX_BYTES`. For the registered-path medians see [Direct qualification](direct-qualification.md).
+
 | Collective Primitive | Algorithm & Threshold | Switch Wire / Node | Direct Wire / Node | Measured / Calibrated Latency |
 | :--- | :--- | ---: | ---: | :--- |
 | **`PAIR_LOCAL` (`pos ^ 1`)** | 1-hop intra-switch sibling (`rank ^ 1`) | $S$ | $0$ | **`13.87 µs`** (`4 KiB`), `15.74 µs` (`24 KiB`), `25.43 µs` (`128 KiB`) |
 | **`PAIR_AG16` ($S/16 \to S$)** | 2-hop: `DIRECT_AG2` (`<=256B` inline) $\to$ `SWITCH_AG8` | $\frac{7}{8}S$ | $\frac{1}{16}S$ | `~19 – 24 µs` small-msg (`80 B` DSpark top-k gather!) |
-| **`RS16` ($S \to S/16$)** | 2-hop: `SWITCH_RS8` $\to$ `DIRECT_RS2` (0-ULP FP32 sum) | $\frac{7}{8}S$ | $\frac{1}{16}S$ | `~20 – 26 µs` small-msg |
-| **`AR16` Small ($S \le 64\text{ KiB}$)** | **2-hop:** `DIRECT_FULL_AR2` $\to$ `SWITCH_FULL_AR8` | $7S$ | $S$ | **`~22.5 – 30 µs`** (`M=1..4` decode, saves 1 full hop!) |
-| **`AR16` Bulk ($S > 64\text{ KiB}$)** | **3-hop:** `SWITCH_RS8` $\to$ `DIRECT_AR2` $\to$ `SWITCH_AG8` | $\frac{7}{4}S$ | **$\frac{1}{8}S$ (`15×` comp!)** | **`44.34 µs`** (`10 KiB`), `86.50 µs` (`320 KiB`), **`4.964 ms`** (`40 MiB`) |
+| **`RS16` ($S \to S/16$)** | `SWITCH_RS8` $\to$ `DIRECT_RS2` | $\frac{7}{8}S$ | $\frac{3}{8}S$ | 1.38 ms at 14 MiB, 2.95 ms at 28 MiB |
+| **`AR16` small** | `DIRECT_FULL_AR2` $\to$ `SWITCH_FULL_AR8` | $14S$ | $S$ | 30.32 µs at 14 KiB |
+| **`AR16` bulk** | `SWITCH_RS8` $\to$ `DIRECT_AR2` $\to$ `SWITCH_AG8` | $\frac{7}{4}S$ | $\frac{3}{4}S$ | 5.89 ms at 28 MiB |
 | **`OWNER_GATHER` / `SCATTER`** | 1-hop intra-switch to `pos == mla_ord % 8` | $7(S_q + S_o)$ | **$0$ (zero DAC!)** | `~28 µs` roundtrip (`87.5%` less switch KV traffic) |
 | **`EP=16` Dispatch + Combine** | 2-hop Direct DAC + Switch (`3,712 B` MXFP8 + `7,184 B` BF16) | $\le 0.94\text{ MB/tok}$ | $\le 0.47\text{ MB/tok}$ | **`61.5 GB` @ `65K` prefill vs SGLang `16.50 TB` (`268×` less!)** |
 
+### Island broadcast for prefill
+
+Each owner sends a packet around its island in increasing position order.
+A packet carrying `M` query rows and `U` distinct physical KV slots occupies
+`16 + 4096 M + 656 U` bytes, excluding transport flags. Each of seven
+links carries that packet once. The last receiver sends no data back to
+the owner. The first four bytes communicate the exact packet length.
+The remaining bytes include the reserved header space, 2,048 unsigned
+16-bit indices per row (`0xffff` masks a key) and unchanged FP8 KV entries.
+
+The broadcast pipelines up to 256 KiB per tile through three registered
+slots. Each relay stages its own TX copy before releasing the upstream
+credit. Both islands reserve the same range of sequence numbers from
+the common capacity, even if their actual payload lengths differ.
+Long-context DSA still gathers selected indices to the owner before this
+exchange. The broadcast replaces the attention query and output exchanges.
+
 ### 0-ULP Canonical Balanced Binary FP32 Reduction (`canonical_tree_sum_f32_16`)
-Whether `AR16` executes its 2-hop (`<= 64 KiB`) or 3-hop (`> 64 KiB`) schedule — or runs on the 1-rank CPU oracle — all 16 rank partials accumulate in exact balanced binary tree order `(((r0+r1)+(r2+r3))+((r4+r5)+(r6+r7))) + (((r8+r9)+(r10+r11))+((r12+r13)+(r14+r15)))`, and `ep16_combine_latent_f32` accumulates top-16 routed expert `3584`-D contributions in ascending `src_expert_id` order **before** `routed_expert_norm`.
+Both all-reduce schedules and the CPU oracle accumulate the 16 rank partials in exact balanced binary tree order `(((r0+r1)+(r2+r3))+((r4+r5)+(r6+r7))) + (((r8+r9)+(r10+r11))+((r12+r13)+(r14+r15)))`, and `ep16_combine_latent_f32` accumulates top-16 routed expert `3584`-D contributions in ascending `src_expert_id` order **before** `routed_expert_norm`.

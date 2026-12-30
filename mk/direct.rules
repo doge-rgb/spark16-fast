@@ -1,0 +1,51 @@
+# Compile device code offline. Only normal C++ objects and the packed image
+# enter the shared library. No runtime stubs or toolkit headers enter the host.
+DIRECT_SRCS := $(filter-out src/cuda_runtime/s16_cuda_backend.cu,$(CUDA_SRCS)) src/direct/copy.cu
+DIRECT_CUBINS := $(patsubst %.cu,$(BUILD_DIR)/device/%.cubin,$(DIRECT_SRCS))
+GEN := $(BUILD_DIR)/generated
+DIRECT_OBJS := $(BUILD_DIR)/fast/src/direct/runtime.cpp.o $(GEN)/catalog.o $(GEN)/image.o
+FAST_OBJS += $(DIRECT_OBJS)
+FAST_CXXFLAGS += -DS16_DIRECT=1
+DIRECT_NVCCFLAGS := $(filter-out --cudart=static,$(NVCCFLAGS)) --cudart none --cubin -DS16_DIRECT_DEVICE=1
+
+$(BUILD_DIR)/device/%.cubin: %.cu Makefile mk/direct.rules scripts/direct_host.py
+	@mkdir -p $(@D)
+	python3 -B scripts/direct_host.py --device $< >$@.cu
+	$(NVCC) $(DIRECT_NVCCFLAGS) -I$(dir $<) -MMD -MP -MT $@ -MF $@.d $@.cu -o $@
+
+-include $(addsuffix .d,$(DIRECT_CUBINS)) $(BUILD_DIR)/fast/tests/test_direct.cpp.d
+
+# A single producer keeps parallel builds deterministic also on GNU make 3.81.
+$(GEN)/direct_generated.hpp: $(DIRECT_CUBINS) scripts/direct_image.py
+	python3 -B scripts/direct_image.py $(GEN) $(DIRECT_CUBINS)
+
+$(GEN)/image.o: $(GEN)/direct_generated.hpp
+	$(CXX) -c $(GEN)/image.S -o $@
+
+$(GEN)/catalog.o: $(GEN)/direct_generated.hpp
+	$(CXX) $(FAST_CXXFLAGS) -MMD -MP -MT $@ -c $(GEN)/catalog.cpp -o $@
+
+$(BUILD_DIR)/fast/%.cu.o: %.cu scripts/direct_host.py $(GEN)/direct_generated.hpp mk/direct.rules
+	@mkdir -p $(@D)
+	python3 -B scripts/direct_host.py $< >$@.cpp
+	$(CXX) $(FAST_CXXFLAGS) -I$(GEN) -I$(dir $<) -MMD -MP -MT $@ -c $@.cpp -o $@
+
+$(BUILD_DIR)/libs16_fast.$(SHLIB_EXT): $(FAST_OBJS)
+	$(CXX) $(SHLIB_FLAGS) -Wl,-z,defs $^ -o $@ $(IBVERBS_LIBS) $(HOST_LIBS)
+
+$(BUILD_DIR)/test_direct: $(BUILD_DIR)/fast/tests/test_direct.cpp.o $(DIRECT_OBJS)
+	$(CXX) $^ -o $@ $(IBVERBS_LIBS) $(HOST_LIBS)
+
+.PHONY: test_direct check-direct audit
+test_direct: $(BUILD_DIR)/test_direct
+check-direct: test_direct
+	./$(BUILD_DIR)/test_direct
+
+audit: gpu test_direct
+	python3 -B scripts/direct_audit.py $(BUILD_DIR)
+
+.PHONY: test-direct-tools
+test-direct-tools:
+	python3 -B tests/test_direct_tools.py
+
+MODULE_TESTS += test-direct-tools

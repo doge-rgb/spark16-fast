@@ -106,13 +106,14 @@ void test_sm121_hardware_planners_and_smem_bounds() {
     S16_CHECK(s16::sm121::quantize_persistent_grid_48(180u) == 192u, "grid quantize 180 -> 192");
 
     /* Verify 24 canonical CUDA Graph buckets M = 1..192 */
-    S16_CHECK(s16::sm121::kCanonicalGraphBuckets.size() == 24u, "must have 24 graph buckets");
+    S16_CHECK(s16::sm121::kCanonicalGraphBuckets.size() == 26u, "must have 26 graph buckets");
     S16_CHECK(s16::sm121::select_graph_bucket_m(1u)   == 1u,   "bucket M=1");
     S16_CHECK(s16::sm121::select_graph_bucket_m(9u)   == 10u,  "bucket M=9 -> 10");
     S16_CHECK(s16::sm121::select_graph_bucket_m(24u)  == 24u,  "bucket M=24 -> 24");
-    S16_CHECK(s16::sm121::select_graph_bucket_m(150u) == 192u, "bucket M=150 -> 192");
-    S16_CHECK(s16::sm121::select_graph_bucket_m(193u) == 0u,   "bucket M>192 -> ungraphed 0");
-    for (size_t i = 0u; i < 24u; ++i) {
+    S16_CHECK(s16::sm121::select_graph_bucket_m(150u) == 160u, "bucket M=150 -> 160");
+    S16_CHECK(s16::sm121::select_graph_bucket_m(193u) == 256u, "bucket M=193 -> 256");
+    S16_CHECK(s16::sm121::select_graph_bucket_m(257u) == 0u, "bucket M>256 -> ungraphed 0");
+    for (size_t i = 0u; i < s16::sm121::kNumGraphBuckets; ++i) {
         const uint32_t b = s16::sm121::kCanonicalGraphBuckets[i];
         S16_CHECK(s16::sm121::graph_bucket_index(b) == static_cast<int32_t>(i),
                   "graph_bucket_index round-trip");

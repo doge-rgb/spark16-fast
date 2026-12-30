@@ -196,6 +196,11 @@ void test_16thread_spec_tree_and_delta_log_kda_exactness() {
         uint32_t n = 0u;
         S16_CHECK(s16_engine_step(engines[0], out, 32u, &n) == S16_OK);
         if (n && !(out[0].token_flags & S16_TOK_FLAG_PREFILL_DONE)) ++verified_slots;
+        if (n && (out[0].token_flags & S16_TOK_FLAG_PREFILL_DONE)) {
+            uint32_t invalid_count = 1u;
+            S16_CHECK(s16_engine_step(engines[0], nullptr, 1u, &invalid_count) == S16_ERR_INVALID_ARG);
+            S16_CHECK(invalid_count == 0u && engines[0]->slots[0].generated_tokens == 1u);
+        }
 
         /* Audit Delta-Log Replay KDA Tree Commit vs Verify-Stage In-Flight Leaf State!
          * Before flushing pending_truncates, engines[0]->pending_truncates[0] holds accepted_tree_leaf,
@@ -278,12 +283,20 @@ void test_16thread_spec_tree_and_delta_log_kda_exactness() {
     for (uint32_t iter = 0u; produced < 22u && iter < 30u; ++iter) {
         s16_step_token_t out[32]{};
         uint32_t n = 0u;
-        const uint32_t budget = (iter == 4u || iter == 5u) ? 4u : 32u;
+        const uint32_t budget = (iter == 1u || iter == 2u) ? 4u : 32u;
         const uint64_t before = engines[0]->tree_cost.observations();
         const uint64_t accepted = engines[0]->metrics.accepted_tokens_total;
         S16_CHECK(s16_engine_step(engines[0], out, budget, &n) == S16_OK);
         S16_CHECK(n <= budget);
-        S16_CHECK(engines[0]->tree_cost.observations() == before + (iter >= 4u ? 1u : 0u));
+        S16_CHECK(engines[0]->tree_cost.observations() == before + (iter ? 1u : 0u));
+        if (!iter) {
+            S16_CHECK(n == 4u);
+            S16_CHECK(engines[0]->last_fwd.prefill_spans.size() == 4u);
+            for (uint32_t j = 0; j < n; ++j) {
+                S16_CHECK((out[j].token_flags & S16_TOK_FLAG_PREFILL_DONE) != 0u);
+                S16_CHECK(out[j].request_id == 2010u + j);
+            }
+        }
         uint32_t accepted_in_batch = 0u;
         bool seen[4]{};
         for (uint32_t j = 0; j < n; ++j) {
@@ -554,6 +567,126 @@ void test_hybrid_radix_kda_snapshot_parity_and_dlopen() {
     }
 }
 
+void test_ragged_prefill_and_salted_snapshots() {
+    s16_init_cfg_t cfg{};
+    cfg.abi_version = S16_ABI_VERSION;
+    cfg.struct_size = sizeof(cfg);
+    cfg.world_size = cfg.ep_size = 16u;
+    cfg.moe_tp_size = 1u;
+    cfg.max_slots = 4u;
+    cfg.max_tree_nodes = 24u;
+    cfg.prefill_chunk_tokens = 1024u;
+    cfg.kv_pool_tokens = 2048u;
+    cfg.init_flags = S16_INIT_FLAG_SIM_FABRIC | S16_INIT_FLAG_CPU_BACKEND |
+                     S16_INIT_FLAG_MICRO_16RANK | S16_INIT_FLAG_DSPARK;
+    s16_engine_t* eng = nullptr;
+    S16_CHECK(s16_engine_create(&cfg, &eng) == S16_OK && eng);
+    std::vector<int32_t> prompt(538u);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<int32_t>((i * 7u + 3u) % 400u);
+    prompt[355] = eng->model_cfg.xtml_open_token_id;
+    auto submit = [&](uint32_t id, uint32_t len, uint64_t salt, bool cache = true) {
+        s16_submit_opts_t opts{};
+        opts.request_id = id;
+        opts.cache_salt_hash = salt;
+        opts.max_new_tokens = 1u;
+        opts.req_flags = S16_REQ_FLAG_IGNORE_EOS | (cache ? 0u : S16_REQ_FLAG_NO_PREFIX_CACHE);
+        S16_CHECK(s16_engine_submit(eng, prompt.data(), len, &opts) == S16_OK);
+    };
+    s16_step_token_t out[4]{};
+    auto step = [&](uint32_t budget, uint32_t expected) {
+        uint32_t n = 0u;
+        const auto before = eng->metrics.steps_total;
+        S16_CHECK(s16_engine_step(eng, out, budget, &n) == S16_OK);
+        S16_CHECK(n == expected && eng->metrics.steps_total == before + 1u);
+        for (uint32_t i = 0; i < n; ++i) {
+            S16_CHECK(out[i].token_flags & S16_TOK_FLAG_PREFILL_DONE);
+            S16_CHECK(out[i].token_flags & S16_TOK_FLAG_FINISHED_LENGTH);
+        }
+    };
+
+    // The third slot must remain queued when only two outputs fit.
+    submit(1u, 140u, 91u);
+    submit(2u, 75u, 92u);
+    submit(3u, 129u, 93u);
+    step(2u, 2u);
+    S16_CHECK(out[0].request_id == 1u && out[1].request_id == 2u);
+    S16_CHECK(eng->last_fwd.prefill_spans[0].snap_rows[0] == 128u);
+    S16_CHECK(eng->last_fwd.prefill_spans[1].snap_rows[0] == 64u);
+    step(4u, 1u);
+    S16_CHECK(out[0].request_id == 3u && !out[0].cached_prefix_tokens);
+
+    prompt[138] = 271;
+    submit(4u, 140u, 91u);
+    submit(5u, 75u, 92u);
+    submit(6u, 129u, 93u);
+    submit(7u, 140u, 94u);
+    step(4u, 4u);
+    const uint32_t expected[] = {128u, 64u, 128u, 0u};
+    for (uint32_t i = 0; i < 4; ++i) S16_CHECK(out[i].cached_prefix_tokens == expected[i]);
+    S16_CHECK(out[0].token_id == out[3].token_id);
+    for (uint32_t i = 0; i < 3; ++i) {
+        const int32_t warm = out[i].token_id;
+        const uint32_t len = out[i].prompt_tokens;
+        submit(10u + i, len, 0u, false);
+        step(1u, 1u);
+        S16_CHECK(!out[0].cached_prefix_tokens && out[0].token_id == warm);
+    }
+
+    submit(20u, 538u, 95u);
+    step(1u, 1u);
+    const auto span = eng->last_fwd.prefill_spans.front();
+    S16_CHECK(span.snap_rows[0] == 355u && span.snap_rows[1] == 448u && span.snap_rows[2] == 512u);
+    prompt[490] = 319;
+    submit(21u, 538u, 95u);
+    step(1u, 1u);
+    S16_CHECK(out[0].cached_prefix_tokens == 448u);
+    prompt[362] = 212;
+    submit(22u, 538u, 95u);
+    step(1u, 1u);
+    S16_CHECK(out[0].cached_prefix_tokens == 355u);
+
+    // Without a structural marker an unaligned final 128-token question
+    // can reach a third page. Reuse its preceding checkpoint.
+    prompt[355] = 72;
+    submit(23u, 538u, 96u);
+    step(1u, 1u);
+    prompt[410] = 88;
+    submit(24u, 538u, 96u);
+    step(1u, 1u);
+    S16_CHECK(out[0].cached_prefix_tokens == 400u);
+
+    // A completed 83-token turn parks a 19-token partial page. Two
+    // continuations must receive independent, byte-identical copies and
+    // leave the parked page untouched when their suffixes diverge.
+    submit(25u, 83u, 97u);
+    step(1u, 1u);
+    submit(26u, 101u, 97u);
+    prompt[83] = 242;
+    submit(27u, 101u, 97u);
+    const auto& kv = eng->kv_kda;
+    const auto& a = kv.slot_page_tables[0];
+    const auto& b = kv.slot_page_tables[1];
+    S16_CHECK(a.size() == 2u && b.size() == 2u && a[0] == b[0] && a[1] != b[1]);
+    S16_CHECK(kv.kv_vmm.ref_count(a[1]) == 1u && kv.kv_vmm.ref_count(b[1]) == 1u);
+    const size_t stride = eng->model_cfg.num_mla_layers * s16::kKvPageTokens;
+    S16_CHECK(!std::memcmp(kv.dsa_pages.data() + a[1] * stride, kv.dsa_pages.data() + b[1] * stride,
+                           stride * sizeof(s16::DsaIndexKTokenEntry)));
+    S16_CHECK(kv.slot_kda_ssm[0] == kv.slot_kda_ssm[1] && kv.slot_kda_conv[0] == kv.slot_kda_conv[1]);
+    step(2u, 2u);
+    S16_CHECK(out[0].cached_prefix_tokens == 83u && out[1].cached_prefix_tokens == 83u);
+    const auto warm_b = out[1].token_id;
+    submit(28u, 101u, 97u, false);
+    step(1u, 1u);
+    S16_CHECK(out[0].token_id == warm_b && !out[0].cached_prefix_tokens);
+    prompt[83] = 187;
+    submit(29u, 101u, 97u);
+    submit(30u, 101u, 97u, false);
+    step(2u, 2u);
+    S16_CHECK(out[0].cached_prefix_tokens == 83u && !out[1].cached_prefix_tokens);
+    S16_CHECK(out[0].token_id == out[1].token_id);
+    s16_engine_destroy(eng);
+}
+
 /* ============================================================================
  * 4. Real 16-Rank `.s16p` Shard Loading (`EP=16` & `EP=8 x MoE-TP=2`, Stacked w13,
  *    SfAtom32x4, Hybrid 1b/2b, DSpark & MoonViT3d) vs 1-Rank `CpuRefModelRunner`
@@ -761,7 +894,7 @@ void test_verify_metadata_wire() {
     current.protocol_rev = kStartupProtocolRev;
     current.max_slots = 1;
     auto old = current;
-    old.protocol_rev = 3;
+    old.protocol_rev = 4;
     S16_CHECK(!verify_startup_agreement(current, old, 1));
 
     // Three slots, including a non-grammar slot. Masks cover dense free
@@ -860,6 +993,7 @@ int main() {
     S16_RUN_TEST(test_1rank_vs_16rank_oracle_parity);
     S16_RUN_TEST(test_16thread_spec_tree_and_delta_log_kda_exactness);
     S16_RUN_TEST(test_hybrid_radix_kda_snapshot_parity_and_dlopen);
+    S16_RUN_TEST(test_ragged_prefill_and_salted_snapshots);
     S16_RUN_TEST(test_s16p_16rank_pack_path_and_moonvit_parity);
     std::printf("=== ALL %d 16-RANK ENGINE SUITES PASSED 100%% ===\n", g_tests_run);
     return 0;

@@ -29,6 +29,8 @@ extern "C" {
 #define S16_CAP_MOONVIT3D          (1ULL << 6) /* Multimodal MoonViT3d + PatchMergerMLPV2 */
 #define S16_CAP_JSON_GRAMMAR       (1ULL << 7) /* </think>-deferred constrained JSON schema mask */
 #define S16_CAP_VRM_THERMAL_PACE   (1ULL << 8) /* Closed-loop acpitz <= 81.5 C prefill guard */
+#define S16_CAP_GPU_DIRECT         (1ULL << 10) /* OpenRM queue on the active runner */
+#define S16_CAP_GPU_CUDA           (1ULL << 11) /* CUDA reference runner */
 #define S16_CAP_CPU_PARITY_PROBE   (1ULL << 9) /* Layer/state inspection probe for oracle tests */
 
 /* s16_init_cfg_t::init_flags */
@@ -42,6 +44,9 @@ extern "C" {
 #define S16_INIT_FLAG_MINI_GOLDEN  (1u << 7) /* Use synthetic mini_golden() config */
 #define S16_INIT_FLAG_MICRO_16RANK (1u << 8) /* Use synthetic micro_16rank() config */
 #define S16_INIT_FLAG_REPLICATE_MLA (1u << 9) /* Keep all MLA pages local for bounded KV pools */
+
+/* Honor an explicit EP16 request even when the checkpoint has TP2 half-experts. */
+#define S16_INIT_FLAG_REQUIRE_EP16 (1u << 10)
 
 /* s16_submit_opts_t::req_flags */
 #define S16_REQ_FLAG_IGNORE_EOS      (1u << 0)

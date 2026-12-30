@@ -520,19 +520,19 @@ private:
  * 4. Unified Hybrid Radix Prefix Cache (Co-Snapshots BOTH MLA/DSA Pages & KDA State!)
  *
  * CRITICAL HYBRID INVARIANT:
- *   In Kimi K3.1 Pro (69 KDA + 24 Sparse-MLA+DSA), a cached prefix of N * 64 tokens
- *   is ONLY mathematically resumable at a block node that holds BOTH:
- *     (1) All ancestor 64-token COW-pinned `OwnerCache` MLA/DSA page_ids, AND
+ *   In Kimi K3.1 Pro (69 KDA + 24 Sparse-MLA+DSA), a cached prefix of N tokens
+ *   is ONLY mathematically resumable at a node that holds BOTH:
+ *     (1) All complete OwnerCache pages and a CoW tail when N % 64 != 0, AND
  *     (2) A valid `kda_snapshot_id` capturing all 69 KDA layers' `ssm_state` + `conv_state`
- *         at exact token position `N * 64`!
+ *         at exact token position N!
  *   `match_longest_valid_prefix()` NEVER returns an orphan MLA-only prefix without KDA state,
  *   and always leaves >= 1 uncached suffix token so the target forward pass emits next logits.
  * ============================================================================ */
 
 struct RadixMatchResult {
-    uint32_t              matched_tokens   = 0u; /* Multiple of 64, strictly < prompt_len */
+    uint32_t              matched_tokens   = 0u; /* Strictly < prompt_len */
     uint32_t              kda_snapshot_id  = kInvalidKdaSnapshotId;
-    std::vector<uint32_t> mla_page_ids;          /* Length = matched_tokens / 64 */
+    std::vector<uint32_t> mla_page_ids;          /* Length = ceil(matched_tokens / 64) */
 };
 
 class HybridRadixPrefixCache {
@@ -543,6 +543,7 @@ public:
         namespace_id_ = cache_namespace_id;
         tick_         = 1ULL;
         nodes_.clear();
+        recycled_.clear();
         nodes_.push_back(TrieNode{}); /* Node 0 = virtual root */
     }
 
@@ -555,35 +556,53 @@ public:
         const uint32_t* mla_page_ids,
         uint32_t terminal_kda_snapshot_id)
     {
-        if (!kv_pool_ || !kda_pool_ || num_blocks == 0u || !token_ids || !mla_page_ids) {
-            return false;
-        }
-        if (terminal_kda_snapshot_id == kInvalidKdaSnapshotId) {
-            return false;
-        }
+        return num_blocks <= UINT32_MAX / kKvPageTokens &&
+               insert_exact_checkpoint(cache_salt_hash, token_ids, num_blocks * kKvPageTokens,
+                                       mla_page_ids, terminal_kda_snapshot_id);
+    }
+
+    // A partial page is a terminal sibling of the full-page edge. Descendants
+    // always use full edges, so branches can share the same physical page
+    // without requiring the unused portion to contain identical tokens.
+    bool insert_exact_checkpoint(
+        uint64_t cache_salt_hash, const int32_t* token_ids, uint32_t exact_token_len,
+        const uint32_t* mla_page_ids, uint32_t terminal_kda_snapshot_id)
+    {
+        if (!kv_pool_ || !kda_pool_ || !exact_token_len || !token_ids || !mla_page_ids) return false;
+        const uint32_t num_blocks = (exact_token_len - 1u) / kKvPageTokens + 1u;
+        for (uint32_t b = 0; b < num_blocks; ++b)
+            if (!kv_pool_->ref_count(mla_page_ids[b])) return false;
+        if (!kda_pool_->retain(terminal_kda_snapshot_id)) return false;
         const uint64_t now = ++tick_;
         uint32_t cur = 0u;
 
         for (uint32_t b = 0u; b < num_blocks; ++b) {
             const int32_t* blk_toks = token_ids + static_cast<size_t>(b) * kKvPageTokens;
-            const uint64_t h = hash_block(cache_salt_hash, blk_toks);
+            const uint32_t offset = b * kKvPageTokens;
+            const uint32_t len = std::min(kKvPageTokens, exact_token_len - offset);
+            const uint64_t h = hash_block(cache_salt_hash, blk_toks, len);
 
-            uint32_t next_idx = find_child(cur, cache_salt_hash, h, blk_toks);
+            uint32_t next_idx = find_child(cur, cache_salt_hash, h, blk_toks, len, offset + len);
             if (next_idx == 0u) {
-                if (!kv_pool_->retain_cow(mla_page_ids[b])) {
-                    return false;
-                }
+                kv_pool_->retain_cow(mla_page_ids[b]);
                 TrieNode child{};
                 child.parent_idx      = cur;
+                child.exact_token_len = offset + len;
                 child.salt_hash       = cache_salt_hash;
                 child.block_hash      = h;
                 child.mla_page_id     = mla_page_ids[b];
                 child.kda_snapshot_id = kInvalidKdaSnapshotId;
                 child.last_access     = now;
-                std::memcpy(child.tokens.data(), blk_toks, kKvPageTokens * sizeof(int32_t));
+                std::memcpy(child.tokens.data(), blk_toks, len * sizeof(int32_t));
 
-                next_idx = static_cast<uint32_t>(nodes_.size());
-                nodes_.push_back(child);
+                if (recycled_.empty()) {
+                    next_idx = static_cast<uint32_t>(nodes_.size());
+                    nodes_.push_back(child);
+                } else {
+                    next_idx = recycled_.back();
+                    recycled_.pop_back();
+                    nodes_[next_idx] = child;
+                }
                 nodes_[cur].children.push_back(next_idx);
             } else {
                 nodes_[next_idx].last_access = now;
@@ -592,9 +611,6 @@ public:
         }
 
         /* Attach or replace the KDA recurrent/conv state snapshot at the terminal block */
-        if (!kda_pool_->retain(terminal_kda_snapshot_id)) {
-            return false;
-        }
         if (nodes_[cur].kda_snapshot_id != kInvalidKdaSnapshotId) {
             kda_pool_->release(nodes_[cur].kda_snapshot_id);
         }
@@ -602,39 +618,38 @@ public:
         return true;
     }
 
-    /* Walks the Radix trie and returns the deepest block boundary (< prompt_len) with a KDA snapshot */
+    /* Always leave >= 1 uncached suffix token for target forward logit emission. */
     RadixMatchResult match_longest_valid_prefix(
         uint64_t cache_salt_hash,
         const int32_t* prompt_tokens,
         uint32_t prompt_len)
     {
         RadixMatchResult res{};
-        if (!prompt_tokens || prompt_len <= kKvPageTokens) {
-            return res;
-        }
-        /* Always leave >= 1 uncached suffix token for target forward logit emission */
-        const uint32_t max_matchable_blocks = (prompt_len - 1u) / kKvPageTokens;
+        if (!prompt_tokens || prompt_len <= 1u || nodes_.empty()) return res;
         uint32_t cur = 0u;
         uint32_t best_node = 0u;
-        uint32_t best_blocks = 0u;
-
-        for (uint32_t b = 0u; b < max_matchable_blocks; ++b) {
-            const int32_t* blk_toks = prompt_tokens + static_cast<size_t>(b) * kKvPageTokens;
-            const uint64_t h = hash_block(cache_salt_hash, blk_toks);
-            const uint32_t next_idx = find_child(cur, cache_salt_hash, h, blk_toks);
-            if (next_idx == 0u) break;
-
-            if (nodes_[next_idx].kda_snapshot_id != kInvalidKdaSnapshotId) {
-                best_blocks = b + 1u;
-                best_node = next_idx;
+        for (;;) {
+            const uint32_t offset = nodes_[cur].exact_token_len;
+            uint32_t next = 0u;
+            for (const auto idx : nodes_[cur].children) {
+                const auto& child = nodes_[idx];
+                if (child.salt_hash != cache_salt_hash || child.exact_token_len >= prompt_len) continue;
+                const uint32_t len = child.exact_token_len - offset;
+                if (std::memcmp(child.tokens.data(), prompt_tokens + offset, len * sizeof(int32_t))) continue;
+                if (child.kda_snapshot_id != kInvalidKdaSnapshotId &&
+                    child.exact_token_len > nodes_[best_node].exact_token_len)
+                    best_node = idx;
+                if (len == kKvPageTokens) next = idx;
             }
-            cur = next_idx;
+            if (!next) break;
+            cur = next;
         }
 
         // Only resumable hits are broadcast to workers. Touch exactly the
         // restored path so rank-only misses leave the LRU order unchanged.
-        if (best_blocks > 0u && nodes_[best_node].kda_snapshot_id != kInvalidKdaSnapshotId) {
-            res.matched_tokens  = best_blocks * kKvPageTokens;
+        if (best_node) {
+            res.matched_tokens  = nodes_[best_node].exact_token_len;
+            const uint32_t best_blocks = (res.matched_tokens - 1u) / kKvPageTokens + 1u;
             res.kda_snapshot_id = nodes_[best_node].kda_snapshot_id;
             res.mla_page_ids.resize(best_blocks);
             const uint64_t now = ++tick_;
@@ -695,6 +710,7 @@ public:
             vn.alive           = false;
             vn.mla_page_id     = kInvalidPageId;
             vn.kda_snapshot_id = kInvalidKdaSnapshotId;
+            recycled_.push_back(victim);
             ++evicted;
         }
         return evicted;
@@ -712,6 +728,7 @@ private:
     struct TrieNode {
         bool                                   alive           = true;
         uint32_t                               parent_idx      = 0u;
+        uint32_t                               exact_token_len = 0u;
         uint32_t                               active_pins     = 0u;
         uint64_t                               salt_hash       = 0ULL;
         uint64_t                               block_hash      = 0ULL;
@@ -722,9 +739,9 @@ private:
         std::vector<uint32_t>                  children;
     };
 
-    uint64_t hash_block(uint64_t salt, const int32_t* toks) const noexcept {
+    uint64_t hash_block(uint64_t salt, const int32_t* toks, uint32_t len) const noexcept {
         uint64_t h = 14695981039346656037ULL ^ namespace_id_ ^ (salt * 1099511628211ULL);
-        for (uint32_t i = 0u; i < kKvPageTokens; ++i) {
+        for (uint32_t i = 0u; i < len; ++i) {
             uint64_t v = static_cast<uint32_t>(toks[i]);
             h ^= v;
             h *= 1099511628211ULL;
@@ -736,12 +753,13 @@ private:
         uint32_t parent_idx,
         uint64_t salt,
         uint64_t blk_hash,
-        const int32_t* blk_toks) const noexcept
+        const int32_t* blk_toks, uint32_t len, uint32_t exact_token_len) const noexcept
     {
         for (uint32_t c_idx : nodes_[parent_idx].children) {
             const auto& c = nodes_[c_idx];
-            if (!c.alive || c.salt_hash != salt || c.block_hash != blk_hash) continue;
-            if (std::memcmp(c.tokens.data(), blk_toks, kKvPageTokens * sizeof(int32_t)) == 0) {
+            if (!c.alive || c.salt_hash != salt || c.block_hash != blk_hash ||
+                c.exact_token_len != exact_token_len) continue;
+            if (std::memcmp(c.tokens.data(), blk_toks, len * sizeof(int32_t)) == 0) {
                 return c_idx;
             }
         }
@@ -753,6 +771,7 @@ private:
     uint64_t              namespace_id_ = 1ULL;
     uint64_t              tick_         = 0ULL;
     std::vector<TrieNode> nodes_;
+    std::vector<uint32_t> recycled_;
 };
 
 } // namespace s16

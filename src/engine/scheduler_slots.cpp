@@ -172,15 +172,6 @@ inline void fail_closed_row_to_eos(
     row[safe_eos] = saved;
 }
 
-// More concurrent requests already share the fixed cost of a GB10 verify pass.
-constexpr uint32_t gb10_tree_cap(uint32_t active_slots) noexcept {
-    if (active_slots == 1u) return 12u;
-    if (active_slots >= 24u) return 3u;
-    if (active_slots >= 12u) return 4u;
-    if (active_slots >= 6u) return 5u;
-    return 6u;
-}
-
 // Look past the primary draft without inserting speculative tokens into either index.
 void extend_dspark_backbone(const RequestSlotState& sl, uint32_t tree_cap, DraftCandidateBranch& b0) {
     const size_t depth = b0.tokens.size();
@@ -194,12 +185,10 @@ void extend_dspark_backbone(const RequestSlotState& sl, uint32_t tree_cap, Draft
     std::copy(sl.tokens.end() - history, sl.tokens.end(), tail_ctx);
     std::copy(b0.tokens.begin(), b0.tokens.end(), tail_ctx + history);
     const size_t tail_n = history + depth;
-    const int32_t* t = tail_ctx + tail_n;
     const uint32_t max_ext = std::min(kDsparkMaxLeafExtension, tree_cap - 1u - static_cast<uint32_t>(depth));
     int32_t ext_toks[kDsparkMaxLeafExtension];
     float ext_conf[kDsparkMaxLeafExtension];
-    uint32_t n = sl.prompt_lookup.propose_exact_4gram_only(
-        t[-4], t[-3], t[-2], t[-1], max_ext, ext_toks, ext_conf);
+    uint32_t n = sl.prompt_lookup.propose_suffix(tail_ctx, tail_n, max_ext, ext_toks, ext_conf);
     if (!n) {
         uint32_t mlen = 0u;
         bool exact = false;
@@ -208,38 +197,105 @@ void extend_dspark_backbone(const RequestSlotState& sl, uint32_t tree_cap, Draft
         if (!exact || mlen < 4u) return;
     }
 
-    float conf = std::min(0.78f, b0.confidences.back());
+    float conf = b0.confidences.back();
     for (uint32_t k = 0u; k < n; ++k) {
         b0.tokens.push_back(ext_toks[k]);
-        b0.probs.push_back(conf);
+        b0.probs.push_back(ext_conf[k]);
+        conf *= ext_conf[k];
         b0.confidences.push_back(conf);
-        conf *= 0.88f;
     }
 }
 
-inline void park_slot_into_radix_if_eligible(s16_engine_s* eng, RequestSlotState& sl) {
-    if ((sl.req_flags & S16_REQ_FLAG_NO_PREFIX_CACHE) != 0u) return;
-    /* Ensure any pending Delta-Log KDA commit is flushed before snapshotting KDA state! */
-    (void)cluster_flush_pending_truncates(eng);
-    const uint32_t committed_len = eng->kv_kda.slot_seq_lens[sl.slot_idx];
-    // The final accepted rows have no subsequent draft to consume their taps.
-    // GPU snapshot capture would reject that pending DSpark suffix. Avoid
-    // evicting a valid prefill checkpoint to allocate an unusable snapshot.
-    if (committed_len > sl.prompt_len && eng->model_cfg.has_dspark &&
-        (eng->init_cfg.init_flags & S16_INIT_FLAG_DSPARK) &&
-        eng->init_cfg.max_tree_nodes > 1u && gpu_engine::lookup_engine_gpu_runner(eng)) {
-        return;
+// Checkpoints use exact row offsets. Only the large single-slot WY scan
+// needs 16-row boundaries. A hit always leaves one row to produce logits.
+WirePrefillSlice plan_prefill_slice(const RequestSlotState& sl, uint32_t count,
+                                   const S16ModelConfig& cfg, const EngineVocabTable& vocab) {
+    WirePrefillSlice s{};
+    s.slot = sl.slot_idx;
+    s.start_pos = sl.prefill_cursor;
+    s.count = count;
+    s.salt = sl.cache_salt_hash;
+    s.seed = sl.rng_seed;
+    s.temperature = sl.temperature;
+    s.top_p = sl.top_p;
+    s.top_k = sl.top_k;
+    if (sl.req_flags & S16_REQ_FLAG_NO_PREFIX_CACHE) return s;
+
+    constexpr uint32_t interval = 8192u;
+    const uint32_t stop = s.start_pos + count;
+    auto add = [&](uint32_t pos) {
+        if (pos <= s.start_pos || pos > stop || pos >= sl.prompt_len) return;
+        if (count > 256u && !(count % kKvPageTokens)) {
+            pos -= (pos - s.start_pos) % 16u;
+            if (pos == s.start_pos) return;
+        }
+        for (auto& offset : s.snap_rows) {
+            if (offset == pos - s.start_pos) return;
+            if (!offset) {
+                offset = pos - s.start_pos;
+                return;
+            }
+        }
+    };
+    // Keep a small editable suffix. On a short request a second checkpoint
+    // is available for the common system/template prefix, even on page 0.
+    const uint32_t tail = sl.prompt_len >= 512u ? 16u : 1u;
+    const uint32_t last = (sl.prompt_len - tail) / 16u * 16u;
+    add(last);
+    if (sl.prompt_len >= 512u) {
+        // Prefer a paragraph break ahead of the question, then keep an
+        // earlier checkpoint for longer edits without a structural marker.
+        for (uint32_t pos = last; pos > sl.prompt_len - 256u; --pos) {
+            const auto piece = vocab.token_bytes(sl.tokens[pos - 1u]);
+            if (!piece.ends_with("\n\n") && !(piece.ends_with('\n') &&
+                vocab.token_bytes(sl.tokens[pos - 2u]).ends_with('\n'))) continue;
+            add(pos);
+            break;
+        }
+        add(last - kKvPageTokens);
     }
-    const uint32_t full_blocks   = std::min<uint32_t>(
-        committed_len / kKvPageTokens,
-        static_cast<uint32_t>(sl.tokens.size() / kKvPageTokens));
-    if (full_blocks > 0u) {
-        /* Note: only snapshot if committed_len sits cleanly on full_blocks * 64 */
-        if (committed_len == full_blocks * kKvPageTokens) {
-            (void)cluster_bcast_park_radix(
-                eng, sl.slot_idx, sl.cache_salt_hash, sl.tokens.data(), full_blocks);
+    add((s.start_pos / interval + 1u) * interval);
+    // Seed the request's own salted XTML preamble on its first prefill.
+    // This skips the user's content and never shares across cache salts.
+    if (!s.start_pos) {
+        const uint32_t limit = std::min(stop, 2048u);
+        for (uint32_t i = 0; i < limit; ++i) {
+            if (sl.tokens[i] != cfg.xtml_open_token_id) continue;
+            std::string header;
+            uint32_t j = i + 1u;
+            while (j < limit && header.size() < 128u && vocab.is_valid_ordinary_token(sl.tokens[j]))
+                header += vocab.token_bytes(sl.tokens[j++]);
+            if (j < limit && sl.tokens[j] == cfg.xtml_sep_token_id && header.starts_with("message role=\"user\"")) {
+                add(j + 1u);
+                break;
+            }
         }
     }
+    if (sl.prompt_len >= 512u) {
+        const uint32_t begin = sl.prompt_len > 2048u ? sl.prompt_len - 2048u : 0u;
+        for (uint32_t pos = last - kKvPageTokens; pos > begin; --pos) {
+            if (sl.tokens[pos - 1u] != cfg.xtml_open_token_id) continue;
+            add(pos - 1u);
+            break;
+        }
+        add((sl.prompt_len - 2u * kKvPageTokens) / 16u * 16u);
+    }
+    const size_t n = std::count_if(std::begin(s.snap_rows), std::end(s.snap_rows),
+                                   [](uint32_t r) { return r != 0u; });
+    std::sort(s.snap_rows, s.snap_rows + n);
+    return s;
+}
+
+// Both commands carry any pending truncations. The first one commits all
+// accepted rows on every rank before a snapshot can observe the slot.
+bool finish_slot(s16_engine_s* eng, RequestSlotState& sl, uint32_t committed_len) {
+    if (committed_len > sl.tokens.size()) return false;
+    if (!(sl.req_flags & S16_REQ_FLAG_NO_PREFIX_CACHE) && committed_len &&
+        !cluster_bcast_park_radix(eng, sl.slot_idx, sl.cache_salt_hash, sl.tokens.data(),
+                                  committed_len)) return false;
+    if (!cluster_bcast_reset_slot(eng, sl.slot_idx)) return false;
+    sl.lifecycle = SlotLifecycle::kFree;
+    return true;
 }
 
 } // namespace
@@ -565,10 +621,11 @@ s16_status_t scheduler_submit_request(
     }
 
     const uint32_t slot = static_cast<uint32_t>(free_idx);
-    (void)cluster_flush_pending_truncates(eng);
-    if (!cluster_bcast_reset_slot(eng, slot)) {
-        return S16_ERR_RDMA_FAULT;
-    }
+    // Creation zeroes the state slab, and finish/cancel reset a slot before
+    // marking it free. Avoid a second global reset for every short prompt.
+    // The next resume, image or forward command carries pending truncations.
+    if (eng->kv_kda.slot_seq_lens[slot] || !eng->kv_kda.slot_page_tables[slot].empty())
+        return S16_ERR_INTERNAL;
 
     auto& sl = eng->slots[slot];
     sl = RequestSlotState{};
@@ -649,7 +706,7 @@ s16_status_t scheduler_cancel_request(s16_engine_s* eng, uint64_t request_id) {
                                    return b.item.slot == static_cast<int32_t>(sl.slot_idx);
                                }),
                 eng->pending_truncates.end());
-            (void)cluster_bcast_reset_slot(eng, sl.slot_idx);
+            if (!cluster_bcast_reset_slot(eng, sl.slot_idx)) return S16_ERR_RDMA_FAULT;
             sl.lifecycle = SlotLifecycle::kFree;
             scheduler_refresh_metrics(eng);
             return S16_OK;
@@ -712,6 +769,7 @@ s16_status_t scheduler_driver_step(
         if (eng->shutdown_done.load()) return S16_ERR_NOT_FOUND;
         return alive ? S16_OK : S16_ERR_RDMA_FAULT;
     }
+    if (max_out && !out_tokens) return S16_ERR_INVALID_ARG;
 
     const auto t_step_start = std::chrono::steady_clock::now();
     if (const auto st = cluster_wait_thermal_ready(eng); st != S16_OK) return st;
@@ -738,10 +796,14 @@ s16_status_t scheduler_driver_step(
         out_tokens[emitted++]    = rec;
     };
 
-    /* Phase A: Service 1 Adaptive Sliced Prefill Chunk (Interleaved with Active Decode + VRM Pacing) */
-    for (auto& sl : eng->slots) {
-        if (sl.lifecycle != SlotLifecycle::kPrefilling) continue;
-
+    // A prefilling slot either contributes a complete tail, or owns a
+    // full long-context slice. Never consume more final rows than fit in
+    // the caller's output buffer, including during a warm cache resume.
+    const auto first = std::find_if(eng->slots.begin(), eng->slots.end(), [](const auto& sl) {
+        return sl.lifecycle == SlotLifecycle::kPrefilling;
+    });
+    if (first != eng->slots.end()) {
+        if (!out_tokens || !max_out) return S16_ERR_INVALID_ARG;
         /* Closed-loop VRM acpitz thermal guard */
         if (eng->thermal_state.throttle_level == static_cast<uint8_t>(ThermalThrottleLevel::kEmergencyAbort)) {
             return S16_ERR_THERMAL_TRIP;
@@ -752,82 +814,62 @@ s16_status_t scheduler_driver_step(
                 std::min<uint32_t>(eng->thermal_state.pace_sleep_us, 25000u)));
         }
 
-        const uint32_t rem = sl.prompt_len - sl.prefill_cursor;
-        const uint32_t cfg_chunk =
-            (eng->init_cfg.prefill_chunk_tokens > 0u) ? eng->init_cfg.prefill_chunk_tokens : 2048u;
-        const uint32_t therm_cap =
-            (eng->thermal_state.chunk_max_tokens > 0u) ? eng->thermal_state.chunk_max_tokens : cfg_chunk;
-        const uint32_t max_slice = std::min(cfg_chunk, therm_cap);
-
-        // A warm tail that fits in one pass needs no intermediate snapshot.
-        const bool cacheable = (sl.req_flags & S16_REQ_FLAG_NO_PREFIX_CACHE) == 0u;
-        const bool finish_short = sl.prompt_len <= 128u && sl.cache_salt_hash == 0ULL && rem <= max_slice;
-        const bool finish_warm_tail = sl.cached_prefix_tokens > 0u && rem <= max_slice;
-        const bool long_prompt = sl.prompt_len >= 512u;
-        constexpr uint32_t kParkInterval = 8192u;
-        const uint32_t target_park = ((sl.prompt_len - 1u) / kKvPageTokens) * kKvPageTokens;
-        // Park once before the final 65..128 tokens of a long cold prompt.
-        const uint32_t park_goal = long_prompt && target_park > kKvPageTokens
-                                       ? target_park - kKvPageTokens : target_park;
-        const bool finish_tail = finish_short || finish_warm_tail ||
-                                 (long_prompt && sl.prefill_cursor >= park_goal && rem <= max_slice);
-        uint32_t chunk = std::min(rem, max_slice);
-        if (cacheable && !finish_tail && sl.prefill_cursor < park_goal) {
-            chunk = std::min(chunk, park_goal - sl.prefill_cursor);
-            if (long_prompt) {
-                // A warm resume or a thermal cap can put slices off the 8K cadence.
-                chunk = std::min(chunk, kParkInterval - sl.prefill_cursor % kParkInterval);
+        const uint32_t cfg_chunk = eng->init_cfg.prefill_chunk_tokens;
+        const uint32_t thermal = eng->thermal_state.chunk_max_tokens;
+        const uint32_t max_slice = thermal ? std::min(cfg_chunk, thermal) : cfg_chunk;
+        const uint32_t rem = first->prompt_len - first->prefill_cursor;
+        const bool sample = rem <= max_slice;
+        const bool gpu = gpu_engine::lookup_engine_gpu_runner(eng) != nullptr;
+        bool sharded = sample && gpu && !eng->record_probes;
+        std::vector<WirePrefillSlice> slices;
+        uint32_t rows = 0u;
+        for (auto it = first; it != eng->slots.end() && slices.size() < std::min(32u, max_out); ++it) {
+            const auto& sl = *it;
+            if (sl.lifecycle != SlotLifecycle::kPrefilling) continue;
+            uint32_t count = sl.prompt_len - sl.prefill_cursor;
+            if (!sample) {
+                count = std::min(max_slice, 8192u);
+                if (count >= kKvPageTokens) count -= count % kKvPageTokens;
+            } else if (count > max_slice - rows || (it != first && count > 512u)) {
+                continue;
             }
-            if (chunk >= kKvPageTokens) chunk -= chunk % kKvPageTokens;
+            slices.push_back(plan_prefill_slice(sl, count, eng->model_cfg, eng->vocab_table));
+            rows += count;
+            sharded &= !sl.has_grammar && !(sl.req_flags & S16_REQ_FLAG_RETURN_LOGPROBS) &&
+                       sl.presence_penalty == 0.0f && sl.frequency_penalty == 0.0f &&
+                       sl.verify_mode <= static_cast<uint8_t>(SpecVerifyMode::kSharedGumbel);
+            if (!sample || rem > 512u || rows == max_slice) break;
         }
-
-        // Respect partial pages and small slice caps while preserving SP alignment.
-        const uint32_t next_page_rem = kKvPageTokens - (sl.prefill_cursor % kKvPageTokens);
-        if (!finish_tail && chunk > next_page_rem && (sl.prefill_cursor % kKvPageTokens) != 0u) {
-            chunk = next_page_rem;
-        } else if (chunk < rem && eng->init_cfg.world_size > 1u && chunk >= eng->init_cfg.world_size) {
-            chunk = (chunk / eng->init_cfg.world_size) * eng->init_cfg.world_size;
-        }
-
-        const bool is_final_chunk = (sl.prefill_cursor + chunk == sl.prompt_len);
-        const bool use_sp16 =
-            (eng->init_cfg.world_size > 1u) &&
-            (eng->init_cfg.ep_size == eng->init_cfg.world_size) &&
-            (eng->init_cfg.moe_tp_size == 1u) &&
-            (chunk >= eng->init_cfg.world_size) &&
-            ((chunk % eng->init_cfg.world_size) == 0u);
-
-        if (!cluster_bcast_prefill_step(
-                eng, sl.slot_idx, static_cast<int32_t>(sl.prefill_cursor),
-                sl.tokens.data() + sl.prefill_cursor, chunk, use_sp16, is_final_chunk)) {
+        const uint32_t world = eng->init_cfg.world_size;
+        // SP16 starts at 96 packed rows, independently of the 256-row MLA KV broadcast.
+        const bool use_sp16 = world == 16u && rows >= 96u &&
+            ((eng->init_cfg.ep_size == world && eng->init_cfg.moe_tp_size == 1u) ||
+             (gpu && eng->init_cfg.ep_size == 8u && eng->init_cfg.moe_tp_size == 2u));
+        if (!cluster_bcast_prefill_batch(eng, slices, use_sp16, sample, sharded))
             return S16_ERR_RDMA_FAULT;
-        }
 
-        sl.prefill_cursor += chunk;
-        eng->metrics.prefill_tokens_total += chunk;
+        eng->metrics.prefill_tokens_total += rows;
         ++eng->metrics.steps_total;
-
-        // Bound KDA snapshot copies on long prompts while preserving short-prompt reuse.
-        const bool checkpoint = !long_prompt || sl.prefill_cursor == park_goal ||
-                                (sl.prefill_cursor < park_goal && sl.prefill_cursor % kParkInterval == 0u);
-        if (cacheable && !is_final_chunk && checkpoint && sl.prefill_cursor % kKvPageTokens == 0u) {
-            const uint32_t blks = sl.prefill_cursor / kKvPageTokens;
-            if (cluster_bcast_park_radix(eng, sl.slot_idx, sl.cache_salt_hash, sl.tokens.data(), blks)) {
-                ++eng->metrics.kda_snapshots_stored;
+        for (size_t i = 0u; i < slices.size(); ++i) {
+            auto& sl = eng->slots[slices[i].slot];
+            sl.prefill_cursor += slices[i].count;
+            if (!sample) continue;
+            const auto& fwd = eng->last_fwd;
+            const auto& span = fwd.prefill_spans[i];
+            const size_t tail = span.first + span.count - 1u;
+            const size_t logit_row = gpu && !eng->record_probes ? i : tail;
+            const size_t tap_dim = eng->model_cfg.dspark_fusion_in_dim();
+            if (tap_dim && fwd.dspark_row_taps.size() >= (tail + 1u) * tap_dim) {
+                const auto begin = fwd.dspark_row_taps.begin() + tail * tap_dim;
+                sl.last_dspark_taps.assign(begin, begin + tap_dim);
             }
-        }
-
-        if (is_final_chunk) {
-            sl.last_dspark_taps = eng->last_fwd.dspark_last_row_taps;
             const uint32_t V = eng->model_cfg.vocab_size;
-            const size_t avail_logit_rows =
-                (V > 0u) ? (eng->last_fwd.full_logits_f32.size() / V) : 0u;
-            float* last_logits =
-                (avail_logit_rows == 0u)
-                    ? nullptr
-                    : (eng->last_fwd.full_logits_f32.data() + (avail_logit_rows - 1u) * V);
-
-            int32_t first_tok = eng->last_fwd.certified_argmax_ids.back();
+            if (logit_row >= fwd.certified_argmax_ids.size() ||
+                (!sharded && fwd.full_logits_f32.size() < (logit_row + 1u) * V))
+                return S16_ERR_RDMA_FAULT;
+            float* last_logits = sharded ? nullptr : eng->last_fwd.full_logits_f32.data() + logit_row * V;
+            int32_t first_tok = fwd.certified_argmax_ids[logit_row];
+            if (sharded && sl.temperature > 0.0f && sl.top_k != 1) ++sl.step_counter;
             const bool need_logit_transform =
                 (sl.temperature > 0.0f && sl.top_k != 1) ||
                 sl.has_grammar ||
@@ -900,9 +942,7 @@ s16_status_t scheduler_driver_step(
             emit_tok(sl, first_tok, emit_pos, lp, 1u, 1u, S16_TOK_FLAG_PREFILL_DONE | fin_flag);
 
             if (hit_stop || hit_len || sl.max_new_tokens == 0u) {
-                park_slot_into_radix_if_eligible(eng, sl);
-                (void)cluster_bcast_reset_slot(eng, sl.slot_idx);
-                sl.lifecycle = SlotLifecycle::kFree;
+                if (!finish_slot(eng, sl, sl.prefill_cursor)) return S16_ERR_RDMA_FAULT;
             } else {
                 sl.lifecycle = SlotLifecycle::kDecoding;
             }
@@ -924,7 +964,7 @@ s16_status_t scheduler_driver_step(
         }
     }
     if (active_decode_slots.empty()) {
-        (void)cluster_flush_pending_truncates(eng);
+        if (!cluster_flush_pending_truncates(eng)) return S16_ERR_RDMA_FAULT;
         scheduler_refresh_metrics(eng);
         return S16_OK;
     }
@@ -946,8 +986,6 @@ s16_status_t scheduler_driver_step(
         uint32_t req_cap = eng->init_cfg.max_tree_nodes;
         if (sl.max_spec_tree_nodes > 0u) {
             req_cap = std::min<uint32_t>(sl.max_spec_tree_nodes, req_cap);
-        } else if (eng->model_cfg.num_hidden_layers >= 60u && num_active == 1u) {
-            req_cap = std::min<uint32_t>(req_cap, 8u);
         }
         if (eng->model_cfg.num_hidden_layers >= 60u) {
             req_cap = std::min(req_cap, gb10_tree_cap(num_active));
@@ -994,19 +1032,21 @@ s16_status_t scheduler_driver_step(
         if (tree_cap > 1u) {
             if (draft_idx < drafts.size() && drafts[draft_idx].slot == s_idx) {
                 candidates = std::move(draft_branches[draft_idx++]);
+                // One neural block per step. Extend it locally with committed
+                // history without a second distributed draft command.
                 if (!candidates.empty()) extend_dspark_backbone(sl, tree_cap, candidates.front());
             }
 
             /* Lane 2: Online Baker Parameterized Suffix Automaton (`SkeletonSamIndex`, 0 RoCE bytes!) */
-            int32_t sam_toks[12]{};
-            float   sam_conf[12]{};
+            int32_t sam_toks[kMaxWireTreeNodes]{};
+            float   sam_conf[kMaxWireTreeNodes]{};
             uint32_t sam_match_len = 0u;
             bool sam_exact = false;
             const size_t tsz = sl.tokens.size();
             // The index restricts two-token hits to literal BPE repeats.
             const uint32_t sam_n = sl.sam_index.propose_continuation(
                 sl.tokens.data(), tsz,
-                std::min<uint32_t>(12u, tree_cap - 1u), sam_toks, sam_conf,
+                tree_cap - 1u, sam_toks, sam_conf,
                 &sam_match_len, 2u, &sam_exact);
             if (sam_n > 0u) {
                 if (!sam_exact && sam_match_len < 5u) {
@@ -1024,13 +1064,12 @@ s16_status_t scheduler_driver_step(
                 candidates.push_back(std::move(b_sam));
             }
 
-            /* Lane 3: Exact 4-gram lookup with a 3-gram fallback. */
-            if (tsz >= 4u) {
-                int32_t pld_toks[8]{};
-                float   pld_conf[8]{};
-                const uint32_t pld_n = sl.prompt_lookup.propose_chain_4gram(
-                    sl.tokens[tsz - 4u], sl.tokens[tsz - 3u], sl.tokens[tsz - 2u], anchor_tok,
-                    std::min<uint32_t>(8u, tree_cap - 1u), pld_toks, pld_conf);
+            // Literal and one-edit lookahead at the current anchor.
+            if (tsz >= 3u) {
+                int32_t pld_toks[kMaxWireTreeNodes]{};
+                float   pld_conf[kMaxWireTreeNodes]{};
+                const uint32_t pld_n = sl.prompt_lookup.propose_suffix(
+                    sl.tokens.data(), tsz, tree_cap - 1u, pld_toks, pld_conf);
                 if (pld_n > 0u) {
                     DraftCandidateBranch b_pld{};
                     b_pld.source = DraftCandidateBranch::Source::kPromptLookup;
@@ -1169,6 +1208,7 @@ s16_status_t scheduler_driver_step(
     /* Verify each slot's tree losslessly and queue CoalescedTruncate + Delta-Log Replay KDA Commit */
     size_t row_cursor = 0u;
     uint32_t total_verify_rows = 0u;
+    std::vector<std::pair<uint32_t, uint32_t>> finished;
     for (const auto& tr : verify_trees) total_verify_rows += tr.num_nodes;
 
     for (size_t t_idx = 0u; t_idx < verify_trees.size(); ++t_idx) {
@@ -1316,12 +1356,13 @@ s16_status_t scheduler_driver_step(
         pb.has_tree                = true;
         pb.tree                    = tr;
         eng->pending_truncates.push_back(pb);
+        if (slot_finished) finished.emplace_back(sl.slot_idx, pb.item.new_seq_len);
+    }
 
-        if (slot_finished) {
-            park_slot_into_radix_if_eligible(eng, sl);
-            (void)cluster_bcast_reset_slot(eng, sl.slot_idx);
-            sl.lifecycle = SlotLifecycle::kFree;
-        }
+    // Gather the whole batch before resetting even the first finishing slot.
+    // The accepted prefix ends just before the latest, unevaluated token.
+    for (const auto& [slot, length] : finished) {
+        if (!finish_slot(eng, eng->slots[slot], length)) return S16_ERR_RDMA_FAULT;
     }
 
     // Train once per physical batch, excluding drafting and host bookkeeping.
@@ -1348,7 +1389,7 @@ s16_status_t scheduler_driver_step(
 s16_status_t scheduler_idle_tick(s16_engine_s* eng, uint32_t /*budget_us*/) {
     if (!eng) return S16_ERR_INVALID_ARG;
     if (!eng->is_worker) {
-        (void)cluster_flush_pending_truncates(eng);
+        if (!cluster_flush_pending_truncates(eng)) return S16_ERR_RDMA_FAULT;
         scheduler_refresh_metrics(eng);
     }
     return S16_OK;

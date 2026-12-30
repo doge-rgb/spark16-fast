@@ -34,7 +34,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 NVCC_BIN="${NVCC:-nvcc}"
 CUOBJDUMP_BIN="${CUOBJDUMP:-cuobjdump}"
-BUILD_DIR="build"
+BUILD_DIR="build/cuda-ref"
 MAX_SMEM_BYTES="101376"
 MAX_REGS_PER_THREAD="255"
 AUDIT_PTXAS_LOG_ONLY=""
@@ -48,7 +48,7 @@ Usage: $(basename "$0") [options]
 Options:
   --nvcc <path>              Path to CUDA 13.0+ nvcc binary (default: nvcc)
   --cuobjdump <path>         Path to cuobjdump binary (default: cuobjdump)
-  --build-dir <dir>          Build output directory passed as BUILD_DIR=<dir> to make (default: build)
+  --build-dir <dir>          Build output directory passed as BUILD_DIR=<dir> to make (default: build/cuda-ref)
   --audit-ptxas-log <file>   Run the Stage-3 fail-closed ptxas -v log parser on <file> and exit
   --offline-selftest         Run deterministic CUDA 13 ptxas -v fail-closed parser self-tests
   --dry-run                  Print exact 4-stage fail-closed bring-up commands without executing
@@ -209,9 +209,9 @@ PTXAS_LOG="${ABS_BUILD_DIR}/ptxas_sm121a_bringup.log"
 SHLIB_PATH="${ABS_BUILD_DIR}/libs16_fast.so"
 
 STAGE1_CMD="python3 '${REPO_ROOT}/tools/audit_sm121_kernels.py'"
-STAGE2_CMD="make -C '${REPO_ROOT}' -B BUILD_DIR='${BUILD_DIR}' NVCC='${NVCC_BIN}' lib-cuda 2>&1 | tee '${PTXAS_LOG}'"
+STAGE2_CMD="make BACKEND=cuda -C '${REPO_ROOT}' -B BUILD_DIR='${BUILD_DIR}' NVCC='${NVCC_BIN}' lib-cuda 2>&1 | tee '${PTXAS_LOG}'"
 STAGE3_CMD="'${BASH_SOURCE[0]}' --audit-ptxas-log '${PTXAS_LOG}' && '${CUOBJDUMP_BIN}' --dump-sass '${SHLIB_PATH}'"
-STAGE4_CMD="make -C '${REPO_ROOT}' BUILD_DIR='${BUILD_DIR}' '${BUILD_DIR}/test_cuda_host_launchers' '${BUILD_DIR}/s16-parity-harness' && '${ABS_BUILD_DIR}/test_cuda_host_launchers' && '${ABS_BUILD_DIR}/s16-parity-harness' --dlopen '${SHLIB_PATH}'"
+STAGE4_CMD="make BACKEND=cuda -C '${REPO_ROOT}' BUILD_DIR='${BUILD_DIR}' '${BUILD_DIR}/test_cuda_host_launchers' '${BUILD_DIR}/s16-parity-harness' && '${ABS_BUILD_DIR}/test_cuda_host_launchers' && '${ABS_BUILD_DIR}/s16-parity-harness' --dlopen '${SHLIB_PATH}'"
 
 if [[ "${DRY_RUN}" == "1" ]]; then
     echo "[dry-run] Stage 1 — Static sm_121a source & host C++ syntax audit:"
@@ -245,7 +245,7 @@ if ! command -v "${CUOBJDUMP_BIN}" >/dev/null 2>&1; then
 fi
 
 echo "=== [Stage 2/4] Compiling libs16_fast.so (make -B -gencode arch=compute_121a,code=sm_121a -Xptxas=-v,--warn-on-spills) ==="
-make -C "${REPO_ROOT}" -B BUILD_DIR="${BUILD_DIR}" NVCC="${NVCC_BIN}" lib-cuda 2>&1 | tee "${PTXAS_LOG}"
+make BACKEND=cuda -C "${REPO_ROOT}" -B BUILD_DIR="${BUILD_DIR}" NVCC="${NVCC_BIN}" lib-cuda 2>&1 | tee "${PTXAS_LOG}"
 
 if [[ ! -f "${SHLIB_PATH}" ]]; then
     echo "ERROR: expected ${SHLIB_PATH} was not produced by make -B lib-cuda" >&2
@@ -267,7 +267,7 @@ fi
 echo "cuobjdump SASS audit PASS: native sm_121a cubin verified, 0 tcgen05/tmem instructions."
 
 echo "=== [Stage 4/4] Running fail-closed GPU-vs-s16::cpu_ref per-kernel parity checks ==="
-make -C "${REPO_ROOT}" BUILD_DIR="${BUILD_DIR}" "${BUILD_DIR}/test_cuda_host_launchers" "${BUILD_DIR}/s16-parity-harness"
+make BACKEND=cuda -C "${REPO_ROOT}" BUILD_DIR="${BUILD_DIR}" "${BUILD_DIR}/test_cuda_host_launchers" "${BUILD_DIR}/s16-parity-harness"
 "${ABS_BUILD_DIR}/test_cuda_host_launchers"
 "${ABS_BUILD_DIR}/s16-parity-harness" --dlopen "${SHLIB_PATH}"
 

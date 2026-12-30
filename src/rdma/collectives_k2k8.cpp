@@ -8,7 +8,7 @@
  *   1. 2-Hop 100%-Wired RDMA Control Ring (`bcast_ctrl_cmd` / `poll_ctrl_cmd`):
  *      `R0 -> Island-A` (7 switch peers) + `R0 -> R3 -> Island-B` (1 direct hop
  *      + 7 switch peers), `"S16M"` BlueFlame inline (`<= 256..288 B`), `"S16B"`
- *      multi-frame prefill bursts (`<= 8` frames), 48-credit window resetting
+ *      multi-frame prefill and Radix bursts, 48-credit window resetting
  *      free on every data-plane collective (`note_collective_sync()`) plus
  *      child credit ACKs when >48 control commands fire back-to-back.
  *   2. `pair_local_ar2_f32_to_bf16`: 1-hop intra-switch `pos ^ 1` sibling
@@ -84,6 +84,7 @@ static_assert(sizeof(WireCtrlEnvelope) == 56, "WireCtrlEnvelope must be 56 bytes
 
 constexpr size_t kMaxSingleCtrlPayloadBytes =
     kCtrlSlotUsableBytes - sizeof(WireCtrlEnvelope); /* 327,560 B */
+static_assert(kMaxPrefillBurstFrames <= RdmaCtrlRingConfig::kCreditWindow);
 
 struct alignas(16) SparsePacketWireHdr {
     uint32_t num_routes;
@@ -361,27 +362,34 @@ inline S16HcaRole owner_cache_data_rail(S16HcaRole first, size_t chunk_idx) noex
 }
 
 // Small exchanges post all seven peers before the first wait. For bulk,
-// finish each matching XOR pair before either endpoint advances to the next.
+// both endpoints finish the same bounded group of XOR phases before advancing.
 inline bool exchange_k8(
     const S16ClusterTopology& topo, uint32_t rank, bool bulk, std::atomic<uint64_t>& xor_schedules,
-    const auto& post, const auto& consume, const auto& while_in_flight)
+    const auto& post, const auto& consume, const auto& while_in_flight, uint32_t bulk_wave = 1u)
 {
     constexpr uint32_t phases = S16ClusterTopology::kK8XorPhases;
-    if (bulk) {
-        xor_schedules.fetch_add(1ULL, std::memory_order_relaxed);
-    } else {
-        for (uint32_t phase = 1u; phase <= phases; ++phase) {
+    if (bulk) xor_schedules.fetch_add(1ULL, std::memory_order_relaxed);
+    const uint32_t wave = bulk ? bulk_wave : phases;
+    for (uint32_t first = 1u; first <= phases; first += wave) {
+        const uint32_t end = std::min(phases + 1u, first + wave);
+        for (uint32_t phase = first; phase < end; ++phase) {
             if (!post(topo.k8_xor_phase_peer_rank(rank, phase))) return false;
         }
-    }
-    for (uint32_t phase = 1u; phase <= phases; ++phase) {
-        const uint32_t peer = topo.k8_xor_phase_peer_rank(rank, phase);
-        if (bulk && !post(peer)) return false;
-        if (phase == 1u) while_in_flight();
-        if (!consume(peer)) return false;
+        if (first == 1u) while_in_flight();
+        for (uint32_t phase = first; phase < end; ++phase) {
+            if (!consume(topo.k8_xor_phase_peer_rank(rank, phase))) return false;
+        }
     }
     return true;
 }
+
+// Consecutive XOR phases select opposite parity rails. A 4 MiB tile
+// carries 512 KiB per peer, permitting one such pair per wave.
+constexpr uint32_t switch_wave(size_t pair_bytes) noexcept {
+    const size_t budget = S16ClusterTopology::kXorPacingThresholdBytes;
+    return pair_bytes <= budget / 2u ? 4u : 2u;
+}
+static_assert(switch_wave(4194304u / 8u) == 2u);
 
 inline size_t resolve_ar16_two_hop_max_bytes(const DirectSlabLayout& layout) noexcept {
     // A switch peer receives both full inputs to preserve the rank-ordered tree.
@@ -1277,7 +1285,7 @@ bool K2K8BaseFabric::bcast_ctrl_cmd(
     const size_t max_burst_total =
         static_cast<size_t>(kMaxPrefillBurstFrames) * kMaxSingleCtrlPayloadBytes;
     if (payload_bytes > max_burst_total) {
-        if (out_err) *out_err = "K2K8BaseFabric::bcast_ctrl_cmd: payload exceeds 8-frame S16B burst cap";
+        if (out_err) *out_err = "K2K8BaseFabric::bcast_ctrl_cmd: payload exceeds S16B burst cap";
         return false;
     }
 
@@ -1451,7 +1459,7 @@ bool K2K8BaseFabric::poll_ctrl_cmd(
     }
 
     const uint64_t timeout_ns = timeout_us * 1000ULL;
-    const uint64_t start_ns   = s16_steady_now_ns();
+    uint64_t start_ns         = s16_steady_now_ns();
 
     auto wait_and_read_next_frame = [&](WireCtrlEnvelope& out_env,
                                         uint8_t* dst_chunk,
@@ -1602,6 +1610,10 @@ bool K2K8BaseFabric::poll_ctrl_cmd(
         return false;
     }
 
+    // The first frame may have arrived at the end of an idle poll. Give
+    // the rest of this burst one bounded assembly interval, shared by all
+    // remaining frames. A partial command cannot be resumed by a later poll.
+    start_ns = s16_steady_now_ns();
     const uint8_t total_frames = first_env.burst_hdr.total_frames;
     const uint16_t burst_id    = first_env.burst_hdr.burst_id;
     size_t assembled           = first_env.wire_bytes;
@@ -1636,6 +1648,60 @@ bool K2K8BaseFabric::poll_ctrl_cmd(
 /* ============================================================================
  * 3. `pair_local_ar2_f32_to_bf16` (1-Hop Intra-Switch `pos ^ 1` Sibling, 0 Cross-Island!)
  * ============================================================================ */
+
+bool K2K8BaseFabric::exchange_sibling_bytes(
+    uint64_t seq, const void* src, void* dst, size_t bytes)
+{
+    if (!base_ready_.load(std::memory_order_acquire) || check_fault_latched() ||
+        world_size_ != 16u || my_rank_ >= world_size_) return false;
+    const uint32_t sib = topo_.intra_switch_sibling_rank(my_rank_);
+    if (sib >= world_size_ || sib == my_rank_ || topo_.intra_switch_sibling_rank(sib) != my_rank_)
+        return false;
+
+    const auto from = reinterpret_cast<uintptr_t>(src);
+    const auto to = reinterpret_cast<uintptr_t>(dst);
+    const auto slab = reinterpret_cast<uintptr_t>(slab_base_);
+    const auto external = [&](uintptr_t p) {
+        return p && bytes <= UINTPTR_MAX - p &&
+               (p < slab ? bytes <= slab - p : p - slab >= layout_.total_slab_bytes);
+    };
+    if (bytes && (!external(from) || !external(to) ||
+                  (from != to && std::max(from, to) - std::min(from, to) < bytes))) return false;
+
+    // Both endpoints must agree on the logical exchange and chunk count
+    // before either overwrites weights. The transport's sequence is for slot
+    // lifetime only and cannot detect a different layer or a shorter tail.
+    const size_t capacity = std::min(layout_.tx_per_slot_bytes, layout_.rx_per_peer_bytes);
+    const std::array<uint64_t, 4> header{0x5331364550313601ULL, seq, bytes, capacity};
+    std::array<uint64_t, 4> peer{};
+    if (capacity < sizeof(header) || !flush_expiring_rx_credits(0ULL, true)) return false;
+    const auto ack_rail = topo_.select_switch_multi_peer_hca(sib, my_rank_);
+    uint32_t slot = 0u;
+    const auto exchange = [&](const void* input, void* output, size_t n) {
+        const uint64_t wire = next_wire_seq(wire_op_seq_);
+        slot = GpuDirectRingControl::slot_index_for_seq(wire);
+        if (!wait_for_local_tx_slot(slot)) return false;
+        const size_t tx = layout_.tx_slot_offset(slot);
+        // Stage before copying the peer's bytes into the same caller buffer.
+        // Only the slot remains exposed to delayed local NIC reads.
+        std::memcpy(slab_base_ + tx, input, n);
+        s16_host_osh_barrier();
+        if (!post_one_to_one_striped(slot, wire, sib, true, tx,
+                                     layout_.rx_peer_offset(slot, my_rank_), n) ||
+            !wait_one_to_one_striped(slot, wire, sib, true, n)) return false;
+        std::memcpy(output, slab_base_ + layout_.rx_peer_offset(slot, sib), n);
+        return release_rx_slot_credit(slot, sib, ack_rail, wire);
+    };
+    if (!exchange(header.data(), peer.data(), sizeof(header)) || header != peer) return false;
+    for (size_t done = 0u; done < bytes;) {
+        const size_t n = std::min(capacity, bytes - done);
+        if (!exchange(static_cast<const uint8_t*>(src) + done,
+                      static_cast<uint8_t*>(dst) + done, n)) return false;
+        done += n;
+    }
+    // The last ACK also covers all earlier chunks consumed in order.
+    return wait_for_tx_slot_credit(slot, sib) && !check_fault_latched();
+}
 
 bool K2K8BaseFabric::pair_local_ar2_f32_to_bf16(
     uint64_t seq,
@@ -1760,11 +1826,14 @@ bool K2K8BaseFabric::pair_ag16(
     }
 
     /* Full 16-Node K_2 □ K_8 2-Hop PAIR_AG16 */
+    const bool registered = layout_.reduce_plane_bytes &&
+        out_bytes == slab_base_ + layout_.sp_gather_offset();
+    if (registered && !layout_.can_gather_sp(shard_bytes)) return false;
     const bool hw_rdma = transport_is_hardware_rdma();
     const size_t raw_max_pair_chunk =
         std::min(layout_.tx_per_slot_bytes, layout_.rx_per_peer_bytes) / 2u;
     // Above 32 KiB per shard, stripe each pair across both switch rails
-    // and finish one XOR partner at a time, including the last hardware tile.
+    // and group the same XOR partners on both ends of every hardware tile.
     constexpr size_t tile_limit = S16ClusterTopology::kXorPacingThresholdBytes / 16u;
     const bool hw_bulk = hw_rdma && shard_bytes > tile_limit;
     const size_t max_pair_chunk = hw_bulk
@@ -1796,7 +1865,24 @@ bool K2K8BaseFabric::pair_ag16(
         // The credit release also fences the newly staged pair.
         if (!defer_or_release_rx_slot_credit(slot, dp, S16HcaRole::kDirectRail0, wseq)) return false;
 
+        constexpr auto rail_a = S16HcaRole::kSwitchRail0;
+        constexpr auto rail_b = S16HcaRole::kSwitchRail1;
         const auto post_pair = [&](uint32_t peer) {
+            if (registered) {
+                // Two rank-major destination slices, usually non-contiguous.
+                // Only the local and direct-partner slices need CPU copies.
+                // Each remote GPU has already consumed the previous gather
+                // before it contributed to the intervening RS16.
+                const auto send = [&](uint32_t src, S16HcaRole rail, size_t offset) {
+                    const size_t dst = layout_.sp_gather_offset() + src * shard_bytes + done;
+                    return transport_post_write_with_flag(peer, rail, tx + offset, dst, chunk,
+                        peer_rx_flag_slab_offset(slot, my_rank_, rail), wseq, true, nullptr);
+                };
+                if (!send(my_rank_, rail_a, 0u) || !send(dp, rail_b, chunk)) return false;
+                dual_rail_ops_.fetch_add(1ULL, std::memory_order_relaxed);
+                note_outbound_peer_flag_post(peer, wseq);
+                return true;
+            }
             if (chunk_bulk) {
                 return post_one_to_one_striped(slot, wseq, peer, true, tx, remote, pair_bytes);
             }
@@ -1807,14 +1893,22 @@ bool K2K8BaseFabric::pair_ag16(
             note_outbound_peer_flag_post(peer, wseq);
             return true;
         };
+        const bool bulk_copy = !registered && hw_rdma && chunk >= 65536u;
         const auto consume_pair = [&](uint32_t peer) {
             const auto rail = topo_.select_switch_multi_peer_hca(peer, my_rank_);
+            if (registered) {
+                if (!wait_for_peer_rx_flag(slot, peer, rail_a, wseq) ||
+                    !wait_for_peer_rx_flag(slot, peer, rail_b, wseq)) return false;
+                note_peer_wire_seq(peer, wseq);
+                return defer_or_release_rx_slot_credit(slot, peer, rail, wseq);
+            }
             if (chunk_bulk) {
                 if (!wait_one_to_one_striped(slot, wseq, peer, true, pair_bytes)) return false;
             } else {
                 if (!wait_for_peer_rx_flag(slot, peer, rail, wseq)) return false;
                 note_peer_wire_seq(peer, wseq);
             }
+            if (bulk_copy) return true; // Keep the RX credit until the pool joins.
             const uint8_t* rx = slab_base_ + layout_.rx_peer_offset(slot, peer);
             const uint32_t peer_dp = topo_.cross_island_direct_partner_rank(peer);
             std::memcpy(out_bytes + static_cast<size_t>(peer) * shard_bytes + done, rx, chunk);
@@ -1825,8 +1919,27 @@ bool K2K8BaseFabric::pair_ag16(
             std::memcpy(out_bytes + static_cast<size_t>(dp) * shard_bytes + done,
                         slab_base_ + tx + chunk, chunk);
         };
-        if (!exchange_k8(topo_, my_rank_, chunk_bulk, xor_7phase_ops_, post_pair, consume_pair, copy_partner)) {
+        if (!exchange_k8(topo_, my_rank_, chunk_bulk, xor_7phase_ops_, post_pair, consume_pair, copy_partner,
+                         hw_bulk ? switch_wave(pair_bytes) : 1u)) {
             return false;
+        }
+        if (bulk_copy) {
+            // Keep the seven receive waits on the transport thread. Copy
+            // disjoint byte ranges from all 14 shards after the final flag.
+            reduction_pool_.run(chunk, [&](size_t begin, size_t end) {
+                for (uint32_t phase = 1; phase <= S16ClusterTopology::kK8XorPhases; ++phase) {
+                    const auto peer = topo_.k8_xor_phase_peer_rank(my_rank_, phase);
+                    const auto mate = topo_.cross_island_direct_partner_rank(peer);
+                    const auto* rx = slab_base_ + layout_.rx_peer_offset(slot, peer) + begin;
+                    std::memcpy(out_bytes + peer * shard_bytes + done + begin, rx, end - begin);
+                    std::memcpy(out_bytes + mate * shard_bytes + done + begin, rx + chunk, end - begin);
+                }
+            });
+            for (uint32_t phase = 1; phase <= S16ClusterTopology::kK8XorPhases; ++phase) {
+                const auto peer = topo_.k8_xor_phase_peer_rank(my_rank_, phase);
+                const auto rail = topo_.select_switch_multi_peer_hca(peer, my_rank_);
+                if (!defer_or_release_rx_slot_credit(slot, peer, rail, wseq)) return false;
+            }
         }
         done += chunk;
     }
@@ -1873,7 +1986,10 @@ bool K2K8BaseFabric::rs16_bf16(
      * and in Hop 2 (Direct DAC), each direct partner exchanges 3 FP32 canonical subtrees (`3 * chunk * 4B`). */
     const size_t max_chunk_by_tx = layout_.tx_per_slot_bytes / (16u * sizeof(bf16_t));
     const size_t max_chunk_by_rx = layout_.rx_per_peer_bytes / (3u * sizeof(float));
-    const size_t max_chunk       = std::min(max_chunk_by_tx, max_chunk_by_rx);
+    const size_t max_chunk = std::min({max_chunk_by_tx, max_chunk_by_rx,
+                                       size_t(4194304u) / (16u * sizeof(bf16_t))});
+    const bool registered = total_elems <= layout_.reduce_plane_bytes / sizeof(bf16_t) &&
+        reinterpret_cast<const uint8_t*>(local_full_in) == slab_base_ + layout_.reduce_tx_offset;
     if (max_chunk == 0u) return false;
 
     const uint8_t  my_grp = topo_.entry(my_rank_).island_group;
@@ -1888,52 +2004,71 @@ bool K2K8BaseFabric::rs16_bf16(
         const size_t two_shard_bf16_bytes = 2u * chunk * sizeof(bf16_t);
         const bool use_xor = two_shard_bf16_bytes > S16ClusterTopology::kXorPacingThresholdBytes / 8u;
 
-        // Hop 1. Each destination owns a disjoint pair of slices in one TX slot.
+        // Bulk phases 1..6 use one ordered QP per peer. Consecutive peers
+        // occupy disjoint HCAs. Stripe the unpaired phase 7 and small tiles.
+        const auto paired = [&](uint32_t peer) {
+            return use_xor && peer != topo_.k8_xor_phase_peer_rank(my_rank_, S16ClusterTopology::kK8XorPhases);
+        };
         const uint64_t wseq1 = next_wire_seq(wire_op_seq_);
         if (!reserve_collective_tx_slot(wseq1)) return false;
         const uint32_t slot1 = GpuDirectRingControl::slot_index_for_seq(wseq1);
         const size_t tx1 = layout_.tx_slot_offset(slot1);
         const size_t remote = layout_.rx_peer_offset(slot1, my_rank_);
-        if (use_xor) xor_7phase_ops_.fetch_add(1ULL, std::memory_order_relaxed);
-        for (uint32_t phase = 1u; phase <= S16ClusterTopology::kK8XorPhases; ++phase) {
-            const uint32_t peer = topo_.k8_xor_phase_peer_rank(my_rank_, phase);
-            const uint8_t pos = topo_.entry(peer).island_pos;
-            const size_t tx = tx1 + pos * two_shard_bf16_bytes;
-            const size_t off_a = static_cast<size_t>(topo_.rank_at(0u, pos)) * shard_elems + done;
-            const size_t off_b = static_cast<size_t>(topo_.rank_at(1u, pos)) * shard_elems + done;
-            std::memcpy(slab_base_ + tx, local_full_in + off_a, chunk * sizeof(bf16_t));
-            std::memcpy(slab_base_ + tx + chunk * sizeof(bf16_t), local_full_in + off_b,
-                        chunk * sizeof(bf16_t));
-            s16_host_osh_barrier();
-            if (use_xor) {
-                if (!post_one_to_one_striped(slot1, wseq1, peer, true, tx, remote, two_shard_bf16_bytes)) {
-                    return false;
+        const size_t bytes = chunk * sizeof(bf16_t);
+        const auto source = [&](uint32_t rank) { return rank * shard_elems + done; };
+        if (!registered) {
+            const auto stage = [&](size_t begin, size_t end) {
+                for (uint32_t rank = 0; rank < 16u; ++rank) {
+                    if (rank == rA || rank == rB) continue;
+                    std::memcpy(slab_base_ + tx1 + rank * bytes + begin * sizeof(bf16_t),
+                                local_full_in + source(rank) + begin, (end - begin) * sizeof(bf16_t));
                 }
-            } else {
-                const S16HcaRole rail = topo_.select_switch_multi_peer_hca(my_rank_, peer);
-                if (!transport_post_write_with_flag(
-                        peer, rail, tx, remote, two_shard_bf16_bytes,
-                        peer_rx_flag_slab_offset(slot1, my_rank_, rail), wseq1, true, nullptr)) return false;
-                note_outbound_peer_flag_post(peer, wseq1);
-            }
+            };
+            if (chunk >= 16384u) reduction_pool_.run(chunk, stage);
+            else stage(0u, chunk);
         }
-
-        std::array<const bf16_t*, 8> chunks_a{}, chunks_b{};
-        chunks_a[my_pos] = local_full_in + static_cast<size_t>(rA) * shard_elems + done;
-        chunks_b[my_pos] = local_full_in + static_cast<size_t>(rB) * shard_elems + done;
-        for (uint32_t phase = 1u; phase <= S16ClusterTopology::kK8XorPhases; ++phase) {
-            const uint32_t peer = topo_.k8_xor_phase_peer_rank(my_rank_, phase);
-            if (use_xor) {
-                if (!wait_one_to_one_striped(slot1, wseq1, peer, true, two_shard_bf16_bytes)) return false;
+        s16_host_osh_barrier();
+        constexpr auto rail_a = S16HcaRole::kSwitchRail0;
+        constexpr auto rail_b = S16HcaRole::kSwitchRail1;
+        const auto post_pair = [&](uint32_t peer) {
+            const uint8_t pos = topo_.entry(peer).island_pos;
+            const auto send = [&](uint32_t rank, S16HcaRole rail, size_t offset, uint64_t flag) {
+                const size_t tx = registered ? layout_.reduce_tx_offset + source(rank) * sizeof(bf16_t)
+                                             : tx1 + rank * bytes;
+                return transport_post_write_with_flag(peer, rail, tx, remote + offset, bytes,
+                    peer_rx_flag_slab_offset(slot1, my_rank_, rail), flag, true, nullptr);
+            };
+            if (paired(peer)) {
+                const auto rail = topo_.select_switch_multi_peer_hca(my_rank_, peer);
+                // The two noncontiguous slices share a completion cell.
+                // Only the second write may publish this tile's sequence.
+                if (!send(topo_.rank_at(0u, pos), rail, 0u, wseq1 - 1u) ||
+                    !send(topo_.rank_at(1u, pos), rail, bytes, wseq1)) return false;
             } else {
-                const S16HcaRole rail = topo_.select_switch_multi_peer_hca(peer, my_rank_);
-                if (!wait_for_peer_rx_flag(slot1, peer, rail, wseq1)) return false;
-                note_peer_wire_seq(peer, wseq1);
+                if (!send(topo_.rank_at(0u, pos), rail_a, 0u, wseq1) ||
+                    !send(topo_.rank_at(1u, pos), rail_b, bytes, wseq1)) return false;
+                dual_rail_ops_.fetch_add(1ULL, std::memory_order_relaxed);
             }
+            note_outbound_peer_flag_post(peer, wseq1);
+            return true;
+        };
+        std::array<const bf16_t*, 8> chunks_a{}, chunks_b{};
+        chunks_a[my_pos] = local_full_in + source(rA);
+        chunks_b[my_pos] = local_full_in + source(rB);
+        const auto receive_pair = [&](uint32_t peer) {
+            if (paired(peer)) {
+                const auto rail = topo_.select_switch_multi_peer_hca(peer, my_rank_);
+                if (!wait_for_peer_rx_flag(slot1, peer, rail, wseq1)) return false;
+            } else if (!wait_for_peer_rx_flag(slot1, peer, rail_a, wseq1) ||
+                       !wait_for_peer_rx_flag(slot1, peer, rail_b, wseq1)) return false;
+            note_peer_wire_seq(peer, wseq1);
             const uint8_t pos = topo_.entry(peer).island_pos;
             chunks_a[pos] = reinterpret_cast<const bf16_t*>(slab_base_ + layout_.rx_peer_offset(slot1, peer));
             chunks_b[pos] = chunks_a[pos] + chunk;
-        }
+            return true;
+        };
+        if (!exchange_k8(topo_, my_rank_, use_xor, xor_7phase_ops_, post_pair, receive_pair,
+                         [] {}, switch_wave(two_shard_bf16_bytes))) return false;
 
         // Hop 2. Produce the partner's subtrees directly in TX. Compute our
         // own in the unused self RX stripe while the direct exchange runs.
@@ -1942,29 +2077,41 @@ bool K2K8BaseFabric::rs16_bf16(
         if (!reserve_collective_tx_slot(wseq2)) return false;
         const uint32_t slot2 = GpuDirectRingControl::slot_index_for_seq(wseq2);
         const size_t tx2 = layout_.tx_slot_offset(slot2);
-        compute_island_subtrees(my_grp, my_grp == 0u ? chunks_b : chunks_a,
-                                reinterpret_cast<float*>(slab_base_ + tx2), chunk);
+        reduction_pool_.run(chunk, [&](size_t begin, size_t end) {
+            compute_island_subtrees(my_grp, my_grp == 0u ? chunks_b : chunks_a,
+                                    reinterpret_cast<float*>(slab_base_ + tx2), chunk, begin, end);
+        });
         s16_host_osh_barrier();
         if (!post_one_to_one_striped(
                 slot2, wseq2, dp, false, tx2, layout_.rx_peer_offset(slot2, my_rank_), direct_bytes)) {
             return false;
         }
         float* local = reinterpret_cast<float*>(slab_base_ + layout_.rx_peer_offset(slot2, my_rank_));
-        compute_island_subtrees(my_grp, my_grp == 0u ? chunks_a : chunks_b, local, chunk);
-        // Both sets of RX views have now been fully consumed.
+        reduction_pool_.run(chunk, [&](size_t begin, size_t end) {
+            compute_island_subtrees(my_grp, my_grp == 0u ? chunks_a : chunks_b, local, chunk, begin, end);
+        });
+        // A later switch wave proves progress for earlier tiles. On the
+        // final tile all ranks ACK explicitly, including staged senders:
+        // the peer may be using a GPU plane that is reused on return.
+        const bool last = done + chunk == shard_elems;
         for (uint32_t phase = 1u; phase <= S16ClusterTopology::kK8XorPhases; ++phase) {
             const uint32_t peer = topo_.k8_xor_phase_peer_rank(my_rank_, phase);
             const S16HcaRole rail = topo_.select_switch_multi_peer_hca(peer, my_rank_);
-            if (!defer_or_release_rx_slot_credit(slot1, peer, rail, wseq1)) return false;
+            if (last) {
+                if (!release_rx_slot_credit(slot1, peer, rail, wseq1)) return false;
+            } else if (!defer_or_release_rx_slot_credit(slot1, peer, rail, wseq1)) return false;
         }
         if (!wait_one_to_one_striped(slot2, wseq2, dp, false, direct_bytes)) return false;
         const float* other = reinterpret_cast<const float*>(slab_base_ + layout_.rx_peer_offset(slot2, dp));
         const float* a = my_grp == 0u ? local : other;
         const float* b = my_grp == 0u ? other : local;
-        combine_canonical_island_subtrees(a, b, out_local_shard + done, chunk);
+        reduction_pool_.run(chunk, [&](size_t begin, size_t end) {
+            combine_canonical_island_subtrees(a, b, out_local_shard + done, chunk, begin, end);
+        });
         if (!defer_or_release_rx_slot_credit(slot2, dp, S16HcaRole::kDirectRail0, wseq2)) {
             return false;
         }
+        if (registered && last && !wait_for_local_tx_slot(slot1)) return false;
         done += chunk;
     }
     return true;
@@ -1996,10 +2143,16 @@ bool K2K8BaseFabric::allreduce_16(const In* input, Out* output, size_t n) {
     const uint8_t pos = topo_.entry(my_rank_).island_pos;
     constexpr uint32_t phases = S16ClusterTopology::kK8XorPhases;
     const auto peer_at = [&](uint32_t phase) { return topo_.k8_xor_phase_peer_rank(my_rank_, phase); };
+    // Even and odd XOR partners use separate HCAs on both switch hops.
+    // Phase seven has no partner, so it can occupy both rails alone.
+    const auto stripe = [&](uint32_t peer, bool bulk) {
+        return peer == dp || (bulk && peer == peer_at(phases));
+    };
 
-    const auto post = [&](Ar16Hop hop, uint32_t peer, size_t tx, size_t bytes, bool bulk) {
-        const size_t remote = layout_.rx_peer_offset(hop.slot, my_rank_);
-        if (peer == dp || bulk) {
+    const auto post = [&](Ar16Hop hop, uint32_t peer, size_t tx, size_t bytes, bool bulk,
+                          size_t remote_override = 0u) {
+        const size_t remote = remote_override ? remote_override : layout_.rx_peer_offset(hop.slot, my_rank_);
+        if (stripe(peer, bulk)) {
             return post_one_to_one_striped(hop.slot, hop.seq, peer, peer != dp, tx, remote, bytes);
         }
         const auto rail = topo_.select_switch_multi_peer_hca(my_rank_, peer);
@@ -2009,7 +2162,7 @@ bool K2K8BaseFabric::allreduce_16(const In* input, Out* output, size_t n) {
         return true;
     };
     const auto wait = [&](Ar16Hop hop, uint32_t peer, size_t bytes, bool bulk) {
-        if (peer == dp || bulk) {
+        if (stripe(peer, bulk)) {
             return wait_one_to_one_striped(hop.slot, hop.seq, peer, peer != dp, bytes);
         }
         const auto rail = topo_.select_switch_multi_peer_hca(peer, my_rank_);
@@ -2068,21 +2221,33 @@ bool K2K8BaseFabric::allreduce_16(const In* input, Out* output, size_t n) {
         return true;
     }
 
+    // When all ranks bind the dedicated GPU planes, every AG receipt
+    // proves that peer has finished reading our corresponding RS input.
+    // Conversely its next AG cannot start until we submit our next RS.
+    // This excludes both a late TX read and an early RX overwrite, even
+    // for multiple chunks. Keep flags, credits and AG source slots intact.
+    const bool registered = std::is_same_v<In, bf16_t> && std::is_same_v<Out, bf16_t> &&
+        n <= layout_.reduce_plane_bytes / sizeof(In) &&
+        reinterpret_cast<const uint8_t*>(input) == slab_base_ + layout_.reduce_tx_offset &&
+        reinterpret_cast<uint8_t*>(output) == slab_base_ + layout_.reduce_rx_offset;
+
     // SWITCH_RS8 -> DIRECT_AR2 -> SWITCH_AG8. All outgoing shards must
     // coexist in one TX slot, and each direct message has three FP32 planes.
     static_assert(kGpuDirectRingSlots >= 3u);
     const size_t direct_capacity = std::min(layout_.tx_per_slot_bytes, layout_.rx_per_peer_bytes);
     size_t max_pass = std::min(layout_.tx_per_slot_bytes / sizeof(In),
                                8u * (direct_capacity / (3u * sizeof(float))));
-    // Above wave_bytes, each XOR phase sends at most 512 KiB to one peer
-    // (256 KiB per rail). Keep the parallel-wave threshold independent.
+    // Limit the largest single-rail phase to 512 KiB.
     constexpr size_t hw_tile_max = 4194304u / sizeof(In);
     if (hw_rdma) max_pass = std::min(max_pass, hw_tile_max);
     if (max_pass == 0u) return false;
     for (size_t base = 0u; base < n; ) {
         const size_t count = std::min(n - base, max_pass);
         const bool pass_bulk = count * sizeof(In) > wave_bytes;
-        const bool parallel_copy = count * sizeof(In) >= 524288u;
+        // Use the maximum shard on every rank, including uneven tails.
+        const size_t max_shard = ((count + 7u) / 8u) * std::max(sizeof(In), sizeof(Out));
+        const uint32_t wave = switch_wave(max_shard);
+        const bool parallel_copy = !registered && count * sizeof(In) >= 524288u;
         const In* src = input + base;
         Out* dst = output + base;
         size_t off = 0u, len = 0u;
@@ -2092,7 +2257,8 @@ bool K2K8BaseFabric::allreduce_16(const In* input, Out* output, size_t n) {
         // post. Each worker copies only its intersection with those runs.
         const Ar16Hop rs(next_wire_seq(wire_op_seq_));
         if (!reserve_collective_tx_slot(rs.seq)) return false;
-        const size_t rs_tx = layout_.tx_slot_offset(rs.slot);
+        const size_t rs_tx = registered ? layout_.reduce_tx_offset + base * sizeof(In) :
+                                          layout_.tx_slot_offset(rs.slot);
         const auto stage = [&](size_t begin, size_t end) {
             const size_t head_end = std::min(end, off);
             const size_t tail_begin = std::max(begin, off + len);
@@ -2105,8 +2271,10 @@ bool K2K8BaseFabric::allreduce_16(const In* input, Out* output, size_t n) {
                             (end - tail_begin) * sizeof(In));
             }
         };
-        if (parallel_copy) reduction_pool_.run(count, stage);
-        else stage(0u, count);
+        if (!registered) {
+            if (parallel_copy) reduction_pool_.run(count, stage);
+            else stage(0u, count);
+        }
         s16_host_osh_barrier();
         const auto post_slice = [&](uint32_t peer) {
             size_t p_off = 0u, p_len = 0u;
@@ -2124,7 +2292,7 @@ bool K2K8BaseFabric::allreduce_16(const In* input, Out* output, size_t n) {
             chunks[topo_.entry(peer).island_pos] = rx;
             return true;
         };
-        if (!exchange_k8(topo_, my_rank_, pass_bulk, xor_7phase_ops_, post_slice, receive_slice, [] {})) {
+        if (!exchange_k8(topo_, my_rank_, pass_bulk, xor_7phase_ops_, post_slice, receive_slice, [] {}, wave)) {
             return false;
         }
 
@@ -2170,7 +2338,8 @@ bool K2K8BaseFabric::allreduce_16(const In* input, Out* output, size_t n) {
 
         // AG8. The TX shard stays immutable across all seven phases.
         const auto post_shard = [&](uint32_t peer) {
-            return post(ag, peer, ag_tx, len * sizeof(Out), pass_bulk);
+            const size_t remote = registered ? layout_.reduce_rx_offset + (base + off) * sizeof(Out) : 0u;
+            return post(ag, peer, ag_tx, len * sizeof(Out), pass_bulk, remote);
         };
         std::array<const Out*, 8> shards{};
         shards[pos] = shard;
@@ -2179,6 +2348,7 @@ bool K2K8BaseFabric::allreduce_16(const In* input, Out* output, size_t n) {
             const uint8_t peer_pos = topo_.entry(peer).island_pos;
             partition_8way_chunk(count, peer_pos, p_off, p_len);
             if (!wait(ag, peer, p_len * sizeof(Out), pass_bulk)) return false;
+            if (registered) return release(ag, peer);
             const auto* rx = reinterpret_cast<const Out*>(slab_base_ + layout_.rx_peer_offset(ag.slot, peer));
             if (parallel_copy) {
                 shards[peer_pos] = rx;
@@ -2191,7 +2361,7 @@ bool K2K8BaseFabric::allreduce_16(const In* input, Out* output, size_t n) {
             // All input reads are complete, including for in-place compaction.
             if (!parallel_copy && len) std::memcpy(dst + off, shard, len * sizeof(Out));
         };
-        if (!exchange_k8(topo_, my_rank_, pass_bulk, xor_7phase_ops_, post_shard, consume_shard, copy_local)) {
+        if (!exchange_k8(topo_, my_rank_, pass_bulk, xor_7phase_ops_, post_shard, consume_shard, copy_local, wave)) {
             return false;
         }
         if (parallel_copy) {
@@ -2937,6 +3107,63 @@ bool K2K8BaseFabric::owner_cache_gather_queries(
     return true;
 }
 
+// Pipelined SWITCH_BCAST8. One predecessor and one successor per island
+// position. Relay from a TX slot, never from an RX slot returned to a peer.
+// Each link carries the compact packet once, including its byte count.
+bool K2K8BaseFabric::owner_cache_broadcast(
+    uint64_t seq, uint32_t mla_ordinal, void* packet, size_t capacity)
+{
+    (void)seq;
+    if (!base_ready_.load(std::memory_order_acquire) || check_fault_latched() ||
+        !packet || capacity < sizeof(uint32_t) || capacity > UINT32_MAX ||
+        (world_size_ != 16u && world_size_ != 1u)) return false;
+    note_data_plane_collective_sync();
+    auto* data = static_cast<uint8_t*>(packet);
+    uint32_t bytes = 0u;
+    if (world_size_ == 1u) {
+        std::memcpy(&bytes, data, sizeof(bytes));
+        return bytes >= sizeof(bytes) && bytes <= capacity;
+    }
+    if (!flush_expiring_rx_credits(0ULL, true)) return false;
+    const auto& me = topo_.entry(my_rank_);
+    const uint32_t prev = topo_.rank_at(me.island_group, (me.island_pos + 7u) & 7u);
+    const uint32_t next = topo_.rank_at(me.island_group, (me.island_pos + 1u) & 7u);
+    const uint32_t owner = topo_.owner_cache_rank_for_caller(my_rank_, mla_ordinal);
+    const auto ack = topo_.select_switch_multi_peer_hca(prev, my_rank_);
+    const size_t tile = std::min({layout_.tx_per_slot_bytes, layout_.rx_per_peer_bytes, size_t{262144}});
+    if (tile < sizeof(bytes)) return false;
+
+    // Reserve equal sequence ranges even if DSA selects different numbers
+    // of distinct rows on the two islands. Only used slots have readers.
+    size_t done = 0;
+    for (size_t off = 0; off < capacity; off += off ? tile : sizeof(bytes)) {
+        const uint64_t wire = next_wire_seq(wire_op_seq_);
+        if (off && done >= bytes) continue;
+        const size_t chunk = off ? std::min(tile, bytes - done) : sizeof(bytes);
+        const auto slot = GpuDirectRingControl::slot_index_for_seq(wire);
+        const auto tx = layout_.tx_slot_offset(slot);
+        if (next != owner && !wait_for_local_tx_slot(slot)) return false;
+        if (my_rank_ != owner) {
+            if (!wait_one_to_one_striped(slot, wire, prev, true, chunk)) return false;
+            const auto* rx = slab_base_ + layout_.rx_peer_offset(slot, prev);
+            if (next != owner) std::memcpy(slab_base_ + tx, rx, chunk);
+            std::memcpy(data + done, rx, chunk);
+            if (!release_rx_slot_credit(slot, prev, ack, wire)) return false;
+        } else {
+            std::memcpy(slab_base_ + tx, data + done, chunk);
+            s16_host_osh_barrier();
+        }
+        if (next != owner && !post_one_to_one_striped(
+                slot, wire, next, true, tx, layout_.rx_peer_offset(slot, my_rank_), chunk)) return false;
+        if (!off) {
+            std::memcpy(&bytes, data, sizeof(bytes));
+            if (bytes < sizeof(bytes) || bytes > capacity) return false;
+        }
+        done += chunk;
+    }
+    return true;
+}
+
 bool K2K8BaseFabric::owner_cache_scatter_outputs(
     uint64_t seq,
     uint32_t mla_ordinal,
@@ -2986,17 +3213,21 @@ bool K2K8BaseFabric::owner_cache_scatter_outputs(
             if (!wait_for_local_tx_slot(slot)) return false;
             const size_t tx_base = layout_.tx_slot_offset(slot);
             uint8_t* stage = slab_base_ + tx_base;
+            // A single slice fits the common verify shapes. Avoid waking
+            // four sleeping reduction workers on each owner for that copy.
             if (chunk == slice_bytes) {
-                // Two contiguous runs skip the owner's unsent slice.
                 const size_t head = my_pos * chunk;
                 const size_t tail = (7u - my_pos) * chunk;
                 if (head) std::memcpy(stage, owner_src, head);
                 if (tail) std::memcpy(stage + head + chunk, owner_src + head + chunk, tail);
             } else {
-                for (uint8_t step = 1u; step < 8u; ++step) {
-                    const uint8_t dst_pos = (my_pos + step) & 7u;
-                    std::memcpy(stage + dst_pos * chunk, owner_src + dst_pos * slice_bytes + done, chunk);
-                }
+                reduction_pool_.run(chunk, [&](size_t begin, size_t end) {
+                    for (uint8_t step = 1u; step < 8u; ++step) {
+                        const uint8_t dst_pos = (my_pos + step) & 7u;
+                        std::memcpy(stage + dst_pos * chunk + begin,
+                                    owner_src + dst_pos * slice_bytes + done + begin, end - begin);
+                    }
+                });
             }
             if (!publish_owner_cache_tx(wseq, c)) return false;
 

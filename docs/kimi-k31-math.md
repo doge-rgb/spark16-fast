@@ -78,6 +78,8 @@ Dimensions: $H = 7168$, $N_h = 96$ heads (`6` local heads/GPU at `TP = 16`), $D 
    $$O^{(c)} = s_{\text{kda}}(\hat{Q} \odot 2^\Gamma)(S^{(c)})^\top + A_{qk} V_{\text{new}}, \qquad S^{(c+1)} = S^{(c)} \odot (\mathbf{1}_{128}(2^{\Gamma_{63,:}})^\top) + V_{\text{new}}^\top(\hat{K} \odot 2^{\mathbf{1}_{64}\Gamma_{63,:}^\top - \Gamma})$$
    Followed by gated head norm $\tilde{o}_{t, h} = \text{RMSNorm}_{128}(o_{t, h}; w_{\text{onorm}}) \odot \sigma(g_{\text{out}, t, h})$ and $y_{\text{attn}, t} = \tilde{o}_t W_o^\top$.
 
+   The optimized single-slot kernel applies these equations four times per page with a local prefix sum for each 16-token block. It prepares the triangular solves in parallel and passes the updated state from one block to the next. The products use three TF32 Tensor Core operations per FP32 product tile. Each input splits into a rounded high part and a rounded residual. The products include high × high and both cross terms. The low × low term is omitted. State and accumulators stay in FP32. Compare readout and checkpoints with a tolerance against the register scan. Packed slots and unaligned checkpoints use the register scan directly.
+
 ---
 
 ## 5. 24-Layer Strict-NoPE Sparse-MLA + DSA Indexer
@@ -113,6 +115,28 @@ Dimensions: $H = 7168$, $N_h = 96$ heads (`6` local heads/GPU at `TP = 16`), $D 
    - Scales pre-swizzle into `512 B` `SfAtom32x4` tiles (`offset = (lane32 * 16) + (r_grp4 * 4) + k4`) and compress losslessly via `HybridScaleMode` (`1-bit` when exponent span $\le 1$, `2-bit` when span $\le 3$) and 32-bit `InlineW2ScaleDesc`.
 
 ---
+
+### MoE tile selection on GB10
+
+The production W2 kernel uses 256 threads. Four warps each handle eight output
+columns and a second set of four handles the other half of K. Both paths add
+the halves in FP32 and round each weighted expert contribution once to BF16.
+
+For `M >= 64` with queued, full-K weights, the GPU chooses between a 32-row
+tile and the 64-row `ldmatrix` tile. It compares the local CSR pair count with
+`16 × active_experts` on each replay. At or above that threshold the wide tile
+can reuse the weights across more rows. Sparse batches use the smaller tile.
+The two launch pairs read the same CSR and only the selected pair consumes
+the work counters. This keeps the decision on the GPU.
+
+Set `S16_MOE_TILE_POLICY=auto` (default), `narrow` or `wide` in each rank's
+environment before startup to compare paths. The override applies only to
+eligible shapes. Run `build/test_direct_gpu_parity --moe-only` or
+`build/test_cuda_sm121_gpu_parity --moe-only` to check both EP layouts.
+The EP8/TP2 sweep reports 24 timed calls per policy with identical CSR and
+work queues. Each call covers counter reset, W13, W2 and combine. CUDA
+events measure GPU time. Direct events time the interval between completed
+submissions on the host.
 
 ## 7. XTML Wire Grammar (`tiktoken.model`, `163,840` Vocab) & `MoonViT3d`
 

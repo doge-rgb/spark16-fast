@@ -2,6 +2,7 @@
 #define S16_FRONT_HTTP_SERVER_HPP_
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -91,6 +92,25 @@ struct HttpRequest {
     std::string header(std::string_view lower_name) const;
 };
 
+namespace detail {
+
+// Anchor both idle deadlines at the first ready submission, including time
+// spent in engine_submit. Only the quiet interval slides with new arrivals.
+inline std::chrono::steady_clock::time_point idle_prefill_deadline(
+    std::chrono::steady_clock::time_point first_ready,
+    std::chrono::steady_clock::time_point last_arrival,
+    size_t batch_size, bool still_parsing)
+{
+    using namespace std::chrono_literals;
+    const auto cutoff = first_ready + 22ms;
+    if (still_parsing) return cutoff;
+    if (batch_size == 1 && last_arrival <= first_ready) return first_ready + 2ms;
+    const auto quiet = last_arrival + 2500us;
+    return quiet < cutoff ? quiet : cutoff;
+}
+
+} // namespace detail
+
 class HttpServer {
 public:
     HttpServer(
@@ -115,7 +135,10 @@ public:
     ResponseStore& response_store() noexcept { return response_store_; }
 
 private:
+    struct ParsingConnection;
+
     struct DriverSubmission {
+        std::chrono::steady_clock::time_point ready_at{};
         uint64_t                     request_id = 0ULL;
         std::vector<int32_t>         token_ids{};
         std::vector<PreparedImage>   prepared_images{};
@@ -140,22 +163,25 @@ private:
 
     void driver_thread_main();
     void accept_thread_main();
+    void begin_parsing();
     void http_worker_main();
     void handle_client_connection(int client_fd);
-    bool dispatch_http_request(int client_fd, const HttpRequest& req, bool& inout_keep_alive);
+    bool dispatch_http_request(int client_fd, const HttpRequest& req, bool& inout_keep_alive,
+                               ParsingConnection& parsing);
 
     /* Endpoint handlers */
     bool handle_get_health(int client_fd, bool keep_alive);
     bool handle_get_models(int client_fd, bool keep_alive);
     bool handle_get_metrics(int client_fd, const HttpRequest& req, bool keep_alive);
-    bool handle_post_chat_completions(int client_fd, const HttpRequest& req, bool& keep_alive);
-    bool handle_post_responses(int client_fd, const HttpRequest& req, bool& keep_alive);
+    bool handle_post_chat_completions(int client_fd, const HttpRequest& req, bool& keep_alive, ParsingConnection& parsing);
+    bool handle_post_responses(int client_fd, const HttpRequest& req, bool& keep_alive, ParsingConnection& parsing);
     bool handle_get_or_delete_response(int client_fd, const HttpRequest& req, bool keep_alive);
-    bool handle_post_anthropic_messages(int client_fd, const HttpRequest& req, bool& keep_alive);
+    bool handle_post_anthropic_messages(int client_fd, const HttpRequest& req, bool& keep_alive, ParsingConnection& parsing);
     bool handle_post_anthropic_count_tokens(int client_fd, const HttpRequest& req, bool keep_alive);
 
     /* Submits encoded prompt to Engine Driver Thread and registers PaceHub stream */
     s16_status_t submit_to_driver(
+        ParsingConnection& preparing,
         uint64_t req_id,
         XtmlEncodedPrompt&& encoded,
         const s16_submit_opts_t& opts,
@@ -184,6 +210,9 @@ private:
     /* Engine Driver queue */
     mutable std::mutex                             driver_mu_;
     std::condition_variable                        driver_cv_;
+    size_t                                        in_flight_parsing_connections_ = 0u;
+    std::chrono::steady_clock::time_point          last_arrival_{};
+    uint64_t                                      prefill_waits_total_ = 0u;
     std::deque<std::unique_ptr<DriverSubmission>>  driver_queue_;
     std::thread                                    driver_thread_;
 

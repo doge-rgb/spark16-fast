@@ -294,7 +294,7 @@ s16_status_t init_single_rank_instance(
     if (eng->init_cfg.max_tree_nodes > s16::kMaxWireTreeNodes) {
         eng->init_cfg.max_tree_nodes = s16::kMaxWireTreeNodes;
     }
-    if (eng->init_cfg.prefill_chunk_tokens == 0u) eng->init_cfg.prefill_chunk_tokens = 2048u;
+    if (eng->init_cfg.prefill_chunk_tokens == 0u) eng->init_cfg.prefill_chunk_tokens = 4800u;
     if (shared_hub_ptr != nullptr) {
         eng->init_cfg.external_fabric_hub = shared_hub_ptr;
     }
@@ -323,6 +323,10 @@ s16_status_t init_single_rank_instance(
     if (eng->init_cfg.kv_pool_tokens == 0u) {
         eng->init_cfg.kv_pool_tokens = std::min<uint32_t>(eng->init_cfg.max_model_len, 4096u);
     }
+
+    if ((eng->init_cfg.init_flags & S16_INIT_FLAG_REQUIRE_EP16) &&
+        (eng->init_cfg.world_size != 16u || eng->init_cfg.ep_size != 16u ||
+         eng->init_cfg.moe_tp_size != 1u)) return S16_ERR_INVALID_ARG;
 
     /* Auto-adopt pre-sharded SafeTensors directory topology (e.g. `part16`: EP=8 x MoE-TP=2)
      * BEFORE weight loading and cluster StartupAgreement verification! */
@@ -372,6 +376,16 @@ s16_status_t init_single_rank_instance(
             ? s16::gpu_engine::query_gpu_backend_vtable()
             : nullptr;
 
+    // Bind and authenticate the source layout first. The GPU runner converts
+    // the expert planes only after rank agreement and fabric initialization.
+    const bool reshard = (eng->init_cfg.init_flags & S16_INIT_FLAG_REQUIRE_EP16) &&
+                         eng->init_cfg.ep_size != 16u;
+    if (reshard && (!gpu_vt || !gpu_vt->create_runner_and_load_weights ||
+                    !gpu_vt->bind_fabric_and_alloc_state || eng->record_probes ||
+                    eng->init_cfg.ep_size != 8u || eng->init_cfg.moe_tp_size != 2u)) {
+        return S16_ERR_INVALID_ARG;
+    }
+
     if (gpu_vt && gpu_vt->create_runner_and_load_weights && gpu_vt->bind_fabric_and_alloc_state) {
         /* 100% Native sm_121a GPU Execution Path (0 CPU weight duplicate, 0 mmap, full 24 MiB L2!) */
         s16::gpu_engine::GpuRunnerHandle* gpu_runner = nullptr;
@@ -394,10 +408,15 @@ s16_status_t init_single_rank_instance(
             eng->init_cfg.max_slots, eng->init_cfg.kv_pool_tokens);
 
         const s16_status_t bst = gpu_vt->bind_fabric_and_alloc_state(
-            gpu_runner, eng->topo, eng->fabric.get(), eng->coherent_slab, eng->slab_layout, nullptr);
+            gpu_runner, eng->topo, eng->fabric.get(), eng->coherent_slab, eng->slab_layout,
+            eng->init_cfg.prefill_chunk_tokens, nullptr);
         if (bst != S16_OK) {
             s16::engine::cluster_shutdown(eng.get());
             return bst;
+        }
+        if (reshard) {
+            eng->init_cfg.ep_size = 16u;
+            eng->init_cfg.moe_tp_size = 1u;
         }
     } else {
         if (cfg->pack_path && cfg->pack_path[0] != '\0') {
@@ -598,6 +617,13 @@ s16_status_t s16_engine_info(const s16_engine_t* engine, s16_engine_info_t* out_
     if (engine->model_cfg.has_dspark)       caps |= S16_CAP_DSPARK_TREE;
     if (engine->model_cfg.has_vision)       caps |= S16_CAP_MOONVIT3D;
 
+    if (s16::gpu_engine::lookup_engine_gpu_runner(engine)) {
+#ifdef S16_DIRECT
+        caps |= S16_CAP_GPU_DIRECT;
+#else
+        caps |= S16_CAP_GPU_CUDA;
+#endif
+    }
     out_info->capabilities       = caps;
     out_info->startup_digest     = engine->startup_digest;
     out_info->pack_digest        = engine->weights.pack_digest;
@@ -687,7 +713,7 @@ s16_status_t s16_engine_parity_probe(s16_engine_t* engine, s16_parity_probe_t* i
      * (except when querying `token_pos == -2` pre-commit verify-stage in-flight leaf state!) */
     if (!engine->is_worker &&
         !(kind == S16_PROBE_KDA_SSM_STATE && inout_probe->token_pos == -2)) {
-        (void)s16::engine::cluster_flush_pending_truncates(engine);
+        if (!s16::engine::cluster_flush_pending_truncates(engine)) return S16_ERR_RDMA_FAULT;
     }
 
     std::vector<float> gpu_ssm_buf;

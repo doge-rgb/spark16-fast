@@ -393,14 +393,16 @@ __global__ void s16_dspark_ring_store_kernel(
     const uint32_t slot = draft ? ring.window + meta.local_row : pos % ring.window;
     const uint32_t col = blockIdx.y * ring.head_dim;
     const size_t src = static_cast<size_t>(row) * row_stride + col;
-    const float2 pair = dspark_rotate_pair(k_raw + src, k_norm, ring, pos);
+    const size_t layer_col = static_cast<size_t>(blockIdx.z) * 2u * ring.kv_heads * ring.head_dim;
+    k_norm += blockIdx.z * ring.head_dim;
+    const float2 pair = dspark_rotate_pair(k_raw + layer_col + src, k_norm, ring, pos);
     if (lane >= half) return;
     const uint32_t width = ring.head_dim * ring.kv_heads;
-    bf16_t* dst = ring.kv + meta.slot * ring.slot_stride + static_cast<size_t>(slot) * 2u * width + col + lane;
+    bf16_t* dst = ring.kv + blockIdx.z * ring.layer_stride + meta.slot * ring.slot_stride + static_cast<size_t>(slot) * 2u * width + col + lane;
     dst[0] = bf16_t::from_float(pair.x);
     dst[half] = bf16_t::from_float(pair.y);
-    dst[width] = v_raw[src + lane];
-    dst[width + half] = v_raw[src + lane + half];
+    dst[width] = v_raw[layer_col + src + lane];
+    dst[width + half] = v_raw[layer_col + src + lane + half];
 }
 
 __global__ void s16_dspark_ring_attention_kernel(
@@ -476,7 +478,10 @@ cudaError_t launch_dspark_ring_store(
     if (!rows) return cudaSuccess;
     if (!ring.kv || !ring.window || !ring.kv_heads || !ring.head_dim || ring.head_dim > 64u ||
         (ring.head_dim & 1u) || (ring.rows ? !ring.slot_stride : rows > (draft ? S16_DSPARK_BLOCK_SIZE : ring.window))) return cudaErrorInvalidValue;
-    const dim3 grid((rows + 3u) / 4u, ring.kv_heads);
+    if (!ring.layers || ring.layers > S16_DSPARK_NUM_LAYERS) return cudaErrorInvalidValue;
+    if (ring.layers > 1u && (draft || !ring.layer_stride ||
+        row_stride < 2u * ring.layers * ring.kv_heads * ring.head_dim)) return cudaErrorInvalidValue;
+    const dim3 grid((rows + 3u) / 4u, ring.kv_heads, ring.layers);
     S16_LAUNCH_KERNEL(
         s16_dspark_ring_store_kernel, grid, 128u, 0u, stream,
         k_raw, v_raw, k_norm, ring, first_pos, rows, row_stride, draft);

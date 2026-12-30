@@ -54,6 +54,25 @@ struct KdaCommit {
     uint32_t path_mask;
 };
 
+// A commit owns exactly one slot. All accepted nodes are topologically
+// ordered. Physical pages stay pinned until this grid has consumed the tree.
+struct TreeCommit {
+    KdaCommit kda;
+    uint32_t base_pos, new_len, pending_offset;
+};
+
+struct TreeCommitBatch {
+    const TreeCommit* items;
+    const uint32_t* pages;
+    uint32_t* seq_lens;
+    MlaFp8TokenEntry* mla;
+    DsaIndexKTokenEntry* dsa;
+    const bf16_t* taps;
+    bf16_t* pending;
+    uint32_t count, page_stride, max_pages, owned, mla_layers;
+    uint32_t tap_stride, local_width, col_offset;
+};
+
 // One contiguous span of packed verify rows per active slot. The slot indexes
 // the persistent state pool independently of the span's position in the batch.
 struct KdaVerifySpan {
@@ -613,7 +632,7 @@ cudaError_t launch_attn_res_init_l0(
     uint32_t max_blocks,
     float eps,
     bool enable_pdl,
-    cudaStream_t stream);
+    cudaStream_t stream, uint32_t first = 0u, uint32_t count = UINT32_MAX);
 
 cudaError_t launch_attn_res_fused_aggregate(
     const bf16_t* d_prev_sublayer_out,
@@ -635,7 +654,8 @@ cudaError_t launch_attn_res_fused_aggregate(
     float eps,
     bool enable_pdl,
     cudaStream_t stream,
-    bf16_t* d_out_prefix = nullptr); /* optional residual snapshot for DSpark */
+    bf16_t* d_out_prefix = nullptr, /* optional residual snapshot for DSpark */
+    const PrefillSpan* tails = nullptr, uint32_t span_count = 0u, uint32_t row_base = 0u);
 
 /* 4.2 kernels/s16_kda_sm121.cu */
 cudaError_t launch_kda_fused_conv_silu_l2_gate(
@@ -700,7 +720,8 @@ cudaError_t launch_kda_delta_log_commit(
     uint32_t local_heads,
     uint32_t head_dim,
     cudaStream_t stream,
-    float* d_probe_state = nullptr);  /* optional [L, H_local, D, D], leaves state unchanged */
+    float* d_probe_state = nullptr,  /* optional [L, H_local, D, D], leaves state unchanged */
+    TreeCommitBatch batch = {});
 
 cudaError_t launch_kda_linear_prefill(
     const float* d_q_hat,
@@ -713,7 +734,18 @@ cudaError_t launch_kda_linear_prefill(
     uint32_t num_tokens,
     uint32_t local_heads,
     uint32_t head_dim,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const PrefillSpan* d_spans = nullptr,
+    uint32_t num_spans = 1u,
+    float* d_snap_ssm = nullptr,
+    uint32_t layers = 0u);
+
+// D=128, one contiguous slot, 64-token pages. Checkpoints must fall
+// on 16-token boundaries. Scratch and state must be disjoint.
+cudaError_t launch_kda_chunk64_sm121(
+    const float* q, const float* k, const float* v, const float* g, const float* beta,
+    float* ssm, float* output, uint32_t rows, uint32_t heads, cudaStream_t stream,
+    float* scratch, size_t scratch_bytes, const PrefillSpan* span, float* snaps, uint32_t layers);
 
 cudaError_t launch_kda_chunk_wy_prefill(
     const float* d_q_hat,
@@ -746,7 +778,7 @@ cudaError_t launch_kda_fused_rmsnorm_gated(
 struct DsaPagedBatch {
     const WireRowMeta* rows;
     const uint32_t* long_lengths;
-    const uint32_t* slot_seq_lens;
+    const uint32_t* slot_seq_lens; // null for contiguous prefill, where all ancestors are consecutive
     uint32_t pages_per_slot;
     uint32_t row_offset;
 };
@@ -814,6 +846,21 @@ cudaError_t launch_owner_sparse_mla(
     uint32_t index_topk,
     cudaStream_t stream);
 
+// K3.1 owner wire format, eight ways of six heads. Only the input and final
+// output use BF16. Split numerators and the merge stay in FP32.
+cudaError_t launch_owner_sparse_mla_bf16(
+    const bf16_t* queries, const MlaFp8TokenEntry* pool, const int32_t* indices,
+    bf16_t* output, uint32_t rows, uint32_t topk, cudaStream_t stream);
+
+// Packet holds a 16-byte header, rows * 2048 uint16_t indices and at most
+// capacity unique KV entries. Packing scratch needs slots + capacity + 1 words.
+cudaError_t launch_mla_pack_packet(
+    const MlaFp8TokenEntry* pool, const int32_t* indices, uint32_t rows,
+    uint32_t slots, uint32_t capacity, uint32_t* scratch, uint8_t* packet, cudaStream_t stream);
+cudaError_t launch_mla_local_prefill(
+    const bf16_t* queries, const uint8_t* packet, int32_t* indices,
+    MlaFp8TokenEntry* pool, bf16_t* output, uint32_t rows, cudaStream_t stream);
+
 cudaError_t launch_sparse_mla_strict_nope_decode(
     const bf16_t* d_q_nope_pe_bf16,   /* [T_q, H_local, 192] */
     const bf16_t* d_kv_a_raw_bf16,    /* [T_q, 576] (nullptr if KV already written) */
@@ -838,10 +885,15 @@ cudaError_t launch_sparse_mla_strict_nope_decode(
     cudaStream_t stream);
 
 /* 4.4 kernels/s16_latent_moe_mxfp4_sm121.cu */
-/* A dedicated handle lives exactly as long as its stream. Unregistered
- * streams continue to use the built-in Tensor Core kernels. */
-bool register_blas_stream(cudaStream_t stream);
-void unregister_blas_stream(cudaStream_t stream) noexcept;
+// Sequence parallel prefill selects only the owned rows, then indexes all
+// gathered (expert id, weight) pairs for the local TP/EP group.
+cudaError_t launch_moe_router_select(
+    const float* logits, const float* bias, uint16_t* ids, float* weights,
+    uint32_t rows, uint32_t experts, uint32_t k, float scale, cudaStream_t stream);
+cudaError_t launch_moe_router_index(
+    const uint16_t* ids, const float* weights, int32_t* offsets, int32_t* expert_rows,
+    int32_t* kslots, float* rweights, uint16_t* active, uint32_t* count,
+    uint32_t rows, uint32_t k, uint32_t first, uint32_t local, cudaStream_t stream);
 
 cudaError_t launch_moe_router_topk16_lpt_csr(
     const bf16_t* d_h_in,
@@ -883,6 +935,11 @@ cudaError_t launch_moe_router_topk16_from_logits_lpt_csr(
     float routed_scaling_factor,
     cudaStream_t stream);
 
+// Forced policies are for same-input qualification with identical work
+// queues. The wide policy still requires the production full-K layout.
+enum class MoeTilePolicy : uint8_t { Auto, Narrow, Wide };
+inline constexpr uint32_t kMoeWideMinRowsPerExpert = 33u;
+
 /* Supply either or both partial outputs, separate from pair scratch.
  * Reduce the partials across ranks before routed_expert_norm. */
 cudaError_t launch_moe_lpt144_mxfp8_mxfp4_grouped(
@@ -913,7 +970,11 @@ cudaError_t launch_moe_lpt144_mxfp8_mxfp4_grouped(
     uint32_t latent_dim,
     uint32_t moe_inter_local,
     cudaStream_t stream,
-    bf16_t* d_out_latent_partial_bf16 = nullptr); /* [M, 3584] */
+    bf16_t* d_out_latent_partial_bf16 = nullptr, /* [M, 3584] */
+    const uint16_t* d_topk_ids = nullptr,        /* [M, top_k] sorted global IDs */
+    uint32_t local_begin = 0u,
+    uint32_t local_count = 0u,
+    MoeTilePolicy tile_policy = MoeTilePolicy::Auto);
 
 /* Strictly AFTER cross-GPU 3584-D latent reduction! */
 cudaError_t launch_moe_post_combine_rmsnorm3584(
@@ -941,6 +1002,25 @@ cudaError_t launch_dense_gemm_bf16_or_mxfp8_wormhole(
     uint32_t* d_wave_cta_counters,    /* [2] wave arrival counters */
     uint64_t wormhole_seq,
     cudaStream_t stream);
+
+// Contiguous output-column ranges, passed in the launch parameter buffer.
+// A and W are both BF16 when the scale planes are null, otherwise both
+// are MXFP8 with the padded row-major strides defined below.
+struct FusedSplitOutDesc {
+    void*    dst[6]{};
+    uint32_t cols[6]{};
+    uint32_t col_offs[6]{};
+    uint8_t  dst_is_f32[6]{};
+    uint32_t num_outs = 0u;
+    uint32_t total_cols = 0u;
+    // Optional [M, total_cols] FP32 sum before splitting and rounding.
+    // The caller orders the producer before this GEMM on the same queue.
+    const float* add_f32 = nullptr;
+};
+
+cudaError_t launch_dense_split_sm121(
+    const void* a, const ue8m0_t* a_sc, const void* w, const ue8m0_t* w_sc,
+    FusedSplitOutDesc out, uint32_t M, uint32_t K, cudaStream_t stream);
 
 /* Dense MXFP8. K is a multiple of 32. Weight and scale rows have independent
  * byte strides K and round_up(K / 32, 4), so any N-row slice can be passed
@@ -1027,7 +1107,7 @@ struct DsparkRow {
 };
 
 struct DsparkRingView {
-    bf16_t* kv; // [window + block_size, 2, kv_heads, head_dim]
+    bf16_t* kv; // [window + draft_capacity, 2, kv_heads, head_dim]
     uint32_t window;
     uint32_t kv_heads;
     uint32_t head_dim;
@@ -1035,6 +1115,9 @@ struct DsparkRingView {
     float eps;
     const DsparkRow* rows = nullptr;
     size_t slot_stride = 0u; // BF16 elements between slots
+    // Nonzero only for a concatenated committed-row KV projection.
+    size_t layer_stride = 0u;
+    uint32_t layers = 1u;
 };
 
 cudaError_t launch_dspark_ring_store(

@@ -499,7 +499,7 @@ void test_k2k8_topology_and_rdma_schedules() {
 void test_cluster_thermal_pacing() {
     using namespace s16;
     const auto t_cool = ThermalPaceState::compute(74.0f, 68.0f, 2u, false);
-    S16_CHECK(t_cool.pace_sleep_us == 0u && t_cool.chunk_max_tokens == 4096u);
+    S16_CHECK(t_cool.pace_sleep_us == 0u && t_cool.chunk_max_tokens == 8192u);
     const auto t_warn = ThermalPaceState::compute(80.0f, 74.0f, 9u, false);
     S16_CHECK(t_warn.pace_sleep_us > 10000u && t_warn.in_cooldown_hold == 0u);
     const auto t_hold = ThermalPaceState::compute(81.6f, 77.0f, 9u, false);
@@ -717,6 +717,31 @@ void test_owner_cache_delta_log_kda_and_radix() {
     S16_CHECK(radix.evict_lru_leaves(2u) == 2u);
     S16_CHECK(kv_pool.used_pages() == 0u);
     S16_CHECK(kda_snaps.used_snapshots() == 0u);
+
+    // Partial siblings of the same full-page edge must match only the
+    // bytes they own. Include a terminal on page zero and an exact-length
+    // query which must fall back one checkpoint to emit logits.
+    const uint32_t shared[] = {kv_pool.alloc_page(), kv_pool.alloc_page()};
+    for (uint32_t len : {17u, 64u, 71u, 92u, 128u}) {
+        const auto id = kda_snaps.alloc_snapshot();
+        std::vector<int32_t> exact(prompt.begin(), prompt.begin() + len);
+        S16_CHECK(radix.insert_exact_checkpoint(7u, exact.data(), len, shared, id));
+        S16_CHECK(kda_snaps.release(id));
+    }
+    S16_CHECK(kv_pool.ref_count(shared[0]) == 3u && kv_pool.ref_count(shared[1]) == 4u);
+    for (uint32_t pid : shared) S16_CHECK(kv_pool.release_page(pid));
+    auto lookup = [&](uint32_t n) { return radix.match_longest_valid_prefix(7u, prompt.data(), n); };
+    S16_CHECK(!lookup(17u).matched_tokens && lookup(18u).matched_tokens == 17u);
+    S16_CHECK(lookup(71u).matched_tokens == 64u && lookup(72u).matched_tokens == 71u);
+    S16_CHECK(lookup(92u).matched_tokens == 71u && lookup(128u).matched_tokens == 92u);
+    S16_CHECK(lookup(129u).matched_tokens == 128u);
+    prompt[91] ^= 1;
+    const auto partial = lookup(140u);
+    S16_CHECK(partial.matched_tokens == 71u && partial.mla_page_ids.size() == 2u &&
+              partial.mla_page_ids.back() == shared[1] && partial.kda_snapshot_id == 2u);
+    S16_CHECK(!radix.match_longest_valid_prefix(8u, prompt.data(), 140u).matched_tokens);
+    S16_CHECK(radix.evict_lru_leaves(16u) == 5u);
+    S16_CHECK(!kv_pool.used_pages() && !kda_snaps.used_snapshots());
 }
 
 } // namespace

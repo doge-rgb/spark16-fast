@@ -125,6 +125,56 @@ inline void update_top2(Top2Pair& t, int32_t id, float val) noexcept {
  * Online Baker Parameterized Suffix Automaton (`SkeletonSamIndex`)
  * ============================================================================ */
 
+uint32_t PromptLookup4Gram::propose_suffix(
+    const int32_t* context, size_t len, uint32_t max_draft,
+    int32_t* tokens, float* confidence) const noexcept
+{
+    if (!context || !tokens || !confidence || !max_draft || len < 3u) return 0u;
+    const int32_t* tail = context + len;
+    size_t best = 0u, score = 0u;
+    int32_t replace = -1, with = -1;
+    for (size_t j = 0; j < std::size(kOrders) && len >= kOrders[j]; ++j) {
+        for (size_t hit : suffixes_[j][suffix_bucket(tail, kOrders[j])]) {
+            if (hit < kOrders[j] || hit >= history_.size()) continue;
+            const size_t limit = std::min<size_t>({hit, len, 24u});
+            size_t exact = 0u;
+            while (exact < limit && history_[hit - 1u - exact] == context[len - 1u - exact]) ++exact;
+            if (exact < kOrders[j]) continue; // verify even after a hash collision
+            size_t rank = exact;
+            int32_t from = -1, to = -1;
+            if (exact + 4u <= limit) {
+                const int32_t src = history_[hit - 1u - exact], dst = context[len - 1u - exact];
+                size_t k = exact + 1u;
+                while (k < limit && history_[hit - 1u - k] == context[len - 1u - k]) ++k;
+                if (k >= exact + 4u && src >= 128 && src < S16_TOK_BOS &&
+                    dst >= 128 && dst < S16_TOK_BOS) {
+                    rank = k - 3u;
+                    from = src;
+                    to = dst;
+                }
+            }
+            if (rank > score || (rank == score && hit > best)) {
+                score = rank;
+                best = hit;
+                replace = from;
+                with = to;
+            }
+        }
+    }
+    if (!best) return 0u;
+    const bool edited = replace >= 0;
+    const bool strong = !edited && score >= 6u;
+    float conf = edited ? 0.82f : (score >= 12u ? 0.97f : (strong ? 0.94f : 0.76f));
+    const size_t n = std::min<size_t>({max_draft, history_.size() - best, strong ? 31u : 8u});
+    for (size_t i = 0; i < n; ++i) {
+        const auto token = history_[best + i];
+        tokens[i] = edited && token == replace ? with : token;
+        confidence[i] = conf;
+        conf *= strong ? 0.97f : 0.86f;
+    }
+    return static_cast<uint32_t>(n);
+}
+
 void SkeletonSamIndex::reset() {
     states_.clear();
     SamState root{};
@@ -709,7 +759,8 @@ WireTreeCmd DSparkTreePlanner::assemble_speculative_tree(
     const bool has_dspark = !is_lexical(b0);
     const bool tagged_dspark = b0.source == Source::kDSpark;
     const bool adaptive = single && tagged_dspark;
-    const uint32_t cap = std::min(max_tree_nodes, adaptive ? 12u : (single ? 14u : kMaxWireTreeNodes));
+    const uint32_t cap = std::min(max_tree_nodes, kMaxWireTreeNodes);
+    const size_t neural_depth = (b0.chained ? 2u : 1u) * S16_DSPARK_BLOCK_SIZE;
 
     const auto confidence_at = [](const DraftCandidateBranch& br, size_t d) {
         return d < br.confidences.size() ? std::clamp(br.confidences[d], 0.05f, 1.0f) : 0.75f;
@@ -729,10 +780,14 @@ WireTreeCmd DSparkTreePlanner::assemble_speculative_tree(
     size_t reserved_depth = 0u;
     if (has_dspark) {
         const size_t limit = std::min<size_t>({cap - 1u, b0.tokens.size(), b0.probs.size()});
-        const size_t block = std::min<size_t>(S16_DSPARK_BLOCK_SIZE, limit);
+        const size_t block = std::min(neural_depth, limit);
         if (adaptive) {
             float b0_surv = 1.0f;
             for (size_t d = 0u; d < block; ++d) {
+                // Only a fully reserved first block reaches this boundary.
+                // Price the continuation conditional on reaching its anchor.
+                // The heap still compares forks by absolute path survival.
+                if (b0.chained && d == S16_DSPARK_BLOCK_SIZE) b0_surv = 1.0f;
                 const float q = std::clamp(b0.probs[d], 0.01f, 1.0f);
                 b0_surv *= primary_step_survival(b0, d, q, confidence_at(b0, d));
                 if (!(d < 3u ? q >= 0.05f : q >= 0.18f && b0_surv >= 0.24f)) break;
@@ -745,27 +800,29 @@ WireTreeCmd DSparkTreePlanner::assemble_speculative_tree(
         } else {
             while (reserved_depth < block && b0.probs[reserved_depth] >= 0.03f) ++reserved_depth;
         }
-        if (reserved_depth == S16_DSPARK_BLOCK_SIZE) {
-            const size_t extended_limit = std::min<size_t>({10u, cap - (adaptive ? 1u : 2u), limit});
+        if (reserved_depth == neural_depth) {
+            const size_t extended_limit = std::min<size_t>(cap - (adaptive ? 1u : 2u), limit);
             while (reserved_depth < extended_limit && b0.probs[reserved_depth] >= 0.55f) ++reserved_depth;
         }
     }
 
-    // In a batch retain the long SAM burst reservation in spare rows only.
-    // At C=1 exact repeats compete directly with the Markov forks.
+    // Reserve the strongest literal continuation even for a single
+    // stream. Shared DSpark edges only consume their wire row once.
     size_t repeat_branch = candidates.size(), repeat_depth = 0u;
-    for (size_t i = 0u; !single && i < candidates.size(); ++i) {
+    for (size_t i = 0u; i < candidates.size(); ++i) {
         const auto& b = candidates[i];
         if (!is_lexical(b) || b.source == Source::kStructuralSam ||
             b.confidences.empty() || b.confidences.front() < 0.93f) continue;
-        const size_t limit = std::min<size_t>({10u, cap - 1u, b.tokens.size(),
+        const size_t limit = std::min<size_t>({cap - 1u, b.tokens.size(),
                                                b.probs.size(), b.confidences.size()});
         size_t depth = 0u;
         while (depth < limit && b.probs[depth] >= 0.28f && b.confidences[depth] >= 0.30f) ++depth;
-        if (depth >= 5u) {
+        size_t shared = 0u;
+        while (shared < std::min(depth, reserved_depth) && b.tokens[shared] == b0.tokens[shared]) ++shared;
+        const size_t usable = std::min<size_t>(cap - 1u - reserved_depth + shared, depth);
+        if (depth >= 5u && usable > repeat_depth) {
             repeat_branch = i;
-            repeat_depth = std::min<size_t>(cap - 1u - reserved_depth, depth);
-            break;
+            repeat_depth = usable;
         }
     }
 
@@ -883,12 +940,14 @@ WireTreeCmd DSparkTreePlanner::assemble_speculative_tree(
         if (!top.reserved) {
             // A leaf copy beyond the reserved prefix can fill an unused
             // bucket row, but must never displace a qualifying fork.
-            const bool leaf_copy = has_dspark && top.branch_idx == 0u && top.step_idx >= S16_DSPARK_BLOCK_SIZE;
+            const bool leaf_copy = has_dspark && top.branch_idx == 0u && top.step_idx >= neural_depth;
             if (filling) {
                 if (top.draft_prob < 0.03f) continue;
             } else if (adaptive) {
-                const bool admit = has_sibling ? top.draft_prob >= 0.14f && top.survival >= 0.20f
-                                               : top.survival >= 0.22f;
+                const float hurdle = is_lexical(candidates[top.branch_idx])
+                    ? (has_sibling ? 0.20f : 0.22f)
+                    : cost_model.admission_survival_hurdle(cmd.num_nodes, active_slots);
+                const bool admit = (!has_sibling || top.draft_prob >= 0.14f) && top.survival >= hurdle;
                 if (!admit || leaf_copy) {
                     if (top.draft_prob >= 0.03f) fallback.push(top);
                     continue;

@@ -985,18 +985,20 @@ bool ensure_slot_pages_for_pos_ex(
     auto& pt = store.slot_page_tables[slot];
     while (pt.size() < needed_blocks) {
         uint32_t pid = store.kv_vmm.alloc_page();
-        if (pid == kInvalidPageId) {
-            store.radix_cache.evict_lru_leaves(8u);
+        while (pid == kInvalidPageId && store.radix_cache.evict_lru_leaves(1u))
             pid = store.kv_vmm.alloc_page();
-            if (pid == kInvalidPageId) return false;
-        }
+        if (pid == kInvalidPageId) return false;
         pt.push_back(pid);
     }
 
     const uint32_t last_blk = max_pos / kKvPageTokens;
     bool copied = false;
     const uint32_t old_pid = pt[last_blk];
-    const uint32_t writable_pid = store.kv_vmm.ensure_writable_cow(old_pid, copied);
+    uint32_t writable_pid = store.kv_vmm.ensure_writable_cow(old_pid, copied);
+    // A full and several partial checkpoints can all hold the same page.
+    // Evict until we can allocate or until the slot owns it exclusively.
+    while (writable_pid == kInvalidPageId && store.radix_cache.evict_lru_leaves(1u))
+        writable_pid = store.kv_vmm.ensure_writable_cow(old_pid, copied);
     if (writable_pid == kInvalidPageId) return false;
     if (copied) {
         out_cow_src_pid = static_cast<int32_t>(old_pid);
@@ -1114,11 +1116,9 @@ void DistributedKvKdaStore::commit_tree_truncation(
 uint32_t DistributedKvKdaStore::capture_kda_snapshot(uint32_t slot, bool compress_bf16) {
     if (slot >= slot_kda_ssm.size()) return kInvalidKdaSnapshotId;
     uint32_t sid = kda_snap_pool.alloc_snapshot();
-    if (sid == kInvalidKdaSnapshotId) {
-        radix_cache.evict_lru_leaves(4u);
+    while (sid == kInvalidKdaSnapshotId && radix_cache.evict_lru_leaves(1u))
         sid = kda_snap_pool.alloc_snapshot();
-        if (sid == kInvalidKdaSnapshotId) return kInvalidKdaSnapshotId;
-    }
+    if (sid == kInvalidKdaSnapshotId) return kInvalidKdaSnapshotId;
     auto& dst = saved_kda_snapshots[sid];
     dst.compressed_bf16 = compress_bf16;
     dst.conv_bf16       = slot_kda_conv[slot];
@@ -1293,14 +1293,14 @@ bool execute_distributed_forward(
         }
     }
 
-    /* Group batch rows by request slot & determine whether this batch is a single-slot contiguous prefill
-     * (including 1-token prefill chunks such as prompt_len==1 or 129-tok warm Radix resume = 128 cached + 1!) */
-    const int32_t first_slot = rows[0].slot;
-    bool is_contiguous_prefill = (rows[0].parent_row < 0) && (is_prefill_step || num_rows > 1u);
-    for (uint32_t r = 1u; r < num_rows; ++r) {
-        if (rows[r].slot != first_slot || rows[r].parent_row >= 0 || rows[r].pos != rows[r - 1u].pos + 1) {
-            is_contiguous_prefill = false;
-            break;
+    // Prefill is linear within each slot. Tree verification can also
+    // contain a single row, so its mode cannot be inferred from row count.
+    const bool is_contiguous_prefill = is_prefill_step;
+    std::array<const PrefillSpan*, S16_MAX_SLOTS> spans{};
+    if (is_prefill_step) {
+        for (const auto& span : out_result.prefill_spans) {
+            if (span.slot >= spans.size()) return false;
+            spans[span.slot] = &span;
         }
     }
 
@@ -1557,12 +1557,29 @@ bool execute_distributed_forward(
                     state.slot_kda_ssm[sl].data() + static_cast<size_t>(ko) * H_loc * D_kda * D_kda;
 
                 if (is_contiguous_prefill) {
-                    cpu_ref::kda_chunkwise_wy_prefill_f32(
-                        q_hat.data(), k_hat.data(), v_conv.data(), g_log.data(), beta.data(),
-                        ssm_layer,
-                        kda_attn_out.data() + static_cast<size_t>(row_begin) * P_loc,
-                        sl_rows, H_loc, D_kda);
+                    // The model executes once. Save the recurrent state of
+                    // this layer at the requested page boundaries in transit.
+                    const auto* span = spans[sl];
+                    uint32_t start = 0u;
+                    for (uint32_t j = 0u; start < sl_rows; ++j) {
+                        const bool snap = span && j < 3u && span->snap_rows[j];
+                        const uint32_t stop = snap ? span->snap_rows[j] : sl_rows;
+                        if (stop <= start || stop > sl_rows) return false;
+                        const size_t off = static_cast<size_t>(start) * P_loc;
+                        cpu_ref::kda_chunkwise_wy_prefill_f32(
+                            q_hat.data() + off, k_hat.data() + off, v_conv.data() + off,
+                            g_log.data() + off, beta.data() + static_cast<size_t>(start) * H_loc,
+                            ssm_layer, kda_attn_out.data() + static_cast<size_t>(row_begin) * P_loc + off,
+                            stop - start, H_loc, D_kda);
+                        if (snap) {
+                            auto& dst = state.saved_kda_snapshots[span->snap_ids[j]];
+                            const size_t stride = static_cast<size_t>(P_loc) * D_kda;
+                            std::copy_n(ssm_layer, stride, dst.ssm_f32.data() + ko * stride);
+                        }
+                        start = stop;
+                    }
 
+                    uint32_t checkpoint = 0u;
                     /* Commit trailing 3 raw tokens into slot's conv_state directly */
                     for (uint32_t step = 0u; step < sl_rows; ++step) {
                         for (uint32_t h = 0u; h < H_loc; ++h) {
@@ -1578,6 +1595,12 @@ bool execute_distributed_forward(
                                 std::memmove(hist, hist + D_kda, 2u * D_kda * sizeof(bf16_t));
                                 std::memcpy(hist + 2u * D_kda, srcs[ch], D_kda * sizeof(bf16_t));
                             }
+                        }
+                        if (span && checkpoint < 3u && span->snap_rows[checkpoint] == step + 1u) {
+                            auto& dst = state.saved_kda_snapshots[span->snap_ids[checkpoint++]];
+                            const size_t stride = 9u * P_loc;
+                            std::copy_n(state.slot_kda_conv[sl].data() + ko * stride, stride,
+                                        dst.conv_bf16.data() + ko * stride);
                         }
                     }
                     state.slot_seq_lens[sl] = static_cast<uint32_t>(rows[row_end - 1u].pos + 1);

@@ -14,7 +14,7 @@ namespace s16 {
  * 1. 64-Byte Fail-Closed Cluster StartupAgreement + Worst-Rank UMA Voter
  * ============================================================================ */
 
-inline constexpr uint16_t kStartupProtocolRev = 4u; // Compact per-node vocabulary masks
+inline constexpr uint16_t kStartupProtocolRev = 7u; // Token-count Radix PARK and DSpark proposal offsets
 
 enum StartupFlags : uint16_t {
     kStartupFlagOwnerCache8   = (1u << 0), /* 8-way intra-switch MLA OwnerCache */
@@ -29,7 +29,7 @@ enum StartupFlags : uint16_t {
 };
 
 struct StartupAgreement {
-    uint16_t protocol_rev;        /*  0..2  : kStartupProtocolRev (4) */
+    uint16_t protocol_rev;        /*  0..2  : kStartupProtocolRev */
     uint8_t  abi_version;         /*  2..3  : S16_ABI_VERSION (1) */
     uint8_t  world_size;          /*  3..4  : 1..64 (16 on Spark16) */
     uint8_t  ep_size;             /*  4..5  : 8 or 16 */
@@ -140,7 +140,8 @@ enum class StepOpcode : uint16_t {
     CMD_VISION_BCAST        = 16, /* Broadcast encoded visual tokens */
     CMD_SET_GRAMMAR_MASK    = 17, /* Constrained JSON Schema state transition */
     CMD_THERMAL_PACE_SYNC   = 18, /* Cluster-max acpitz VRM thermal pacing state */
-    CMD_HEALTH_PING         = 19
+    CMD_HEALTH_PING         = 19,
+    CMD_FORWARD_PREFILL_BATCH = 20
 };
 
 enum StepCmdFlags : uint16_t {
@@ -174,9 +175,30 @@ struct WireRowMeta {
     int32_t slot;       /* 0 .. S16_MAX_SLOTS-1 (0..255) */
     int32_t pos;        /* 0 .. max_model_len-1 */
     int32_t token_id;   /* 0 .. vocab_size-1 */
-    int32_t parent_row; /* -1 for linear/root row, else batch row index of tree parent */
+    int32_t parent_row; /* -1 for slot root, else batch index of predecessor or tree parent */
 };
 static_assert(sizeof(WireRowMeta) == 16, "WireRowMeta must be 16 bytes");
+
+// Tokens follow each descriptor in input order. Snapshot offsets count
+// rows from the start of this slice. Zero terminates the ordered list.
+struct WirePrefillSlice {
+    uint64_t salt;
+    uint64_t seed;
+    uint32_t slot, start_pos, count;
+    uint32_t snap_rows[3];
+    float temperature, top_p;
+    int32_t top_k;
+    uint32_t reserved;
+};
+static_assert(sizeof(WirePrefillSlice) == 56);
+
+// Device spans reference the packed row array. Each rank allocates its own
+// snapshot IDs before launch, then publishes the completed states together.
+struct PrefillSpan {
+    uint32_t slot, first, count;
+    uint32_t snap_rows[3], snap_ids[3];
+};
+static_assert(sizeof(PrefillSpan) == 36);
 
 // CMD_DRAFT_DSPARK carries count descriptors in active-slot order.
 // Each GPU owns its tap history. The CPU simulator sends one descriptor
@@ -186,8 +208,9 @@ struct WireDsparkDraft {
     int32_t anchor_pos;
     int32_t anchor_token;
     uint32_t depth;
+    uint32_t proposal_offset = 0u; // Prior rows in the uncommitted draft suffix.
 };
-static_assert(sizeof(WireDsparkDraft) == 16);
+static_assert(sizeof(WireDsparkDraft) == 20);
 
 inline constexpr uint32_t kMaxWireTreeNodes = 32u;
 
@@ -273,7 +296,9 @@ struct CoalescedTruncateItem {
 };
 static_assert(sizeof(CoalescedTruncateItem) == 24, "CoalescedTruncateItem must be 24 bytes");
 
-inline constexpr uint8_t kMaxPrefillBurstFrames = 8u;
+// A full Radix resume sends 4 MiB of token IDs plus slot metadata and
+// optional accepted paths. Keep the entire burst inside the 48-credit window.
+inline constexpr uint8_t kMaxPrefillBurstFrames = 16u;
 
 struct CompactPrefillBurstHeader {
     uint32_t magic;              /*  0..4  : kBurstCmdMagic ("S16B") */
@@ -308,7 +333,7 @@ struct ThermalPaceState {
     uint16_t gpc_clock_cap_mhz; /* 16..18 : 2200 MHz locked GPC cap */
     uint8_t  throttle_level;    /* 18..19 : ThermalThrottleLevel */
     uint8_t  in_cooldown_hold;  /* 19..20 : hysteresis latch until 2 C below the hold threshold */
-    uint32_t chunk_max_tokens;  /* 20..24 : dynamically scaled prefill chunk (512..4096) */
+    uint32_t chunk_max_tokens;  /* 20..24 : dynamically scaled prefill chunk (512..8192) */
 
     // A zero-initialized config uses the hardware guard. Callers may lower it.
     static constexpr float hold_threshold(float requested_c) noexcept {
@@ -358,7 +383,7 @@ struct ThermalPaceState {
         s.throttle_level   = static_cast<uint8_t>(ThermalThrottleLevel::kNominal);
         s.in_cooldown_hold = 0u;
         s.pace_sleep_us    = 0u;
-        s.chunk_max_tokens = 4096u;
+        s.chunk_max_tokens = 8192u;
         return s;
     }
 

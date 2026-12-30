@@ -79,13 +79,15 @@ struct GpuBackendVtable {
         std::string* out_err) = nullptr;
 
     /* Binds initialized `S16Fabric` + coherent `HOST_NUMA` slab and allocates GPU `OwnerCache`
-     * paged MLA/DSA KV pools, 69-layer FP32 KDA SSM/conv state, Delta-Log, & Radix snapshots. */
+     * paged MLA/DSA KV pools, 69-layer FP32 KDA SSM/conv state, Delta-Log, & Radix snapshots.
+     * Returns the prefill limit provisioned on every rank, bounded by the requested chunk. */
     s16_status_t (*bind_fabric_and_alloc_state)(
         GpuRunnerHandle* runner,
         const S16ClusterTopology& topo,
         S16Fabric* fabric,
         void* coherent_slab,
         const DirectSlabLayout& slab_layout,
+        uint32_t& prefill_chunk_tokens,
         std::string* out_err) = nullptr;
 
     void (*destroy_runner)(GpuRunnerHandle* runner) noexcept = nullptr;
@@ -107,15 +109,14 @@ struct GpuBackendVtable {
         uint32_t slot,
         uint32_t new_seq_len) = nullptr;
 
-    bool (*commit_tree_truncation)(
+    bool (*commit_tree_batch)(
         GpuRunnerHandle* runner,
-        const CoalescedTruncateItem& item,
-        const WireTreeCmd* tree_cmd,
-        const uint32_t* post_commit_page_table,
-        uint32_t num_pages) = nullptr;
+        const engine::PendingTruncateBundle* items,
+        uint32_t count) = nullptr;
 
     bool (*capture_kda_snapshot)(
         GpuRunnerHandle* runner,
+        uint64_t& inout_rdma_seq,
         uint32_t slot,
         uint32_t snap_id) = nullptr;
 
@@ -258,7 +259,7 @@ namespace s16::gpu_engine::rt {
 
 inline cudaError_t memcpy_h2d(void* dst_dev, const void* src_host, size_t nbytes) noexcept {
     if (nbytes == 0u) return cudaSuccess;
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(S16_DIRECT)
     return cudaMemcpy(dst_dev, src_host, nbytes, cudaMemcpyHostToDevice);
 #else
     std::memcpy(dst_dev, src_host, nbytes);
@@ -268,7 +269,7 @@ inline cudaError_t memcpy_h2d(void* dst_dev, const void* src_host, size_t nbytes
 
 inline cudaError_t memcpy_d2h(void* dst_host, const void* src_dev, size_t nbytes) noexcept {
     if (nbytes == 0u) return cudaSuccess;
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(S16_DIRECT)
     return cudaMemcpy(dst_host, src_dev, nbytes, cudaMemcpyDeviceToHost);
 #else
     std::memcpy(dst_host, src_dev, nbytes);
@@ -278,7 +279,7 @@ inline cudaError_t memcpy_d2h(void* dst_host, const void* src_dev, size_t nbytes
 
 inline cudaError_t memcpy_d2d(void* dst_dev, const void* src_dev, size_t nbytes) noexcept {
     if (nbytes == 0u) return cudaSuccess;
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(S16_DIRECT)
     return cudaMemcpy(dst_dev, src_dev, nbytes, cudaMemcpyDeviceToDevice);
 #else
     std::memcpy(dst_dev, src_dev, nbytes);
@@ -293,7 +294,7 @@ inline cudaError_t memcpy_h2d_async(
     cudaStream_t stream) noexcept
 {
     if (nbytes == 0u) return cudaSuccess;
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(S16_DIRECT)
     return cudaMemcpyAsync(dst_dev, src_host, nbytes, cudaMemcpyHostToDevice, stream);
 #else
     (void)stream;
@@ -309,7 +310,7 @@ inline cudaError_t memcpy_d2h_async(
     cudaStream_t stream) noexcept
 {
     if (nbytes == 0u) return cudaSuccess;
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(S16_DIRECT)
     return cudaMemcpyAsync(dst_host, src_dev, nbytes, cudaMemcpyDeviceToHost, stream);
 #else
     (void)stream;
@@ -325,7 +326,7 @@ inline cudaError_t memcpy_d2d_async(
     cudaStream_t stream) noexcept
 {
     if (nbytes == 0u) return cudaSuccess;
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(S16_DIRECT)
     return cudaMemcpyAsync(dst_dev, src_dev, nbytes, cudaMemcpyDeviceToDevice, stream);
 #else
     (void)stream;
@@ -335,7 +336,7 @@ inline cudaError_t memcpy_d2d_async(
 }
 
 inline cudaError_t stream_sync(cudaStream_t stream) noexcept {
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(S16_DIRECT)
     return cudaStreamSynchronize(stream);
 #else
     (void)stream;
@@ -344,7 +345,7 @@ inline cudaError_t stream_sync(cudaStream_t stream) noexcept {
 }
 
 inline cudaError_t device_sync() noexcept {
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(S16_DIRECT)
     return cudaDeviceSynchronize();
 #else
     return cudaSuccess;
@@ -398,7 +399,9 @@ public:
 
 private:
     int                                       device_ordinal_ = 0;
+#ifndef S16_DIRECT
     CUmemAllocationProp                       prop_{};
+#endif
     CUdeviceptr                               base_dptr_      = 0ULL;
     size_t                                    slab_bytes_     = kVmmGranularityBytes;
     size_t                                    reserved_bytes_ = 0u;

@@ -354,7 +354,8 @@ __global__ void s16_kda_linear_prefill_kernel(
     const float* __restrict__ q, const float* __restrict__ k,
     const float* __restrict__ v, const float* __restrict__ g,
     const float* __restrict__ beta, float* __restrict__ ssm,
-    float* __restrict__ output, uint32_t rows, uint32_t heads, uint32_t dim)
+    float* __restrict__ output, uint32_t rows, uint32_t heads, uint32_t dim,
+    const PrefillSpan* __restrict__ spans, float* __restrict__ snaps, uint32_t layers)
 {
     __shared__ KdaStep tile[kKdaTileSteps];
     __shared__ float results[kKdaTileSteps * kKdaValueRows];
@@ -364,15 +365,27 @@ __global__ void s16_kda_linear_prefill_kernel(
     const uint32_t warp = threadIdx.x >> 5u;
     const uint32_t value = blockIdx.x * kKdaValueRows + warp;
     const uint32_t lane = threadIdx.x & 31u;
-    const size_t base = (static_cast<size_t>(h) * dim + value) * dim;
+    const PrefillSpan* span = spans ? spans + blockIdx.z : nullptr;
+    const uint32_t start = span ? span->first : 0u;
+    const uint32_t count_all = span ? span->count : rows;
+    if (start >= rows || count_all > rows - start) return;
+    const size_t state_stride = static_cast<size_t>(heads) * dim * dim;
+    const size_t local = (static_cast<size_t>(h) * dim + value) * dim;
+    const size_t base = local + (span ? span->slot * state_stride : 0u);
     float state[4];
     #pragma unroll
     for (uint32_t i = 0; i < 4u; ++i) {
         const uint32_t d = lane + i * 32u;
         state[i] = value < dim && d < dim ? ssm[base + d] : 0.0f;
     }
-    for (uint32_t first = 0; first < rows; first += kKdaTileSteps) {
-        const uint32_t count = min(kKdaTileSteps, rows - first);
+    // Keep a live row in registers through checkpoint boundaries. A snapshot
+    // cuts just the inner scan tile, leaving all projection GEMMs batched.
+    uint32_t next = 0u;
+    for (uint32_t done = 0u; done < count_all; ) {
+        const uint32_t first = start + done;
+        const uint32_t snap = span && snaps && next < 3u ? span->snap_rows[next] : 0u;
+        const uint32_t end = snap > done ? min(count_all, snap) : count_all;
+        const uint32_t count = min(kKdaTileSteps, end - done);
         // Specialize complete tiles, keeping rsqrtf(dim) outside this
         // branch to match the runtime rounding used by verification.
         if (dim == S16_K31_KDA_HEAD_DIM && count == kKdaTileSteps) {
@@ -380,6 +393,15 @@ __global__ void s16_kda_linear_prefill_kernel(
                              kKdaTileSteps, heads, S16_K31_KDA_HEAD_DIM);
         } else {
             kda_prefill_tile(tile, results, state, q, k, v, g, beta, output, scale, first, count, heads, dim);
+        }
+        done += count;
+        if (done == snap) {
+            const size_t dst = span->snap_ids[next++] * state_stride * layers + local;
+            #pragma unroll
+            for (uint32_t i = 0; i < 4u; ++i) {
+                const uint32_t d = lane + i * 32u;
+                if (value < dim && d < dim) snaps[dst + d] = state[i];
+            }
         }
     }
     #pragma unroll
@@ -477,6 +499,50 @@ __global__ void s16_kda_delta_log_tree_verify_kernel(
  *    The optional probe output uses the same math without mutating the slot.
  * ============================================================================ */
 
+// The extra grid plane uses one block per KV layer and one per accepted
+// tap row. A KV block processes the path in order. Every word keeps the same
+// thread, so a later downward move cannot overwrite an unread source.
+__device__ __forceinline__ void commit_tree_aux(
+    TreeCommitBatch batch, const TreeCommit& item, uint32_t block)
+{
+    const uint32_t slot = item.kda.slot;
+    if (!block && !threadIdx.x) batch.seq_lens[slot] = item.new_len;
+    const uint32_t layers = batch.owned > batch.mla_layers ? batch.owned : batch.mla_layers;
+    const uint32_t* pages = batch.pages + static_cast<size_t>(slot) * batch.page_stride;
+    for (uint32_t mask = item.kda.path_mask, node = 0, accepted = 0; mask; mask >>= 1u, ++node) {
+        if (!(mask & 1u)) continue;
+        if (block >= layers) {
+            if (!batch.pending) return;
+            if (block == layers + accepted) {
+                const size_t src = static_cast<size_t>(item.kda.first + node) * batch.tap_stride + batch.col_offset;
+                const size_t dst = (static_cast<size_t>(slot) * kMaxWireTreeNodes +
+                                    item.pending_offset + accepted) * batch.local_width;
+                for (uint32_t i = threadIdx.x; i < batch.local_width; i += blockDim.x)
+                    batch.pending[dst + i] = batch.taps[src + i];
+                return;
+            }
+        } else if (node != accepted) {
+            const uint32_t a = item.base_pos + node, b = item.base_pos + accepted;
+            const size_t plane = static_cast<size_t>(block) * batch.max_pages * kKvPageTokens;
+            const size_t src = plane + pages[a / kKvPageTokens] * kKvPageTokens + a % kKvPageTokens;
+            const size_t dst = plane + pages[b / kKvPageTokens] * kKvPageTokens + b % kKvPageTokens;
+            if (block < batch.owned) {
+                const auto* from = reinterpret_cast<const uint32_t*>(batch.mla + src);
+                auto* to = reinterpret_cast<uint32_t*>(batch.mla + dst);
+                for (uint32_t w = threadIdx.x; w < sizeof(MlaFp8TokenEntry) / 4u; w += blockDim.x)
+                    to[w] = from[w];
+            }
+            if (block < batch.mla_layers) {
+                const auto* from = reinterpret_cast<const uint32_t*>(batch.dsa + src);
+                auto* to = reinterpret_cast<uint32_t*>(batch.dsa + dst);
+                for (uint32_t w = threadIdx.x; w < sizeof(DsaIndexKTokenEntry) / 4u; w += blockDim.x)
+                    to[w] = from[w];
+            }
+        }
+        ++accepted;
+    }
+}
+
 __global__ void s16_kda_delta_log_commit_kernel(
     float* __restrict__ committed_ssm,
     bf16_t* __restrict__ committed_conv,
@@ -490,10 +556,21 @@ __global__ void s16_kda_delta_log_commit_kernel(
     uint32_t pool_rows,
     uint32_t local_heads,
     uint32_t head_dim,
-    float* __restrict__ probe_state)
+    float* __restrict__ probe_state,
+    TreeCommitBatch batch,
+    uint32_t num_layers)
 {
     const uint32_t layer = blockIdx.y;
-    const uint32_t h = blockIdx.z;
+    const uint32_t h = blockIdx.z % local_heads;
+    if (batch.items) {
+        const auto& item = batch.items[blockIdx.z / local_heads];
+        if (layer >= num_layers) {
+            commit_tree_aux(batch, item, ((layer - num_layers) * local_heads + h) * gridDim.x + blockIdx.x);
+            return;
+        }
+        commit = item.kda;
+        if (!commit.path_mask) return;
+    }
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const size_t slot = static_cast<size_t>(layer) * max_slots + commit.slot;
@@ -549,6 +626,254 @@ __global__ void s16_kda_delta_log_commit_kernel(
  *   for 100% overflow-free numerical stability, 4x(16x16) block unit-lower-triangular
  *   WY inversion T_wy = (I + A)^(-1), and parallel inter-chunk state propagation!
  * ============================================================================ */
+
+// Four independent 16-token WY factors per 64-token page. The prepare
+// grid spans the full sequence. Only the register-resident state crossing
+// each factor is recurrent. Prefix and suffix decays stay in [0,1], even
+// for a long run of gates at their lower bound.
+struct KdaWyFactor {
+    float pk[16][128];
+    float pq[16][128];
+    float sk[128][16];
+    float solve[16][16];
+    float qk[16][16];
+    float decay[128];
+};
+
+__global__ void s16_kda_wy_prepare_kernel(
+    const float* __restrict__ q, const float* __restrict__ k,
+    const float* __restrict__ g, const float* __restrict__ beta,
+    KdaWyFactor* __restrict__ factors, uint32_t heads)
+{
+    __shared__ float prefix[16][128], key[16][128], query[16][128];
+    __shared__ float lower[16][16], inv[16][16];
+    __shared__ float b[16];
+    const uint32_t tid = threadIdx.x, h = blockIdx.y;
+    const uint32_t start = blockIdx.x * 16u;
+    const size_t base = (static_cast<size_t>(start) * heads + h) * 128u;
+    auto& dst = factors[blockIdx.x * heads + h];
+    if (tid < 16u) b[tid] = beta[(start + tid) * heads + h];
+    if (tid < 128u) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            sum += g[base + i * heads * 128u + tid];
+            prefix[i][tid] = sum;
+        }
+        dst.decay[tid] = expf(sum);
+    }
+    __syncthreads();
+    const uint32_t d = tid & 127u;
+    const float scale = rsqrtf(128.f);
+    #pragma unroll
+    for (uint32_t i = tid / 128u; i < 16u; i += 2u) {
+        const size_t off = base + i * heads * 128u + d;
+        const float p = expf(prefix[i][d]);
+        const float x = k[off], y = q[off] * scale;
+        key[i][d] = x;
+        query[i][d] = y;
+        dst.pk[i][d] = x * p;
+        dst.pq[i][d] = y * p;
+        dst.sk[d][i] = x * expf(prefix[15u][d] - prefix[i][d]);
+    }
+    __syncthreads();
+
+    const uint32_t lane = tid & 31u;
+    for (uint32_t ij = tid / 32u; ij < 256u; ij += 8u) {
+        const uint32_t i = ij >> 4u, j = ij & 15u;
+        float kk = 0.0f, qk = 0.0f;
+        if (j <= i) {
+            #pragma unroll
+            for (uint32_t t = lane; t < 128u; t += 32u) {
+                const float dec = expf(prefix[i][t] - prefix[j][t]);
+                const float y = key[j][t] * dec;
+                kk += key[i][t] * y;
+                qk += query[i][t] * y;
+            }
+            kk = sm121::warp_sum_f32(kk);
+            qk = sm121::warp_sum_f32(qk);
+        }
+        if (!lane) {
+            lower[i][j] = -b[i] * kk;
+            dst.qk[i][j] = qk;
+        }
+    }
+    __syncthreads();
+    // The RHS is diag(beta). Each lane solves one column by substitution.
+    if (tid < 32u) {
+        const uint32_t col = tid & 15u;
+        #pragma unroll
+        for (uint32_t i = 0; i < 16u; ++i) {
+            float x = i == col ? b[i] : 0.0f;
+            #pragma unroll
+            for (uint32_t j = 0; j < i; ++j) x += lower[i][j] * inv[j][col];
+            if (tid < 16u) inv[i][col] = x;
+            __syncwarp();
+        }
+    }
+    __syncthreads();
+    dst.solve[tid / 16u][tid % 16u] = inv[tid / 16u][tid % 16u];
+}
+
+// A TF32 high part and its rounded residual approximate an FP32 product
+// with three MMA operations. State, solve and accumulators remain FP32.
+__device__ __forceinline__ uint32_t kda_tf32(float x) {
+#ifdef __CUDA_ARCH__
+    uint32_t b;
+    asm("cvt.rna.tf32.f32 %0,%1;" : "=r"(b) : "f"(x));
+    return b;
+#else
+    return __float_as_uint(x);
+#endif
+}
+
+__device__ __forceinline__ void kda_mma(float4& s, uint4 a, uint2 b) {
+#ifdef __CUDA_ARCH__
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(s.x), "+f"(s.y), "+f"(s.z), "+f"(s.w)
+        : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y));
+#else
+    (void)s; (void)a; (void)b;
+#endif
+}
+
+__device__ __forceinline__ void kda_mma_f32(float4& s, float4 a, float2 b) {
+    const uint4 ah = make_uint4(kda_tf32(a.x), kda_tf32(a.y), kda_tf32(a.z), kda_tf32(a.w));
+    const uint2 bh = make_uint2(kda_tf32(b.x), kda_tf32(b.y));
+    const uint4 al = make_uint4(kda_tf32(a.x - __uint_as_float(ah.x)), kda_tf32(a.y - __uint_as_float(ah.y)),
+                                kda_tf32(a.z - __uint_as_float(ah.z)), kda_tf32(a.w - __uint_as_float(ah.w)));
+    const uint2 bl = make_uint2(kda_tf32(b.x - __uint_as_float(bh.x)), kda_tf32(b.y - __uint_as_float(bh.y)));
+    kda_mma(s, al, bh);
+    kda_mma(s, ah, bl);
+    kda_mma(s, ah, bh);
+}
+
+// A lane owns adjacent C columns (2t,2t+1), but A columns (t,t+4).
+__device__ __forceinline__ float4 kda_as_a(float4 c, uint32_t lane) {
+    const uint32_t l = (lane & ~3u) | ((lane >> 1u) & 1u);
+    const auto pick = [&](float x, float y, uint32_t src) {
+        const float even = __shfl_sync(0xffffffffu, x, src);
+        const float odd = __shfl_sync(0xffffffffu, y, src);
+        return lane & 1u ? odd : even;
+    };
+    return make_float4(pick(c.x, c.y, l), pick(c.z, c.w, l),
+                       pick(c.x, c.y, l + 2u), pick(c.z, c.w, l + 2u));
+}
+
+__global__ void s16_kda_wy_scan_kernel(
+    const KdaWyFactor* __restrict__ factors, const float* __restrict__ v,
+    float* __restrict__ ssm, float* __restrict__ out, uint32_t rows, uint32_t heads,
+    const PrefillSpan* __restrict__ span, float* __restrict__ snaps, uint32_t layers)
+{
+    __shared__ float4 partial[2][2][8][32];
+    __shared__ float4 delta[2][32];
+    const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
+    const uint32_t h = blockIdx.y, g = lane / 4u, t = lane & 3u;
+    const uint32_t value = 16u * blockIdx.x + g;
+    const uint32_t col = 16u * warp + 2u * t;
+    const size_t stride = static_cast<size_t>(heads) * 128u * 128u;
+    const size_t slot = span ? span->slot : 0u;
+    const size_t row = (h * 128u + value) * 128u + col;
+    float* const state = ssm + slot * stride + row;
+    float4 s[2];
+    #pragma unroll
+    for (uint32_t j = 0; j < 2u; ++j) {
+        const uint32_t c = j * 8u;
+        s[j] = make_float4(state[c], state[c + 1u], state[c + 1024u], state[c + 1025u]);
+    }
+    const auto store_state = [&](float* p) {
+        #pragma unroll
+        for (uint32_t j = 0; j < 2u; ++j) {
+            const uint32_t c = j * 8u;
+            p[c] = s[j].x;
+            p[c + 1u] = s[j].y;
+            p[c + 1024u] = s[j].z;
+            p[c + 1025u] = s[j].w;
+        }
+    };
+    uint32_t next = 0u;
+    for (uint32_t first = 0; first < rows; first += 16u) {
+        const auto& f = factors[(first / 16u) * heads + h];
+        const size_t off = (static_cast<size_t>(first) * heads + h) * 128u + value;
+        const uint32_t pitch = heads * 128u;
+        float4 pred[2]{}, hist[2]{};
+        #pragma unroll
+        for (uint32_t j = 0; j < 2u; ++j) {
+            const uint32_t d = 16u * warp + j * 8u + t;
+            const float4 a = kda_as_a(s[j], lane);
+            #pragma unroll
+            for (uint32_t i = 0; i < 2u; ++i) {
+                const uint32_t u = i * 8u + g;
+                kda_mma_f32(pred[i], a, make_float2(f.pk[u][d], f.pk[u][d + 4u]));
+                kda_mma_f32(hist[i], a, make_float2(f.pq[u][d], f.pq[u][d + 4u]));
+            }
+        }
+        #pragma unroll
+        for (uint32_t i = 0; i < 2u; ++i) {
+            partial[0][i][warp][lane] = pred[i];
+            partial[1][i][warp][lane] = hist[i];
+        }
+        __syncthreads();
+        if (warp < 2u) {
+            float4 sum[2]{};
+            #pragma unroll
+            for (uint32_t i = 0; i < 2u; ++i) {
+                #pragma unroll
+                for (uint32_t j = 0; j < 8u; ++j) {
+                    const auto x = partial[i][warp][j][lane];
+                    sum[i].x += x.x; sum[i].y += x.y; sum[i].z += x.z; sum[i].w += x.w;
+                }
+            }
+            const size_t pos = off + (8u * warp + 2u * t) * pitch;
+            partial[0][warp][0][lane] = kda_as_a(make_float4(v[pos] - sum[0].x,
+                v[pos + pitch] - sum[0].y, v[pos + 8u] - sum[0].z, v[pos + pitch + 8u] - sum[0].w), lane);
+            hist[0] = sum[1];
+        }
+        __syncthreads();
+        if (warp < 2u) {
+            const uint32_t i = 8u * warp + g;
+            float4 d{};
+            #pragma unroll
+            for (uint32_t j = 0; j < 2u; ++j) {
+                const uint32_t x = 8u * j + t;
+                kda_mma_f32(d, partial[0][j][0][lane], make_float2(f.solve[i][x], f.solve[i][x + 4u]));
+            }
+            delta[warp][lane] = kda_as_a(d, lane);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (uint32_t i = 0; i < 2u; ++i) {
+            const uint32_t d = col + 8u * i;
+            const float e = f.decay[d], e1 = f.decay[d + 1u];
+            const uint32_t r = 16u * warp + 8u * i + g;
+            s[i].x *= e; s[i].y *= e1; s[i].z *= e; s[i].w *= e1;
+            #pragma unroll
+            for (uint32_t j = 0; j < 2u; ++j) {
+                const uint32_t x = 8u * j + t;
+                kda_mma_f32(s[i], delta[j][lane], make_float2(f.sk[r][x], f.sk[r][x + 4u]));
+            }
+        }
+        if (warp < 2u) {
+            const uint32_t i = 8u * warp + g;
+            #pragma unroll
+            for (uint32_t j = 0; j < 2u; ++j) {
+                const uint32_t x = 8u * j + t;
+                kda_mma_f32(hist[0], delta[j][lane], make_float2(f.qk[i][x], f.qk[i][x + 4u]));
+            }
+            const size_t pos = off + (8u * warp + 2u * t) * pitch;
+            out[pos] = hist[0].x;
+            out[pos + pitch] = hist[0].y;
+            out[pos + 8u] = hist[0].z;
+            out[pos + pitch + 8u] = hist[0].w;
+        }
+        if (span && snaps && next < 3u && first + 16u == span->snap_rows[next]) {
+            store_state(snaps + span->snap_ids[next++] * stride * layers + row);
+        }
+    }
+    store_state(state);
+}
 
 __global__ void s16_kda_chunk_wy_prefill_kernel(
     const float* __restrict__ q_hat,
@@ -904,19 +1229,30 @@ cudaError_t launch_kda_delta_log_commit(
     uint32_t local_heads,
     uint32_t head_dim,
     cudaStream_t stream,
-    float* d_probe_state)
+    float* d_probe_state,
+    TreeCommitBatch batch)
 {
-    if (num_kda_layers == 0u || !commit.path_mask) return cudaSuccess;
-    if (commit.slot >= max_slots || commit.first >= pool_rows || !local_heads ||
-        !head_dim || head_dim > S16_K31_KDA_HEAD_DIM) return cudaErrorInvalidValue;
-    const uint32_t remaining = pool_rows - commit.first;
-    if (remaining < 32u && (commit.path_mask >> remaining)) return cudaErrorInvalidValue;
-    const dim3 grid((head_dim + 15u) / 16u, num_kda_layers, local_heads);
+    if (!batch.items && (!num_kda_layers || !commit.path_mask)) return cudaSuccess;
+    if (!local_heads || !head_dim || head_dim > S16_K31_KDA_HEAD_DIM) return cudaErrorInvalidValue;
+    const uint32_t blocks = (head_dim + 15u) / 16u;
+    uint32_t planes = num_kda_layers, slots = 1u;
+    if (batch.items) {
+        if (d_probe_state || !batch.count || batch.count > max_slots ||
+            !batch.pages || !batch.seq_lens) return cudaErrorInvalidValue;
+        const uint32_t aux = std::max(batch.owned, batch.mla_layers) + kMaxWireTreeNodes;
+        planes += (aux + blocks * local_heads - 1u) / (blocks * local_heads);
+        slots = batch.count;
+    } else {
+        if (commit.slot >= max_slots || commit.first >= pool_rows) return cudaErrorInvalidValue;
+        const uint32_t remaining = pool_rows - commit.first;
+        if (remaining < 32u && (commit.path_mask >> remaining)) return cudaErrorInvalidValue;
+    }
+    const dim3 grid(blocks, planes, local_heads * slots);
     S16_LAUNCH_KERNEL(
         s16_kda_delta_log_commit_kernel, grid, 128u, 0u, stream,
         d_inout_committed_ssm, d_inout_committed_conv,
         d_delta_k_f32, d_delta_v_f32, d_delta_g_f32, d_delta_beta_f32, d_raw_qkv_bf16,
-        commit, max_slots, pool_rows, local_heads, head_dim, d_probe_state);
+        commit, max_slots, pool_rows, local_heads, head_dim, d_probe_state, batch, num_kda_layers);
     return cudaGetLastError();
 }
 
@@ -931,15 +1267,39 @@ cudaError_t launch_kda_linear_prefill(
     uint32_t num_tokens,
     uint32_t local_heads,
     uint32_t head_dim,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    const PrefillSpan* d_spans,
+    uint32_t num_spans,
+    float* d_snap_ssm,
+    uint32_t layers)
 {
-    if (!num_tokens || !local_heads) return cudaSuccess;
-    if (!head_dim || head_dim > S16_K31_KDA_HEAD_DIM) return cudaErrorInvalidValue;
-    const dim3 grid((head_dim + kKdaValueRows - 1u) / kKdaValueRows, local_heads, 1u);
+    if (!num_tokens || !local_heads || !num_spans) return cudaSuccess;
+    if (!head_dim || head_dim > S16_K31_KDA_HEAD_DIM || (!d_spans && num_spans > 1u) ||
+        (d_snap_ssm && (!d_spans || !layers))) return cudaErrorInvalidValue;
+    const dim3 grid((head_dim + kKdaValueRows - 1u) / kKdaValueRows, local_heads, num_spans);
     S16_LAUNCH_KERNEL(
         s16_kda_linear_prefill_kernel, grid, kKdaValueRows * 32u, 0u, stream,
         d_q_hat, d_k_hat, d_v_conv, d_g_log, d_beta, d_inout_ssm_state,
-        d_out_attn_f32, num_tokens, local_heads, head_dim);
+        d_out_attn_f32, num_tokens, local_heads, head_dim, d_spans, d_snap_ssm, layers);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_kda_chunk64_sm121(
+    const float* q, const float* k, const float* v, const float* g, const float* beta,
+    float* ssm, float* output, uint32_t rows, uint32_t heads, cudaStream_t stream,
+    float* scratch, size_t scratch_bytes, const PrefillSpan* span, float* snaps, uint32_t layers)
+{
+    const size_t bytes = static_cast<size_t>(rows / 16u) * heads * sizeof(KdaWyFactor);
+    if (!rows || !heads || (rows & 63u) || !scratch || scratch_bytes < bytes ||
+        (snaps && (!layers || !span))) return cudaErrorInvalidValue;
+    auto* factors = reinterpret_cast<KdaWyFactor*>(scratch);
+    const dim3 prep_grid(rows / 16u, heads), scan_grid(8u, heads);
+    S16_LAUNCH_KERNEL(s16_kda_wy_prepare_kernel, prep_grid, 256u, 0u, stream,
+                      q, k, g, beta, factors, heads);
+    const auto status = cudaGetLastError();
+    if (status != cudaSuccess) return status;
+    S16_LAUNCH_KERNEL(s16_kda_wy_scan_kernel, scan_grid, 256u, 0u, stream,
+                      factors, v, ssm, output, rows, heads, span, snaps, layers);
     return cudaGetLastError();
 }
 

@@ -603,6 +603,42 @@ void test_16rank_wired_8neighbor_tcp_bootstrap_mesh() {
  *    & GPU-Doorbell CPU Proxy Execution
  * ============================================================================ */
 
+void test_ctrl_burst_completion_interval() {
+    using namespace s16;
+
+    // Two frames on the same simulated queue pair arrive 200 ms apart.
+    // Either frame fits a 300 ms poll, but both together exceed it.
+    S16ClusterTopology topo = S16ClusterTopology::default_spark16();
+    topo.world_size = 2u;
+    const auto layout = DirectSlabLayout::compute(topo.world_size, 65536u);
+    SimFabricFaultConfig cfg{};
+    cfg.synthetic_delay_us = 200000u;
+    auto hub = create_simulated_k2k8_hub(topo.world_size, cfg);
+    AlignedSlab tx_slab(layout.total_slab_bytes), rx_slab(layout.total_slab_bytes);
+    auto sender = create_simulated_k2k8_fabric(hub);
+    auto receiver = create_simulated_k2k8_fabric(hub);
+    S16_CHECK(sender->init(topo, 0u, tx_slab.ptr, layout));
+    S16_CHECK(receiver->init(topo, 1u, rx_slab.ptr, layout));
+
+    constexpr uint32_t bytes = RdmaCtrlRingConfig::kSlotBytes;
+    std::vector<int32_t> tx(bytes / sizeof(int32_t), 17), rx(tx.size());
+    tx.back() = 23;
+    StepCmdHeader hdr{};
+    hdr.magic = kStepCmdMagic;
+    hdr.opcode = static_cast<uint16_t>(StepOpcode::CMD_FORWARD_PREFILL);
+    hdr.flags = kStepFlagCompactPrefill;
+    hdr.count = static_cast<uint32_t>(tx.size());
+    hdr.payload_bytes = bytes;
+    hdr.step_seq = 1u;
+    S16_CHECK(sender->bcast_ctrl_cmd(hdr, tx.data(), bytes));
+    StepCmdHeader received{};
+    bool timed_out = false;
+    S16_CHECK(receiver->poll_ctrl_cmd(received, rx.data(), bytes, 300000ULL, timed_out));
+    S16_CHECK(!timed_out && received.step_seq == hdr.step_seq && rx == tx);
+    receiver->shutdown();
+    sender->shutdown();
+}
+
 void test_16rank_ctrl_ring_bursts_credits_and_gpu_proxy() {
     using namespace s16;
 
@@ -628,6 +664,20 @@ void test_16rank_ctrl_ring_bursts_credits_and_gpu_proxy() {
     for (size_t i = 0u; i < kBurstElems; ++i) {
         golden_burst[i] = static_cast<int32_t>((i * 73u + 19u) % S16_K31_VOCAB_SIZE);
     }
+
+    // A resume carries the whole prompt. A park carries all committed
+    // tokens, including a partial page. Both can exceed the old 8-frame cap.
+    constexpr uint32_t prompt = S16_K31_MAX_POSITION_EMBEDDINGS - 1u;
+    auto radix_payload = [](uint32_t num_tokens) {
+        // slot, 64-bit salt, count, packed token IDs (no struct padding)
+        std::vector<uint32_t> body{2u, 17u, 0u, num_tokens};
+        body.reserve(body.size() + num_tokens);
+        for (uint32_t i = 0; i < num_tokens; ++i)
+            body.push_back((i * 31u + 5u) % S16_K31_VOCAB_SIZE);
+        return body;
+    };
+    const auto resume = radix_payload(prompt);
+    const auto park = radix_payload(prompt - 16u);
 
     std::atomic<uint32_t> worker_errors{0u};
     std::vector<std::thread> threads;
@@ -718,6 +768,31 @@ void test_16rank_ctrl_ring_bursts_credits_and_gpu_proxy() {
                     worker_errors.fetch_add(1u);
                     return;
                 }
+            }
+
+            // The first full-context message wraps the 64-slot ring.
+            auto radix_roundtrip = [&](StepOpcode op, uint64_t seq, const std::vector<uint32_t>& data) {
+                const auto bytes = data.size() * sizeof(uint32_t);
+                StepCmdHeader hdr{};
+                if (r == 0u) {
+                    hdr.magic = kStepCmdMagic;
+                    hdr.opcode = static_cast<uint16_t>(op);
+                    hdr.count = data[3];
+                    hdr.payload_bytes = static_cast<uint32_t>(bytes);
+                    hdr.step_seq = seq;
+                    return fab->bcast_ctrl_cmd(hdr, data.data(), bytes, &err);
+                }
+                std::vector<uint32_t> received(data.size());
+                bool timed_out = false;
+                return fab->poll_ctrl_cmd(hdr, received.data(), bytes, 60000000ULL, timed_out, &err) &&
+                       !timed_out && hdr.valid_magic() && hdr.opcode == static_cast<uint16_t>(op) &&
+                       hdr.count == data[3] && hdr.step_seq == seq && hdr.payload_bytes == bytes &&
+                       received == data;
+            };
+            if (!radix_roundtrip(StepOpcode::CMD_RESUME_SLOT_RADIX, kInlineCmds + 2u, resume) ||
+                !radix_roundtrip(StepOpcode::CMD_PARK_SLOT_RADIX, kInlineCmds + 3u, park)) {
+                worker_errors.fetch_add(1u);
+                return;
             }
 
             /* D. Exercise GPU-doorbell -> Pinned CPU Proxy -> Out-of-Order RDMA Ring (`seq = 1`) */
@@ -983,6 +1058,7 @@ int main() {
     S16_RUN_TEST(test_td_verbs_probing_fallback_and_reverse_teardown);
     S16_RUN_TEST(test_roce_policy_affinity_and_adaptive_nap);
     S16_RUN_TEST(test_16rank_wired_8neighbor_tcp_bootstrap_mesh);
+    S16_RUN_TEST(test_ctrl_burst_completion_interval);
     S16_RUN_TEST(test_16rank_ctrl_ring_bursts_credits_and_gpu_proxy);
     S16_RUN_TEST(test_16rank_ctrl_ring_slow_island_b_leaf_140_wrap);
     S16_RUN_TEST(test_rail_drop_fault_injection_and_timeout_latch);

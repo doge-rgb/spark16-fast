@@ -21,8 +21,9 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 CONFIG_PATH="${REPO_ROOT}/scripts/cluster16.conf.example"
 PACK_DIR="/srv/models/kimi-k31-s16p"
-SERVE_BIN="${REPO_ROOT}/build/s16-serve"
-ENGINE_LIB="${REPO_ROOT}/build/libs16_fast.so"
+BACKEND="${S16_BACKEND:-direct}"
+SERVE_BIN=""
+ENGINE_LIB=""
 TOKENIZER_PATH="/srv/models/kimi-k31-s16p/tiktoken.model"
 LOG_DIR="/tmp/spark16-fast"
 HTTP_BIND="127.0.0.1"
@@ -46,6 +47,7 @@ Usage: $(basename "$0") [options]
 Options:
   --config <path>          Cluster topology file (default: scripts/cluster16.conf.example)
   --pack-dir <dir>         Directory containing rank{00..15}.s16p & dspark_rank{00..15}.s16p
+  --backend <direct|cuda>  GPU runtime (default: direct)
   --bin <path>             Path to s16-serve binary (default: build/s16-serve)
   --lib <path>             Path to libs16_fast.so / libs16_cpu.so
   --tokenizer <path>       Path to tiktoken.model
@@ -67,6 +69,7 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --config)           CONFIG_PATH="$2"; shift 2 ;;
         --pack-dir)         PACK_DIR="$2"; shift 2 ;;
+        --backend)          BACKEND="$2"; shift 2 ;;
         --bin)              SERVE_BIN="$2"; shift 2 ;;
         --lib)              ENGINE_LIB="$2"; shift 2 ;;
         --tokenizer)        TOKENIZER_PATH="$2"; shift 2 ;;
@@ -83,8 +86,22 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+case "$BACKEND" in
+    direct) BUILD_DIR="$REPO_ROOT/build" ;;
+    cuda) BUILD_DIR="$REPO_ROOT/build/cuda-ref" ;;
+    *) echo "ERROR: --backend must be direct or cuda" >&2; exit 2 ;;
+esac
+SERVE_BIN="${SERVE_BIN:-$BUILD_DIR/s16-serve}"
+ENGINE_LIB="${ENGINE_LIB:-$BUILD_DIR/libs16_fast.so}"
+echo "[spark16-fast] Backend = $BACKEND"
+
 if [[ ! -f "${CONFIG_PATH}" ]]; then
     echo "ERROR: config file not found: ${CONFIG_PATH}" >&2
+    exit 2
+fi
+
+if [[ ! "$MAX_SLOTS" =~ ^[1-9][0-9]{0,2}$ ]] || ((MAX_SLOTS > 256)); then
+    echo "ERROR: --max-slots must be in 1..256" >&2
     exit 2
 fi
 
@@ -181,7 +198,10 @@ if [[ -z "${RANK0_ROW}" ]]; then
 fi
 
 read -r _ r0 node0 grp0 pos0 sw0 dr0 _ <<< "${RANK0_ROW}"
-BIND_FLAG="--host ${HTTP_BIND} --port ${HTTP_PORT}"
+HTTP_THREADS=$((MAX_SLOTS + 2))
+if ((HTTP_THREADS < 8)); then HTTP_THREADS=8; fi
+if ((HTTP_THREADS > 64)); then HTTP_THREADS=64; fi
+BIND_FLAG="--host ${HTTP_BIND} --port ${HTTP_PORT} --http-threads ${HTTP_THREADS}"
 if [[ "${ALLOW_REMOTE_BIND}" == "1" ]]; then
     BIND_FLAG="${BIND_FLAG} --allow-remote-bind"
 fi

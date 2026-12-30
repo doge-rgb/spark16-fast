@@ -41,6 +41,17 @@ $(BUILD_DIR)/test_cuda_sm121_gpu_parity: tests/test_cuda_sm121_gpu_parity.cu $(C
 test-cuda-gpu-parity: $(BUILD_DIR)/test_cuda_sm121_gpu_parity
 	./$(BUILD_DIR)/test_cuda_sm121_gpu_parity
 
+ifeq ($(BACKEND),direct)
+# Run the same silicon oracles through the deployed Direct host dispatch
+# and packed SASS image. The test executable itself needs no toolkit.
+$(BUILD_DIR)/test_direct_gpu_parity: tests/test_cuda_sm121_gpu_parity.cu $(BUILD_DIR)/libs16_fast.$(SHLIB_EXT) $(CUDA_TRACK_HEADERS)
+	$(CXX) $(FAST_CXXFLAGS) -x c++ $< -x none -L$(BUILD_DIR) -ls16_fast $(RPATH_FLAGS) $(HOST_LIBS) -o $@
+
+.PHONY: test-direct-gpu-parity
+test-direct-gpu-parity: $(BUILD_DIR)/test_direct_gpu_parity
+	./$(BUILD_DIR)/test_direct_gpu_parity
+endif
+
 audit-sm121:
 	python3 tools/audit_sm121_kernels.py --selftest
 

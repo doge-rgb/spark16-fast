@@ -17,9 +17,11 @@ flowchart LR
 
 The checkpoint selects the `prefix` auxiliary hidden stream. Each tap captures the running AttnResidual prefix after folding the layer's FFN output, before scoring the next consumer's residual mixture and before any block reset. Layer 92 uses the same rule at the final output norm. Each rank keeps its own 2,240 columns of the concatenated 35,840-dimensional row for the next draft.
 
-The GPU projects the sharded inputs through `fc` and sums the contributions across ranks. Each layer projects its context K and V from the same `hidden_norm` result. Prefill projects context in batches. Verification commits only the accepted path and combines its next projection reduction with the anchor and mask embedding lookup. One GPU draft command carries a compact descriptor per active slot with the anchor position, token ID and proposal depth. The five layers process the concatenated draft rows together. At each Markov depth a single batch covers all active main and alternate branches. A per-request tree cap of one bypasses drafting. The CPU simulator uses a single context row and transmits its taps.
+The GPU projects the sharded inputs through `fc` and sums the contributions across ranks. When every rank can allocate the packed weights, one projection produces K and V for all five layers from the same `hidden_norm` result. A single scatter updates the rings. If any allocation fails, every rank retains the per-layer projections. Prefill projects context in batches. Verification commits only the accepted path and combines its next projection reduction with the anchor and mask embedding lookup. One GPU draft command carries a compact descriptor per active slot with the anchor position, token ID and proposal depth. The five layers process the concatenated draft rows together. At each Markov depth a single batch covers all active main and alternate branches. A per-request tree cap of one bypasses drafting. The CPU simulator uses a single context row and transmits its taps.
 
-Each of the five layers uses six local query heads and one local KV head, RMS normalization of Q and K, and NeoX half-rotation RoPE with $\theta=10{,}000$. The causal attention window includes up to 2,048 positions ending at the current draft row. The seven speculative KV entries are stored separately so rejected proposals cannot overwrite committed context when the ring wraps. Prefix checkpoints preserve all five rings. If a request finishes with unprojected accepted rows, the engine reuses the last complete prefill checkpoint. A limited output buffer can temporarily force one-node verification. Up to 32 accepted rows per slot wait for the next draft. After a longer interruption, the drafter reads only its newest contiguous suffix. Target verification retains the full sequence.
+Each of the five layers uses six local query heads and one local KV head, RMS normalization of Q and K, and NeoX half-rotation RoPE with $\theta=10{,}000$. The causal attention window includes up to 2,048 positions ending at the current draft row. Fourteen speculative KV entries sit beyond each circular buffer so rejected proposals cannot overwrite committed context when the ring wraps. Prefix checkpoints preserve all five rings. When parking a completed request, the engine flushes pending projections before saving the matching ring. The final unevaluated token stays outside that prefix. A limited output buffer can temporarily force one-node verification. Up to 32 accepted rows per slot wait for the next draft. After a longer interruption, the drafter reads only its newest contiguous suffix. Target verification retains the full sequence.
+
+The tap fusion matrix and Markov W2 stay in BF16. The scheduler submits one neural block per step. Rank 0 can extend the primary branch from committed history using prompt lookup or a literal suffix match. These extensions require no extra distributed draft command. Only the target verifier can extend the committed prefix.
 
 With `sample_from_anchor`, row zero predicts from the anchor token $y_0$. Each draft step $s=0,\ldots,6$ uses the previous token's Markov embedding in both the transition and confidence score.
 
@@ -28,20 +30,26 @@ L_s = L_{\rm base}[s] + W_{\rm m1}[y_s] W_{\rm m2}^{\top}, \qquad
 y_{s+1} = \arg\max_v L_s[v]
 $$
 
-Each vocabulary shard reports two candidates in a 16-byte packet. The tree planner uses the global top two to construct a main chain and alternate branches. Target verification controls which tokens are emitted.
+Each GPU vocabulary shard reports two IDs, two scores, an exponential sum and a confidence value in a 24-byte packet. When W1 is replicated and active slots have the same depth, a single captured command runs all Markov rounds. Each round gathers these packets, merges the top two on the GPU and writes the next transition array. The CPU reads the completed history after the last round. Ragged depths and sharded W1 retain per-round synchronization. Only target sampling can commit a candidate.
 
 ---
 
-## 2. Multi-Lane Zero-RoCE Auxiliary Drafters & `TreeCostV2` Renewal Planner
+## 2. Local proposals and tree planning
 
-Alongside `DSpark`, Rank 0 maintains two zero-network CPU/L2 fast draft lanes synchronized deterministically via `WireTreeCmd` (`552 B`, [`../include/s16_ctrl_wire.hpp`](../include/s16_ctrl_wire.hpp)):
-- **`SkeletonSAM` (Online Baker Parameterized Suffix Automaton):** Renames identifier tokens by previous-occurrence distance so structural code/JSON templates match even when variable names change (`< 0.06 ms` on Cortex-X925).
-- **`PromptLookup` (`640 KiB` Allocation-Free 4-Gram Hash Ring):** Zero-allocation $n$-gram lookahead (`< 0.01 ms`) ideal for citations, tool arguments, and multi-turn edits.
+Rank 0 proposes additional tokens from committed history and sends the merged tree in a [552-byte `WireTreeCmd`](../include/s16_ctrl_wire.hpp).
 
-### `TreeCostV2` Dinkelbach Renewal-Rate Admission Rule
-Given online EWMA step wall-clock latency $T(W)$ across canonical graph buckets, the marginal throughput hurdle is:
-$$\lambda^* = \frac{\Delta T}{\Delta W} \cdot \frac{\mathbb{E}[\tau]}{\mathbb{E}[T]}$$
-A candidate child node $u$ with parent survival probability $S(p(u))$ and calibrated `confidence_head` score $c(u) = \sigma(w_{\text{conf}}^\top [h_u \,\|\, W_{\text{m1}}[\hat{y}_{p(u)}]] + b_{\text{conf}})$ is admitted into the `W <= 32` verify tree **if and only if** $S(p(u)) \cdot c(u) > \lambda^*$ (weighted by predicted MoE expert union growth $\Delta U(W)$ so sibling tokens reusing already-routed experts are prioritized).
+- **`SkeletonSAM`** encodes identifiers by distance to the previous occurrence, allowing code and JSON structures to match after a rename.
+- **`PromptLookup`** indexes 3-, 6- and 12-token suffixes in addition to the four-token lookup. It verifies hash hits against the token history, can carry one token substitution into the continuation and can extend the primary neural branch without changing committed history.
+
+### Reservations and admission
+
+The server defaults to a 24-node cap for a single request, including the root. The scheduler caps each request at six nodes for two to four active slots and four nodes for five or more. A request's own cap, its remaining generation budget and the caller's output capacity can lower this limit. A single request in the thinking channel with at least 64 prompt tokens verifies only the anchor on its first decode step.
+
+The planner first reserves high-confidence steps on the primary DSpark path. After reserving all seven steps it can reserve lexical extensions with confidence of at least 0.55 per token. An exact repeat at the anchor with initial confidence of at least 0.93 and at least five qualifying steps can reserve the remaining rows. The longest usable repeat wins. A shared edge occupies one row.
+
+[`TreeCostV2`](../include/s16_spec_planner.hpp) starts with a 50 ms prior for one row, 6 ms per additional row through width eight and 2.6 ms per row thereafter. These are planning estimates. Each verification batch updates the base time and the moving averages of emitted tokens and verification time. Timing excludes prefill and drafting. The planner multiplies the estimated marginal row cost by the estimated emission rate to set a cumulative survival threshold.
+
+For a single request with a DSpark proposal, unreserved neural edges use a threshold between 0.24 and 0.26. Unreserved lexical edges retain a threshold of 0.20 for siblings and 0.22 for continuations. A sibling also needs draft probability of at least 0.14. A final pass can fill a partially used width with lower-probability candidates. For a batch, the threshold for unreserved paths ranges from 0.05 to 0.92.
 
 ---
 
@@ -67,7 +75,7 @@ All `W <= 32` topological tree nodes execute in **one target forward pass** (`pa
 
 ## 4. Speculative Acceptance Sensitivity Table (`E[tau] = 3.514 .. 8.0`)
 
-The following table contains simulator projections from `python3 -m sim.s16sim.cli decode`. The first acceptance column holds mean accepted length at SGLang R6v5's measured linear-chain value of 3.514. Higher values are hypothetical sensitivity cases.
+The following table contains simulator projections from `python3 -m sim.s16sim.cli decode`. The hypothetical widths at `C=8` and `C=256` exceed the serving caps above. See [live measurements](direct-qualification.md) for the current implementation. The first acceptance column holds mean accepted length at SGLang R6v5's measured linear-chain value of 3.514. Higher values are hypothetical sensitivity cases.
 
 | Concurrency & Tree Regime | Step Time (`s16sim`) | `E[tau] = 3.514` *(Measured `R6v5` Linear)* | `E[tau] = 4.5` | `E[tau] = 5.5` | `E[tau] = 6.5` | `E[tau] = 8.0` | Measured SGLang `R6v4` Anchor |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |

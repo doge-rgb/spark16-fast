@@ -78,41 +78,29 @@ inline bool sync_gpu_slot_pages_for_range(
         highest_page_id_in_table(pt), -1, -1);
 }
 
-inline void apply_single_truncate_local(
-    s16_engine_s* eng,
-    const CoalescedTruncateItem& item,
-    const WireTreeCmd* tree_ptr)
-{
-    auto* gpu       = gpu_engine::lookup_engine_gpu_runner(eng);
-    const auto* vt  = gpu_engine::query_gpu_backend_vtable();
-    const uint32_t slot = static_cast<uint32_t>(item.slot);
-
-    if (gpu && vt && vt->commit_tree_truncation && slot < eng->kv_kda.slot_page_tables.size()) {
-        const uint32_t new_len = static_cast<uint32_t>(std::max<int32_t>(0, item.new_seq_len));
-        if (new_len > 0u && tree_ptr && (item.flags & kTruncFlagReplayDeltaLog) != 0u) {
-            const uint32_t bpos = static_cast<uint32_t>(std::max<int32_t>(0, tree_ptr->base_pos));
-            if (new_len > bpos) {
-                (void)sync_gpu_slot_pages_for_range(eng, gpu, vt, slot, bpos, new_len - 1u);
-            }
-        }
-        const uint32_t keep_pages =
-            (new_len == 0u) ? 0u : ((new_len + kKvPageTokens - 1u) / kKvPageTokens);
-        const auto& pt = eng->kv_kda.slot_page_tables[slot];
-        const uint32_t post_pages = std::min<uint32_t>(keep_pages, static_cast<uint32_t>(pt.size()));
-        (void)vt->commit_tree_truncation(
-            gpu, item, tree_ptr, post_pages > 0u ? pt.data() : nullptr, post_pages);
+inline bool apply_truncates_local(s16_engine_s* eng, const PendingTruncateBundle* items, uint32_t count) {
+    if (!count) return true;
+    if (count > eng->kv_kda.slot_page_tables.size()) return false;
+    // Verification has already installed every tree page (including CoW).
+    // Queue all reads of rejected pages before the host recycles any page.
+    if (auto* gpu = gpu_engine::lookup_engine_gpu_runner(eng)) {
+        const auto* vt = gpu_engine::query_gpu_backend_vtable();
+        if (!vt || !vt->commit_tree_batch || !vt->commit_tree_batch(gpu, items, count)) return false;
     }
-
-    eng->kv_kda.commit_tree_truncation(
-        eng->model_cfg, eng->init_cfg.world_size, item, tree_ptr);
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto& b = items[i];
+        eng->kv_kda.commit_tree_truncation(eng->model_cfg, eng->init_cfg.world_size,
+                                           b.item, b.has_tree ? &b.tree : nullptr);
+    }
+    return true;
 }
 
-inline void serialize_pending_truncates(
+inline bool serialize_pending_truncates(
     s16_engine_s* eng,
     std::vector<uint8_t>& payload,
     uint16_t& inout_flags)
 {
-    if (eng->pending_truncates.empty()) return;
+    if (eng->pending_truncates.empty()) return true;
     inout_flags |= kStepFlagCoalescedTrunc;
     const uint32_t cnt = static_cast<uint32_t>(eng->pending_truncates.size());
     append_bytes(payload, &cnt, sizeof(cnt));
@@ -123,10 +111,10 @@ inline void serialize_pending_truncates(
         if (b.has_tree) {
             append_bytes(payload, &b.tree, sizeof(b.tree));
         }
-        /* Apply locally on Rank 0 simultaneously with worker serialization! */
-        apply_single_truncate_local(eng, b.item, b.has_tree ? &b.tree : nullptr);
     }
+    if (!apply_truncates_local(eng, eng->pending_truncates.data(), cnt)) return false;
     eng->pending_truncates.clear();
+    return true;
 }
 
 inline bool apply_deserialized_truncates(
@@ -139,16 +127,19 @@ inline bool apply_deserialized_truncates(
     if ((flags & kStepFlagCoalescedTrunc) == 0u) return true;
     uint32_t cnt = 0u;
     if (!read_bytes(payload, cap, cursor, &cnt, sizeof(cnt))) return false;
-    for (uint32_t i = 0u; i < cnt; ++i) {
-        CoalescedTruncateItem item{};
+    if (cnt > eng->kv_kda.slot_page_tables.size()) return false;
+    auto& batch = eng->pending_truncates;
+    batch.resize(cnt);
+    for (auto& b : batch) {
         uint8_t ht = 0u;
-        WireTreeCmd tree{};
-        if (!read_bytes(payload, cap, cursor, &item, sizeof(item))) return false;
-        if (!read_bytes(payload, cap, cursor, &ht, sizeof(ht))) return false;
-        if (ht != 0u && !read_bytes(payload, cap, cursor, &tree, sizeof(tree))) return false;
-        apply_single_truncate_local(eng, item, (ht != 0u) ? &tree : nullptr);
+        if (!read_bytes(payload, cap, cursor, &b.item, sizeof(b.item)) ||
+            !read_bytes(payload, cap, cursor, &ht, sizeof(ht)) || ht > 1u) return false;
+        b.has_tree = ht != 0u;
+        if (b.has_tree && !read_bytes(payload, cap, cursor, &b.tree, sizeof(b.tree))) return false;
     }
-    return true;
+    const bool ok = apply_truncates_local(eng, batch.data(), cnt);
+    batch.clear();
+    return ok;
 }
 
 // Protocol 4. Each armed row starts with a 2-bit reference and a 14-bit
@@ -366,9 +357,11 @@ s16_status_t cluster_init_and_handshake(s16_engine_s* eng, std::string* out_err)
     /* Allocate 4096B/2MiB-aligned coherent Direct-MR ring + control slab */
     const size_t max_coll_bytes =
         std::max<size_t>(262144u, static_cast<size_t>(eng->model_cfg.vocab_size) * sizeof(float) * 8u);
-    eng->slab_layout = DirectSlabLayout::compute(W, max_coll_bytes);
-
-    auto* gpu      = gpu_engine::lookup_engine_gpu_runner(eng);
+    auto* gpu = gpu_engine::lookup_engine_gpu_runner(eng);
+    const size_t reduce_bytes = gpu && W == 16u && eng->model_cfg.hidden_size >= 4096u
+        ? static_cast<size_t>((std::clamp(eng->init_cfg.prefill_chunk_tokens, 256u, 8192u) + 15u) & ~15u) *
+          eng->model_cfg.hidden_size * sizeof(bf16_t) : 0u;
+    eng->slab_layout = DirectSlabLayout::compute(W, max_coll_bytes, reduce_bytes);
     const auto* vt = gpu_engine::query_gpu_backend_vtable();
     if (gpu && vt && vt->alloc_coherent_direct_mr_slab) {
         int dev_ord = 0;
@@ -444,7 +437,7 @@ s16_status_t cluster_init_and_handshake(s16_engine_s* eng, std::string* out_err)
 
     sa.flags               = sflags;
     sa.max_slots           = static_cast<uint16_t>(eng->init_cfg.max_slots);
-    sa.max_graph_m         = 192u;
+    sa.max_graph_m         = 256u;
     sa.max_tree_nodes      = static_cast<uint16_t>(eng->init_cfg.max_tree_nodes);
     sa.max_model_len       = eng->init_cfg.max_model_len;
     sa.kv_pool_tokens      = eng->init_cfg.kv_pool_tokens;
@@ -452,6 +445,13 @@ s16_status_t cluster_init_and_handshake(s16_engine_s* eng, std::string* out_err)
     sa.pack_digest         = eng->weights.pack_digest;
     sa.model_cfg_digest    = fnv1a64_bytes(&eng->model_cfg, sizeof(S16ModelConfig));
     sa.runtime_env_digest  = static_cast<uint64_t>(sflags) * 0x9E3779B97F4A7C15ULL;
+    // Every worker validates this bound before entering a prefill collective.
+    const auto chunk = eng->init_cfg.prefill_chunk_tokens;
+    sa.runtime_env_digest = fnv1a64_bytes(&chunk, sizeof(chunk), sa.runtime_env_digest);
+    const uint32_t require_ep16 = eng->init_cfg.init_flags & S16_INIT_FLAG_REQUIRE_EP16;
+    sa.runtime_env_digest = fnv1a64_bytes(&require_ep16, sizeof(require_ep16), sa.runtime_env_digest);
+    const auto layout_digest = eng->slab_layout.checksum_fnv1a32();
+    sa.runtime_env_digest = fnv1a64_bytes(&layout_digest, sizeof(layout_digest), sa.runtime_env_digest);
     if (sflags & kStartupFlagVrmPacing) {
         const float hold_c = ThermalPaceState::hold_threshold(eng->init_cfg.vrm_pace_hold_c);
         sa.runtime_env_digest = fnv1a64_bytes(&hold_c, sizeof(hold_c), sa.runtime_env_digest);
@@ -557,7 +557,7 @@ static bool send_ctrl_with_truncates(
 {
     uint16_t flags = extra_flags;
     std::vector<uint8_t> full_payload;
-    serialize_pending_truncates(eng, full_payload, flags);
+    if (!serialize_pending_truncates(eng, full_payload, flags)) return false;
     append_bytes(full_payload, body.data(), body.size());
 
     if (!eng->fabric || eng->init_cfg.world_size <= 1u) {
@@ -638,13 +638,26 @@ static uint32_t capture_slot_kda_snapshot_any_backend(s16_engine_s* eng, uint32_
             if (!eng->kv_kda.radix_cache.evict_lru_leaves(1u)) return kInvalidKdaSnapshotId;
             sid = eng->kv_kda.kda_snap_pool.alloc_snapshot();
         }
-        if (!vt->capture_kda_snapshot(gpu, slot, sid)) {
+        if (!vt->capture_kda_snapshot(gpu, eng->rdma_seq, slot, sid)) {
             eng->kv_kda.kda_snap_pool.release(sid);
             return kInvalidKdaSnapshotId;
         }
         return sid;
     }
     return eng->kv_kda.capture_kda_snapshot(slot, false);
+}
+
+static bool park_committed_prefix(s16_engine_s* eng, uint32_t slot, uint64_t salt,
+                                  const int32_t* tokens, uint32_t num_tokens) {
+    if (slot >= eng->slots.size() || !num_tokens || !tokens ||
+        num_tokens > eng->kv_kda.slot_page_tables[slot].size() * kKvPageTokens ||
+        num_tokens != eng->kv_kda.slot_seq_lens[slot]) return false;
+    const uint32_t sid = capture_slot_kda_snapshot_any_backend(eng, slot);
+    if (sid == kInvalidKdaSnapshotId) return false;
+    const bool ok = eng->kv_kda.radix_cache.insert_exact_checkpoint(
+        salt, tokens, num_tokens, eng->kv_kda.slot_page_tables[slot].data(), sid);
+    eng->kv_kda.kda_snap_pool.release(sid);
+    return ok;
 }
 
 static bool restore_slot_radix_hit_any_backend(
@@ -654,7 +667,12 @@ static bool restore_slot_radix_hit_any_backend(
     uint32_t matched_tokens,
     uint32_t kda_snapshot_id)
 {
-    eng->kv_kda.reset_slot(slot);
+    // Resume is only issued for a freshly admitted slot. Do not clear a
+    // second time just before restoring all recurrent state from a hit.
+    if (slot >= eng->slots.size() || !matched_tokens ||
+        page_ids.size() != (matched_tokens - 1u) / kKvPageTokens + 1u ||
+        eng->kv_kda.slot_seq_lens[slot] || !eng->kv_kda.slot_page_tables[slot].empty())
+        return false;
     for (uint32_t pid : page_ids) {
         if (!eng->kv_kda.kv_vmm.retain_cow(pid)) {
             eng->kv_kda.reset_slot(slot);
@@ -662,20 +680,26 @@ static bool restore_slot_radix_hit_any_backend(
         }
         eng->kv_kda.slot_page_tables[slot].push_back(pid);
     }
-    eng->kv_kda.slot_seq_lens[slot] = matched_tokens;
-
     auto* gpu      = gpu_engine::lookup_engine_gpu_runner(eng);
     const auto* vt = gpu_engine::query_gpu_backend_vtable();
-    if (gpu && vt) {
-        if (vt->reset_slot) vt->reset_slot(gpu, slot);
+    // Restore before allocating: under memory pressure a tail clone can
+    // evict this very checkpoint. GPU restore and subsequent reuse of its
+    // storage are ordered on the compute stream. All pages are now pinned.
+    bool ok = gpu ? vt && vt->restore_kda_snapshot && vt->restore_kda_snapshot(gpu, slot, kda_snapshot_id)
+                  : eng->kv_kda.restore_kda_snapshot(slot, kda_snapshot_id);
+    int32_t src = -1, dst = -1;
+    if (ok && matched_tokens % kKvPageTokens)
+        ok = gpu_engine::ensure_slot_pages_for_pos_ex(eng->kv_kda, slot, matched_tokens, src, dst);
+    if (ok && gpu) {
         const auto& pt = eng->kv_kda.slot_page_tables[slot];
-        return vt->sync_slot_pages_and_cow && vt->update_slot_seq_len && vt->restore_kda_snapshot &&
-               vt->sync_slot_pages_and_cow(gpu, slot, pt.data(), static_cast<uint32_t>(pt.size()),
-                                           highest_page_id_in_table(pt), -1, -1) &&
-               vt->update_slot_seq_len(gpu, slot, matched_tokens) &&
-               vt->restore_kda_snapshot(gpu, slot, kda_snapshot_id);
+        ok = vt->sync_slot_pages_and_cow && vt->update_slot_seq_len &&
+             vt->sync_slot_pages_and_cow(gpu, slot, pt.data(), static_cast<uint32_t>(pt.size()),
+                                         highest_page_id_in_table(pt), src, dst) &&
+             vt->update_slot_seq_len(gpu, slot, matched_tokens);
     }
-    return eng->kv_kda.restore_kda_snapshot(slot, kda_snapshot_id);
+    if (ok) eng->kv_kda.slot_seq_lens[slot] = matched_tokens;
+    else eng->kv_kda.reset_slot(slot);
+    return ok;
 }
 
 bool cluster_bcast_park_radix(
@@ -683,24 +707,19 @@ bool cluster_bcast_park_radix(
     uint32_t slot,
     uint64_t salt,
     const int32_t* toks,
-    uint32_t num_blocks)
+    uint32_t num_tokens)
 {
-    if (num_blocks == 0u || !toks) return false;
+    if (!num_tokens || !toks || num_tokens > eng->init_cfg.max_model_len) return false;
     std::vector<uint8_t> body;
     append_bytes(body, &slot, sizeof(slot));
     append_bytes(body, &salt, sizeof(salt));
-    append_bytes(body, &num_blocks, sizeof(num_blocks));
-    append_bytes(body, toks, static_cast<size_t>(num_blocks) * kKvPageTokens * sizeof(int32_t));
-    if (!send_ctrl_with_truncates(eng, StepOpcode::CMD_PARK_SLOT_RADIX, 0u, num_blocks, body)) {
+    append_bytes(body, &num_tokens, sizeof(num_tokens));
+    append_bytes(body, toks, static_cast<size_t>(num_tokens) * sizeof(int32_t));
+    if (!send_ctrl_with_truncates(eng, StepOpcode::CMD_PARK_SLOT_RADIX, 0u, num_tokens, body)) {
         return false;
     }
 
-    const uint32_t kda_sid = capture_slot_kda_snapshot_any_backend(eng, slot);
-    if (kda_sid == kInvalidKdaSnapshotId) return false;
-    const bool ok = eng->kv_kda.radix_cache.insert_checkpoint(
-        salt, toks, num_blocks, eng->kv_kda.slot_page_tables[slot].data(), kda_sid);
-    eng->kv_kda.kda_snap_pool.release(kda_sid); /* Radix cache now owns its COW ref */
-    return ok;
+    return park_committed_prefix(eng, slot, salt, toks, num_tokens);
 }
 
 bool cluster_bcast_resume_radix(
@@ -712,7 +731,7 @@ bool cluster_bcast_resume_radix(
     uint32_t& out_matched_tokens)
 {
     out_matched_tokens = 0u;
-    if (prompt_len <= kKvPageTokens) return true;
+    if (prompt_len <= 1u) return true;
 
     const auto local_hit = eng->kv_kda.radix_cache.match_longest_valid_prefix(salt, toks, prompt_len);
     if (local_hit.matched_tokens == 0u || local_hit.kda_snapshot_id == kInvalidKdaSnapshotId) {
@@ -764,70 +783,167 @@ bool cluster_bcast_vision_encode(
     return true;
 }
 
-bool cluster_bcast_prefill_step(
-    s16_engine_s* eng,
-    uint32_t slot,
-    int32_t start_pos,
-    const int32_t* toks,
-    uint32_t count,
-    bool sp16_ep16,
-    bool need_logits)
-{
-    if (!toks || count == 0u) return false;
-    uint16_t flags = kStepFlagCompactPrefill;
-    if (sp16_ep16) flags |= kStepFlagSp16Ep16;
+namespace {
 
-    CompactPrefillBurstHeader bh{};
-    bh.magic              = kBurstCmdMagic;
-    bh.burst_id           = static_cast<uint16_t>(eng->ctrl_seq & 0xFFFFu);
-    bh.frame_idx          = 0u;
-    bh.total_frames       = 1u;
-    bh.slot               = static_cast<int32_t>(slot);
-    bh.start_pos          = start_pos;
-    bh.frame_tokens       = count;
-    bh.total_burst_tokens = count;
+// All ranks decode exactly the same prefill command. Keep one copy of the
+// current prompt on each worker, so even a 32K checkpoint needs no second
+// control transfer. Only an existing Radix hit can supply a nonzero start.
+constexpr uint16_t kPrefillSample = 1u << 7;
+constexpr uint16_t kPrefillProbes = 1u << 8;
 
-    const uint8_t nl = need_logits ? 1u : 0u;
-    const uint8_t pr = eng->record_probes ? 1u : 0u;
-    std::vector<uint8_t> body;
-    append_bytes(body, &bh, sizeof(bh));
-    append_bytes(body, &nl, sizeof(nl));
-    append_bytes(body, &pr, sizeof(pr));
-    append_bytes(body, toks, static_cast<size_t>(count) * sizeof(int32_t));
-
-    if (!send_ctrl_with_truncates(eng, StepOpcode::CMD_FORWARD_PREFILL, flags, count, body)) {
-        return false;
-    }
-
-    std::vector<WireRowMeta> rows(count);
-    for (uint32_t i = 0u; i < count; ++i) {
-        rows[i].slot       = static_cast<int32_t>(slot);
-        rows[i].pos        = start_pos + static_cast<int32_t>(i);
-        rows[i].token_id   = toks[i];
-        rows[i].parent_row = -1;
-    }
-    eng->last_active_slot = static_cast<int32_t>(slot);
-
-    auto* gpu      = gpu_engine::lookup_engine_gpu_runner(eng);
+bool execute_prefill_batch(s16_engine_s* eng, uint16_t flags, uint32_t n,
+                           const uint8_t* data, size_t bytes) {
+    if (!n || n > eng->slots.size()) return false;
+    auto* gpu = gpu_engine::lookup_engine_gpu_runner(eng);
     const auto* vt = gpu_engine::query_gpu_backend_vtable();
-    if (gpu && vt && vt->execute_forward) {
-        const uint32_t s_pos = static_cast<uint32_t>(std::max<int32_t>(0, start_pos));
-        if (!sync_gpu_slot_pages_for_range(eng, gpu, vt, slot, s_pos, s_pos + count - 1u)) {
-            return false;
+    auto& result = eng->last_fwd;
+    const bool sp16 = flags & kStepFlagSp16Ep16;
+    const bool sample = flags & kPrefillSample;
+    const bool probes = flags & kPrefillProbes;
+    const bool sharded = flags & gpu_engine::kStepFlagGpuShardedVerify;
+    if ((gpu && (!vt || !vt->execute_forward)) ||
+        (sharded && (!sample || probes || !gpu || !vt->verify_trees_sharded_gpu))) return false;
+
+    size_t cursor = 0u;
+    std::vector<WirePrefillSlice> slices(n);
+    std::vector<WireRowMeta> rows;
+    std::array<bool, S16_MAX_SLOTS> seen{};
+    result.prefill_sample = sample;
+    result.prefill_spans.assign(n, PrefillSpan{});
+    for (uint32_t i = 0; i < n; ++i) {
+        auto& s = slices[i];
+        if (!read_bytes(data, bytes, cursor, &s, sizeof(s)) || s.slot >= eng->slots.size() ||
+            seen[s.slot] || !s.count || s.start_pos != eng->kv_kda.slot_seq_lens[s.slot] ||
+            s.start_pos >= eng->init_cfg.max_model_len ||
+            s.count > eng->init_cfg.max_model_len - s.start_pos ||
+            rows.size() + s.count > eng->init_cfg.prefill_chunk_tokens ||
+            s.count > (bytes - cursor) / sizeof(int32_t)) return false;
+        seen[s.slot] = true;
+        auto& span = result.prefill_spans[i];
+        span.slot = s.slot;
+        span.first = static_cast<uint32_t>(rows.size());
+        span.count = s.count;
+        auto& prefix = eng->slots[s.slot].tokens;
+        if (eng->is_worker) {
+            if (prefix.size() != s.start_pos) return false;
+            prefix.resize(s.start_pos + s.count);
+            if (!read_bytes(data, bytes, cursor, prefix.data() + s.start_pos,
+                            s.count * sizeof(int32_t))) return false;
+        } else {
+            if (prefix.size() < s.start_pos + s.count) return false;
+            cursor += s.count * sizeof(int32_t);
         }
-        if (!vt->execute_forward(
-                gpu, eng->rdma_seq, rows.data(), count,
-                sp16_ep16, need_logits, eng->record_probes, true, eng->last_fwd)) {
-            return false;
+        for (uint32_t j = 0; j < s.count; ++j) {
+            const uint32_t pos = s.start_pos + j;
+            // Global parents let the packed conv kernel read each slot's
+            // own history on the first three tokens of a slice.
+            rows.push_back({static_cast<int32_t>(s.slot), static_cast<int32_t>(pos), prefix[pos],
+                            j ? static_cast<int32_t>(rows.size() - 1u) : -1});
         }
-        eng->kv_kda.slot_seq_lens[slot] = s_pos + count;
-        return true;
+        if (gpu && !sync_gpu_slot_pages_for_range(eng, gpu, vt, s.slot, s.start_pos,
+                                                   s.start_pos + s.count - 1u)) return false;
+    }
+    if (cursor != bytes) return false;
+    eng->last_active_slot = static_cast<int32_t>(slices.front().slot);
+    eng->record_probes = probes;
+
+    // Keep reservations private until the whole forward (including the
+    // DSpark ring update) has succeeded. Never publish a partially filled ID.
+    struct Reservations {
+        KdaSnapshotPool& pool;
+        std::vector<uint32_t> ids{};
+        ~Reservations() { for (const auto id : ids) pool.release(id); }
+    } reserved{eng->kv_kda.kda_snap_pool};
+    for (uint32_t i = 0; i < n; ++i) {
+        auto& span = result.prefill_spans[i];
+        const auto& s = slices[i];
+        for (uint32_t j = 0; j < 3u && s.snap_rows[j]; ++j) {
+            const uint32_t r = s.snap_rows[j];
+            if (r > s.count || (j && r <= s.snap_rows[j - 1u])) return false;
+            auto id = reserved.pool.alloc_snapshot();
+            while (id == kInvalidKdaSnapshotId && eng->kv_kda.radix_cache.evict_lru_leaves(1u))
+                id = reserved.pool.alloc_snapshot();
+            if (id == kInvalidKdaSnapshotId) break;
+            reserved.ids.push_back(id);
+            span.snap_ids[j] = id;
+            span.snap_rows[j] = r;
+            if (!gpu) {
+                auto& dst = eng->kv_kda.saved_kda_snapshots[id];
+                dst.compressed_bf16 = false;
+                dst.ssm_f32.resize(eng->kv_kda.slot_kda_ssm[s.slot].size());
+                dst.conv_bf16.resize(eng->kv_kda.slot_kda_conv[s.slot].size());
+            }
+        }
     }
 
-    return execute_distributed_forward(
-        eng->model_cfg, eng->topo, eng->weights, eng->kv_kda,
-        eng->fabric.get(), eng->rdma_seq,
-        rows.data(), count, sp16_ep16, need_logits, eng->record_probes, eng->last_fwd, true);
+    const uint32_t count = static_cast<uint32_t>(rows.size());
+    if (gpu) {
+        if (!vt->execute_forward(gpu, eng->rdma_seq, rows.data(), count,
+                                 sp16, sample && !sharded, probes, true, result)) return false;
+    } else if (!execute_distributed_forward(
+            eng->model_cfg, eng->topo, eng->weights, eng->kv_kda,
+            eng->fabric.get(), eng->rdma_seq,
+            rows.data(), count, sp16, sample, probes, result, true)) return false;
+
+    if (sharded) {
+        std::vector<WireTreeCmd> trees(n);
+        std::vector<gpu_engine::GpuVerifyTreeSamplingMeta> metas(n);
+        std::vector<gpu_engine::GpuVerifiedTreeResult> winners(n);
+        for (uint32_t i = 0; i < n; ++i) {
+            const auto& s = slices[i];
+            auto& t = trees[i];
+            t.slot = static_cast<int32_t>(s.slot);
+            t.base_pos = static_cast<int32_t>(s.start_pos + s.count - 1u);
+            t.num_nodes = 1u;
+            t.temperature = s.temperature;
+            t.top_p = s.top_p;
+            t.verify_mode = static_cast<uint8_t>(s.temperature <= 0 || s.top_k == 1
+                ? SpecVerifyMode::kGreedy : SpecVerifyMode::kSharedGumbel);
+            t.philox_seed = s.seed;
+            t.philox_step = 1u;
+            t.nodes[0] = {eng->slots[s.slot].tokens[t.base_pos], -1, 0u, 1.0f, 1.0f};
+            metas[i].top_k = s.top_k;
+        }
+        if (!vt->verify_trees_sharded_gpu(gpu, eng->rdma_seq, trees.data(),
+                                          metas.data(), n, winners.data())) return false;
+        result.certified_argmax_ids.resize(n);
+        for (uint32_t i = 0; i < n; ++i) result.certified_argmax_ids[i] = winners[i].bonus_token_id;
+    }
+
+    for (uint32_t i = 0; i < n; ++i) {
+        const auto& s = slices[i];
+        const auto& span = result.prefill_spans[i];
+        eng->kv_kda.slot_seq_lens[s.slot] = s.start_pos + s.count;
+        for (uint32_t j = 0; j < 3u && span.snap_rows[j]; ++j) {
+            const uint32_t tokens = s.start_pos + span.snap_rows[j];
+            const auto& pages = eng->kv_kda.slot_page_tables[s.slot];
+            if (tokens > pages.size() * kKvPageTokens || !eng->kv_kda.radix_cache.insert_exact_checkpoint(
+                    s.salt, eng->slots[s.slot].tokens.data(), tokens, pages.data(), span.snap_ids[j]))
+                return false;
+            ++eng->metrics.kda_snapshots_stored;
+        }
+    }
+    return true;
+}
+} // namespace
+
+bool cluster_bcast_prefill_batch(s16_engine_s* eng, const std::vector<WirePrefillSlice>& slices,
+                                 bool sp16, bool sample, bool sharded) {
+    uint16_t flags = kStepFlagCompactPrefill;
+    if (sp16) flags |= kStepFlagSp16Ep16;
+    if (sample) flags |= kPrefillSample;
+    if (eng->record_probes) flags |= kPrefillProbes;
+    if (sharded) flags |= gpu_engine::kStepFlagGpuShardedVerify;
+    std::vector<uint8_t> body;
+    for (const auto& s : slices) {
+        if (s.slot >= eng->slots.size() ||
+            static_cast<size_t>(s.start_pos) + s.count > eng->slots[s.slot].tokens.size()) return false;
+        append_bytes(body, &s, sizeof(s));
+        append_bytes(body, eng->slots[s.slot].tokens.data() + s.start_pos, s.count * sizeof(int32_t));
+    }
+    const auto n = static_cast<uint32_t>(slices.size());
+    return send_ctrl_with_truncates(eng, StepOpcode::CMD_FORWARD_PREFILL_BATCH, flags, n, body) &&
+           execute_prefill_batch(eng, flags, n, body.data(), body.size());
 }
 
 bool cluster_bcast_dspark_draft(
@@ -922,6 +1038,8 @@ bool cluster_worker_step_once(s16_engine_s* eng) {
         case StepOpcode::CMD_RESET_SLOT: {
             uint32_t sl = 0u;
             if (!read_bytes(payload.data(), cap, cursor, &sl, sizeof(sl))) return fail("command");
+            if (sl >= eng->slots.size()) return fail("slot");
+            eng->slots[sl].tokens.clear();
             eng->kv_kda.reset_slot(sl);
             if (gpu && vt && vt->reset_slot) {
                 vt->reset_slot(gpu, sl);
@@ -930,25 +1048,20 @@ bool cluster_worker_step_once(s16_engine_s* eng) {
         }
 
         case StepOpcode::CMD_PARK_SLOT_RADIX: {
-            uint32_t sl = 0u, nblks = 0u;
+            uint32_t sl = 0u, ntok = 0u;
             uint64_t salt = 0ULL;
             if (!read_bytes(payload.data(), cap, cursor, &sl, sizeof(sl)) ||
                 !read_bytes(payload.data(), cap, cursor, &salt, sizeof(salt)) ||
-                !read_bytes(payload.data(), cap, cursor, &nblks, sizeof(nblks))) {
+                !read_bytes(payload.data(), cap, cursor, &ntok, sizeof(ntok))) {
                 return fail("command");
             }
-            const size_t ntok = static_cast<size_t>(nblks) * kKvPageTokens;
+            if (!ntok || ntok != hdr.count || ntok > eng->init_cfg.max_model_len ||
+                ntok * sizeof(int32_t) != cap - cursor) return fail("park");
             std::vector<int32_t> toks(ntok);
             if (!read_bytes(payload.data(), cap, cursor, toks.data(), ntok * sizeof(int32_t))) {
                 return fail("command");
             }
-            const uint32_t kda_sid = capture_slot_kda_snapshot_any_backend(eng, sl);
-            if (kda_sid != kInvalidKdaSnapshotId) {
-                (void)eng->kv_kda.radix_cache.insert_checkpoint(
-                    salt, toks.data(), nblks, eng->kv_kda.slot_page_tables[sl].data(), kda_sid);
-                eng->kv_kda.kda_snap_pool.release(kda_sid);
-            }
-            return true;
+            return park_committed_prefix(eng, sl, salt, toks.data(), ntok) || fail("park");
         }
 
         case StepOpcode::CMD_RESUME_SLOT_RADIX: {
@@ -959,11 +1072,14 @@ bool cluster_worker_step_once(s16_engine_s* eng) {
                 !read_bytes(payload.data(), cap, cursor, &plen, sizeof(plen))) {
                 return fail("command");
             }
+            if (plen != hdr.count || plen > (cap - cursor) / sizeof(int32_t)) return fail("resume");
             std::vector<int32_t> toks(plen);
             if (!read_bytes(payload.data(), cap, cursor, toks.data(), static_cast<size_t>(plen) * sizeof(int32_t))) {
                 return fail("command");
             }
+            if (sl >= eng->slots.size()) return fail("slot");
             const auto hit = eng->kv_kda.radix_cache.match_longest_valid_prefix(salt, toks.data(), plen);
+            eng->slots[sl].tokens.assign(toks.begin(), toks.begin() + hit.matched_tokens);
             if (!hit.matched_tokens || hit.kda_snapshot_id == kInvalidKdaSnapshotId ||
                 !restore_slot_radix_hit_any_backend(
                     eng, sl, hit.mla_page_ids, hit.matched_tokens, hit.kda_snapshot_id)) return fail("restore");
@@ -993,51 +1109,9 @@ bool cluster_worker_step_once(s16_engine_s* eng) {
             return true;
         }
 
-        case StepOpcode::CMD_FORWARD_PREFILL: {
-            CompactPrefillBurstHeader bh{};
-            uint8_t nl = 0u, pr = 0u;
-            if (!read_bytes(payload.data(), cap, cursor, &bh, sizeof(bh)) || !bh.valid_magic() ||
-                !read_bytes(payload.data(), cap, cursor, &nl, sizeof(nl)) ||
-                !read_bytes(payload.data(), cap, cursor, &pr, sizeof(pr))) {
-                return fail("command");
-            }
-            std::vector<int32_t> toks(bh.frame_tokens);
-            if (!read_bytes(payload.data(), cap, cursor, toks.data(),
-                            static_cast<size_t>(bh.frame_tokens) * sizeof(int32_t))) {
-                return fail("command");
-            }
-            std::vector<WireRowMeta> rows(bh.frame_tokens);
-            for (uint32_t i = 0u; i < bh.frame_tokens; ++i) {
-                rows[i].slot       = bh.slot;
-                rows[i].pos        = bh.start_pos + static_cast<int32_t>(i);
-                rows[i].token_id   = toks[i];
-                rows[i].parent_row = -1;
-            }
-            eng->record_probes = (pr != 0u);
-
-            if (gpu && vt && vt->execute_forward) {
-                const uint32_t sl    = static_cast<uint32_t>(std::max<int32_t>(0, bh.slot));
-                const uint32_t s_pos = static_cast<uint32_t>(std::max<int32_t>(0, bh.start_pos));
-                if (!sync_gpu_slot_pages_for_range(eng, gpu, vt, sl, s_pos, s_pos + bh.frame_tokens - 1u)) {
-                    return fail("command");
-                }
-                if (!vt->execute_forward(
-                        gpu, eng->rdma_seq, rows.data(), bh.frame_tokens,
-                        (hdr.flags & kStepFlagSp16Ep16) != 0u,
-                        nl != 0u, pr != 0u, true, eng->last_fwd)) {
-                    return fail("prefill");
-                }
-                eng->kv_kda.slot_seq_lens[sl] = s_pos + bh.frame_tokens;
-                return true;
-            }
-
-            return execute_distributed_forward(
-                eng->model_cfg, eng->topo, eng->weights, eng->kv_kda,
-                eng->fabric.get(), eng->rdma_seq,
-                rows.data(), bh.frame_tokens,
-                (hdr.flags & kStepFlagSp16Ep16) != 0u,
-                nl != 0u, pr != 0u, eng->last_fwd, true);
-        }
+        case StepOpcode::CMD_FORWARD_PREFILL_BATCH:
+            return execute_prefill_batch(eng, hdr.flags, hdr.count, payload.data() + cursor,
+                                         cap - cursor) || fail("prefill");
 
         case StepOpcode::CMD_DRAFT_DSPARK: {
             if (!hdr.count || hdr.count > S16_MAX_SLOTS) return fail("draft_count");

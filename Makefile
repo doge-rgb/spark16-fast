@@ -6,7 +6,15 @@
 UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
 
-BUILD_DIR := build
+BACKEND ?= direct
+ifeq ($(BACKEND),direct)
+    BUILD_DIR := build
+else ifeq ($(BACKEND),cuda)
+    BUILD_DIR := build/cuda-ref
+else
+    $(error BACKEND must be direct or cuda)
+endif
+.DELETE_ON_ERROR:
 INC_DIRS  := -Iinclude
 
 ifeq ($(UNAME_S),Darwin)
@@ -44,7 +52,7 @@ SANITIZE_ASAN_FLAGS := -std=c++20 -O1 -g $(WARN_FLAGS) -fsanitize=address,undefi
 SANITIZE_TSAN_FLAGS := -std=c++20 -O1 -g $(WARN_FLAGS) -fsanitize=thread -fno-omit-frame-pointer $(INC_DIRS)
 
 # NVIDIA GB10 Blackwell (sm_121a) CUDA Toolchain Flags (Mandatory 'a' arch suffix for mxf8f6f4)
-NVCC               ?= nvcc
+NVCC               ?= $(if $(wildcard /usr/local/cuda/bin/nvcc),/usr/local/cuda/bin/nvcc,nvcc)
 NVCC_SM121_GENCODE := -gencode arch=compute_121a,code=sm_121a
 NVCC_PTXAS_FLAGS   := -Xptxas=-v,--warn-on-spills
 NVCCFLAGS          := -std=c++20 -O3 --cudart=static --expt-relaxed-constexpr $(NVCC_SM121_GENCODE) $(NVCC_PTXAS_FLAGS) \
@@ -115,21 +123,29 @@ $(BUILD_DIR)/libs16_cpu.$(SHLIB_EXT): $(ALL_CPU_HEADERS) $(CPU_SRCS) | $(BUILD_D
 lib-cpu: $(BUILD_DIR)/libs16_cpu.$(SHLIB_EXT)
 
 # Independent objects keep the GPU build incremental and allow bounded parallelism.
+FAST_CXXFLAGS := -std=c++20 -O3 -fPIC $(INC_DIRS) $(ARCH_FLAGS) $(IBVERBS_FLAGS)
 FAST_OBJS := $(addprefix $(BUILD_DIR)/fast/,$(addsuffix .o,$(CUDA_SRCS) $(CUDA_HOST_SRCS) $(CPU_SRCS)))
--include $(FAST_OBJS:.o=.d)
 
+ifeq ($(BACKEND),direct)
+include mk/direct.rules
+else
 $(BUILD_DIR)/fast/%.cu.o: %.cu Makefile
 	@mkdir -p $(@D)
 	$(NVCC) $(NVCCFLAGS) -MMD -MP -c $< -o $@
 
-$(BUILD_DIR)/fast/%.cpp.o: %.cpp Makefile
-	@mkdir -p $(@D)
-	$(CXX) -std=c++20 -O3 -fPIC $(INC_DIRS) $(ARCH_FLAGS) $(IBVERBS_FLAGS) -MMD -MP -c $< -o $@
-
 $(BUILD_DIR)/libs16_fast.$(SHLIB_EXT): $(FAST_OBJS)
 	$(NVCC) $(NVCCFLAGS) -shared -Xlinker -z -Xlinker nodelete $^ -o $@ $(IBVERBS_LIBS) $(HOST_LIBS)
+endif
 
-lib-cuda: $(BUILD_DIR)/libs16_fast.$(SHLIB_EXT)
+-include $(FAST_OBJS:.o=.d)
+$(BUILD_DIR)/fast/%.cpp.o: %.cpp Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(FAST_CXXFLAGS) -MMD -MP -c $< -o $@
+
+.PHONY: lib-fast gpu
+# Preserve the original deployment target name as an alias.
+lib-cuda lib-fast: $(BUILD_DIR)/libs16_fast.$(SHLIB_EXT)
+gpu: lib-fast s16-serve
 
 $(BUILD_DIR)/s16-pack-local: src/pack/part16_safetensors_loader.cpp src/pack/pack_vmm_loader.cpp $(ALL_CPU_HEADERS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -DS16_PACK_LOCAL_STANDALONE_MAIN $(filter %.cpp,$^) -o $@ $(HOST_LIBS)
@@ -148,4 +164,8 @@ test-asan: test-abi-asan $(MODULE_ASAN_TESTS)
 test-tsan: test-abi-tsan $(MODULE_TSAN_TESTS)
 
 clean:
+ifeq ($(BACKEND),direct)
+	@if [ -d "$(BUILD_DIR)" ]; then find "$(BUILD_DIR)" -mindepth 1 -maxdepth 1 ! -name cuda-ref -exec rm -rf {} +; fi
+else
 	rm -rf $(BUILD_DIR)
+endif

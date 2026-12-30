@@ -29,7 +29,7 @@ void print_usage(const char* prog) {
         "  --worker                  Run worker rank (1..W-1) lockstep loop (ZERO HTTP ports)\n"
         "  --rank <0..15>            Cluster canonical rank (default: 0)\n"
         "  --world-size <1..16>      Cluster world size W (default: 16)\n"
-        "  --ep-size <8|16>          MoE Expert-Parallel group size (default: world-size)\n"
+        "  --ep-size <8|16>          MoE group size (default: checkpoint layout)\n"
         "  --moe-tp-size <1|2>       MoE Tensor-Parallel group size (default: 1)\n"
         "  --pack <path>             Path to rank{r}.s16p weight shard\n"
         "  --dspark-pack <path>      Optional Inferact/Kimi-K3.1-Pro-DSpark pack path\n"
@@ -41,7 +41,7 @@ void print_usage(const char* prog) {
         "  --kv-pool-tokens <tokens> OwnerCache MLA/DSA pool size (default: 1049600)\n"
         "  --replicate-mla           Store all MLA pages per GPU (extra 13,776 bytes per pool token)\n"
         "  --max-tree-nodes <1..32>  Tree-DSpark speculative node cap (default: 24)\n"
-        "  --prefill-chunk <tokens>  Chunked SP=16+EP=16 prefill slice (default: 2048)\n"
+        "  --prefill-chunk <tokens>  SP=16 prefill slice for EP8 or EP16 (default: 4800)\n"
         "  --sim-fabric              Use in-process SimulatedK2K8Fabric (host testing)\n"
         "  --cpu-backend             Execute layers via CPU reference oracle\n"
         "  --micro-16rank            Use synthetic micro_16rank() model geometry\n"
@@ -80,7 +80,7 @@ int main(int argc, char** argv) {
     init_cfg.max_model_len        = S16_K31_MAX_POSITION_EMBEDDINGS;
     init_cfg.kv_pool_tokens       = S16_K31_VERIFIED_KV_POOL_TOKENS;
     init_cfg.max_tree_nodes       = 24u;
-    init_cfg.prefill_chunk_tokens = 2048u;
+    init_cfg.prefill_chunk_tokens = 4800u;
     init_cfg.init_flags           = S16_INIT_FLAG_DSPARK | S16_INIT_FLAG_VISION | S16_INIT_FLAG_VRM_PACE;
     init_cfg.uma_free_floor_bytes = S16_GB10_UMA_SAFE_FLOOR_BYTES;
     init_cfg.vrm_pace_hold_c      = S16_GB10_VRM_PACE_HOLD_C;
@@ -209,6 +209,8 @@ int main(int argc, char** argv) {
         worker_mode = true;
         init_cfg.init_flags |= S16_INIT_FLAG_WORKER;
     }
+    // An omitted group size accepts the checkpoint topology.
+    if (init_cfg.ep_size == 16u) init_cfg.init_flags |= S16_INIT_FLAG_REQUIRE_EP16;
     if (init_cfg.ep_size == 0u && init_cfg.moe_tp_size == 0u) {
         init_cfg.ep_size     = init_cfg.world_size;
         init_cfg.moe_tp_size = 1u;

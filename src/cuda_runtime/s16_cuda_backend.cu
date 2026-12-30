@@ -16,6 +16,7 @@ namespace s16::cuda_runtime {
  * 1. Dynamic CUDA Driver VMM Loader (Zero hard -lcuda link dependency!)
  * ============================================================================ */
 
+#ifndef S16_DIRECT
 struct CudaVmmApi {
     using PfnMemCreate      = CUresult (*)(CUmemGenericAllocationHandle*, size_t, const CUmemAllocationProp*, unsigned long long);
     using PfnMemRelease     = CUresult (*)(CUmemGenericAllocationHandle);
@@ -63,6 +64,7 @@ struct CudaVmmApi {
         return s_api;
     }
 };
+#endif
 
 /* ============================================================================
  * 2. GB10 LPDDR5x UMA Safety Floor Guard (/proc/meminfo MemAvailable >= 8 GiB)
@@ -105,6 +107,7 @@ bool DeviceWeightSlabAllocator::allocate(
     }
     (void)cudaSetDevice(device_ordinal);
 
+#ifndef S16_DIRECT
     const auto& vmm = CudaVmmApi::instance();
     if (vmm.ready) {
         CUmemAllocationProp prop{};
@@ -141,6 +144,7 @@ bool DeviceWeightSlabAllocator::allocate(
             }
         }
     }
+#endif
 
     void* p = nullptr;
     if (cudaMalloc(&p, nbytes) != cudaSuccess || !p) {
@@ -154,12 +158,15 @@ bool DeviceWeightSlabAllocator::allocate(
 
 void DeviceWeightSlabAllocator::release() noexcept {
     if (!ptr_) return;
+#ifndef S16_DIRECT
     if (using_vmm_) {
         const auto& vmm = CudaVmmApi::instance();
         (void)vmm.mem_unmap(vmm_dptr_, size_);
         (void)vmm.mem_release(vmm_hdl_);
         (void)vmm.addr_free(vmm_dptr_, size_);
-    } else {
+    } else
+#endif
+    {
         (void)cudaFree(ptr_);
     }
     ptr_       = nullptr;
@@ -178,6 +185,14 @@ bool ElasticOwnerCacheVmmAllocator::reserve_constant_va(size_t max_bytes, int de
     device_ordinal_ = device_ordinal;
     (void)cudaSetDevice(device_ordinal_);
 
+#ifdef S16_DIRECT
+    if (max_bytes > SIZE_MAX - (slab_bytes_ - 1u)) return false;
+    reserved_bytes_ = ((max_bytes + slab_bytes_ - 1u) / slab_bytes_) * slab_bytes_;
+    if (direct::reserve_va(&base_dptr_, reserved_bytes_) != cudaSuccess) {
+        reserved_bytes_ = 0u;
+        return false;
+    }
+#else
     const auto& vmm = CudaVmmApi::instance();
     if (!vmm.ready) return false;
 
@@ -199,12 +214,26 @@ bool ElasticOwnerCacheVmmAllocator::reserve_constant_va(size_t max_bytes, int de
         reserved_bytes_ = 0u;
         return false;
     }
+#endif
     return true;
 }
 
 bool ElasticOwnerCacheVmmAllocator::resize_mapped_bytes(size_t target_bytes, uint64_t uma_floor) {
     if (reserved_bytes_ == 0u || target_bytes > reserved_bytes_) return false;
     const size_t target_slabs = (target_bytes + slab_bytes_ - 1u) / slab_bytes_;
+#ifdef S16_DIRECT
+    // Keep all captured addresses stable as the physical KV pool grows.
+    while (slabs_.size() < target_slabs) {
+        const auto va = base_dptr_ + slabs_.size() * slab_bytes_;
+        if (!verify_uma_allocation_headroom(slab_bytes_, uma_floor) ||
+            direct::map_slab(va, slab_bytes_) != cudaSuccess) return false;
+        slabs_.push_back(va);
+    }
+    while (slabs_.size() > target_slabs) {
+        if (direct::unmap_slab(slabs_.back(), slab_bytes_) != cudaSuccess) return false;
+        slabs_.pop_back();
+    }
+#else
     const auto& vmm = CudaVmmApi::instance();
 
     while (slabs_.size() < target_slabs) {
@@ -238,13 +267,18 @@ bool ElasticOwnerCacheVmmAllocator::resize_mapped_bytes(size_t target_bytes, uin
         (void)vmm.mem_unmap(off_ptr, slab_bytes_);
         (void)vmm.mem_release(hdl);
     }
+#endif
     return true;
 }
 
 void ElasticOwnerCacheVmmAllocator::shutdown() noexcept {
     if (reserved_bytes_ == 0u) return;
     (void)resize_mapped_bytes(0u, 0ULL);
+#ifdef S16_DIRECT
+    (void)direct::free_va(base_dptr_, reserved_bytes_);
+#else
     (void)CudaVmmApi::instance().addr_free(base_dptr_, reserved_bytes_);
+#endif
     base_dptr_      = 0ULL;
     reserved_bytes_ = 0u;
 }
@@ -262,6 +296,15 @@ bool CoherentHostNumaDirectMrAllocator::allocate_raw_coherent(
     if (nbytes == 0u || !verify_uma_allocation_headroom(nbytes, 0u)) return false;
     (void)cudaSetDevice(device_ordinal);
 
+#ifdef S16_DIRECT
+    (void)host_numa_id;
+    // A requested cached mapping must pass the registered-plane startup
+    // probe. Never silently substitute the default mapping in such a run.
+    if (direct::force_cached_requested()) {
+        if (direct::alloc_coherent(&base_ptr_, nbytes) != cudaSuccess || !base_ptr_) return false;
+        size_ = nbytes;
+    }
+#else
     const auto& vmm = CudaVmmApi::instance();
     if (vmm.ready) {
         CUmemAllocationProp prop{};
@@ -306,6 +349,7 @@ bool CoherentHostNumaDirectMrAllocator::allocate_raw_coherent(
             }
         }
     }
+#endif
 
     if (!base_ptr_) {
         void* p = nullptr;
@@ -345,12 +389,15 @@ bool CoherentHostNumaDirectMrAllocator::allocate_and_init(
 
 void CoherentHostNumaDirectMrAllocator::release() noexcept {
     if (!base_ptr_) return;
+#ifndef S16_DIRECT
     if (using_vmm_) {
         const auto& vmm = CudaVmmApi::instance();
         (void)vmm.mem_unmap(vmm_dptr_, size_);
         (void)vmm.mem_release(vmm_hdl_);
         (void)vmm.addr_free(vmm_dptr_, size_);
-    } else {
+    } else
+#endif
+    {
         (void)cudaFreeHost(base_ptr_);
     }
     base_ptr_  = nullptr;
@@ -367,6 +414,12 @@ bool S16CudaMultiStreamRuntime::init(int device_ordinal) {
     shutdown();
     if (cudaSetDevice(device_ordinal) != cudaSuccess) return false;
 
+#ifdef S16_DIRECT
+    // RELEASE0 starts the host collective. Shared work remains on this same
+    // queue, before the acquire that protects the first dependent consumer.
+    if (cudaStreamCreateWithPriority(&compute_stream_, cudaStreamNonBlocking, 0) != cudaSuccess) return false;
+    shared_stream_ = wormhole_stream_ = compute_stream_;
+#else
     int lo_prio = 0, hi_prio = 0;
     (void)cudaDeviceGetStreamPriorityRange(&lo_prio, &hi_prio);
 
@@ -378,14 +431,17 @@ bool S16CudaMultiStreamRuntime::init(int device_ordinal) {
     if (cudaEventCreateWithFlags(&ev_join_shared_, cudaEventDisableTiming) != cudaSuccess) return false;
     if (cudaEventCreateWithFlags(&ev_fork_wormhole_, cudaEventDisableTiming) != cudaSuccess) return false;
     if (cudaEventCreateWithFlags(&ev_join_wormhole_, cudaEventDisableTiming) != cudaSuccess) return false;
-
-    // Create handles before any graph capture or large weight allocation.
-    (void)kernels::register_blas_stream(compute_stream_);
-    (void)kernels::register_blas_stream(shared_stream_);
+#endif
     initialized_ = true;
     return true;
 }
 
+#ifdef S16_DIRECT
+bool S16CudaMultiStreamRuntime::fork_shared_stream() noexcept { return initialized_; }
+bool S16CudaMultiStreamRuntime::join_shared_stream() noexcept { return initialized_; }
+bool S16CudaMultiStreamRuntime::begin_overlapped_moe_streams() noexcept { return initialized_; }
+bool S16CudaMultiStreamRuntime::join_overlapped_moe_streams() noexcept { return initialized_; }
+#else
 bool S16CudaMultiStreamRuntime::fork_shared_stream() noexcept {
     if (!initialized_) return false;
     if (cudaEventRecord(ev_fork_shared_, compute_stream_) != cudaSuccess) return false;
@@ -413,6 +469,7 @@ bool S16CudaMultiStreamRuntime::join_overlapped_moe_streams() noexcept {
     if (cudaStreamWaitEvent(compute_stream_, ev_join_wormhole_, 0u) != cudaSuccess) return false;
     return true;
 }
+#endif
 
 bool S16CudaMultiStreamRuntime::begin_graph_capture(uint32_t active_rows) noexcept {
     const uint32_t bkt_m = sm121::select_graph_bucket_m(active_rows);
@@ -530,12 +587,14 @@ void S16CudaMultiStreamRuntime::destroy_bucket(size_t idx) noexcept {
 
 void S16CudaMultiStreamRuntime::shutdown() noexcept {
     invalidate_all_graphs();
-    if (compute_stream_) kernels::unregister_blas_stream(compute_stream_);
-    if (shared_stream_) kernels::unregister_blas_stream(shared_stream_);
+#ifdef S16_DIRECT
+    shared_stream_ = wormhole_stream_ = nullptr;
+#else
     if (ev_fork_shared_)   { (void)cudaEventDestroy(ev_fork_shared_);   ev_fork_shared_   = nullptr; }
     if (ev_join_shared_)   { (void)cudaEventDestroy(ev_join_shared_);   ev_join_shared_   = nullptr; }
     if (ev_fork_wormhole_) { (void)cudaEventDestroy(ev_fork_wormhole_); ev_fork_wormhole_ = nullptr; }
     if (ev_join_wormhole_) { (void)cudaEventDestroy(ev_join_wormhole_); ev_join_wormhole_ = nullptr; }
+#endif
     if (compute_stream_)   { (void)cudaStreamDestroy(compute_stream_);  compute_stream_   = nullptr; }
     if (shared_stream_)    { (void)cudaStreamDestroy(shared_stream_);   shared_stream_    = nullptr; }
     if (wormhole_stream_)  { (void)cudaStreamDestroy(wormhole_stream_); wormhole_stream_  = nullptr; }

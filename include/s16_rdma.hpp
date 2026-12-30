@@ -167,6 +167,11 @@ struct DirectSlabLayout {
     size_t relay_ctrl_bytes;
     size_t relay_buf_offset;
     size_t relay_slot_stride;
+    // GPU producers and consumers may exchange BF16 directly through
+    // these disjoint registered planes. Ring and relay storage stays private.
+    size_t reduce_tx_offset;
+    size_t reduce_rx_offset;
+    size_t reduce_plane_bytes;
     size_t total_slab_bytes;
 
     static constexpr size_t align_up(size_t v, size_t a) noexcept {
@@ -175,7 +180,8 @@ struct DirectSlabLayout {
 
     static constexpr DirectSlabLayout compute(
         uint32_t world_size,
-        size_t max_collective_payload_bytes) noexcept
+        size_t max_collective_payload_bytes,
+        size_t reduce_bytes = 0u) noexcept
     {
         DirectSlabLayout L{};
         const size_t aligned_payload = align_up(max_collective_payload_bytes, 4096u);
@@ -203,7 +209,10 @@ struct DirectSlabLayout {
             static_cast<size_t>(DirectRelayConfig::kRingSlots) * L.relay_slot_stride;
 
         /* Align full slab to 2 MiB CUDA VMM HOST_NUMA granularity */
-        L.total_slab_bytes  = align_up(L.relay_buf_offset + relay_total, 2097152u);
+        L.reduce_tx_offset   = L.relay_buf_offset + relay_total;
+        L.reduce_plane_bytes = align_up(reduce_bytes, 4096u);
+        L.reduce_rx_offset   = L.reduce_tx_offset + L.reduce_plane_bytes;
+        L.total_slab_bytes   = align_up(L.reduce_rx_offset + L.reduce_plane_bytes, 2097152u);
         return L;
     }
 
@@ -222,6 +231,15 @@ struct DirectSlabLayout {
         return rx_base_offset +
                static_cast<size_t>(slot_idx) * rx_per_slot_bytes +
                static_cast<size_t>(src_peer_rank) * rx_per_peer_bytes;
+    }
+
+    // SP16 reserves the first 1/16 of RX for the local RS result. A
+    // compressed gather can land directly in the remainder of that plane.
+    constexpr size_t sp_gather_offset() const noexcept {
+        return reduce_rx_offset + reduce_plane_bytes / 16u;
+    }
+    constexpr bool can_gather_sp(size_t shard_bytes) const noexcept {
+        return shard_bytes && shard_bytes <= (reduce_plane_bytes - reduce_plane_bytes / 16u) / 16u;
     }
 
     constexpr size_t ctrl_slot_offset(uint32_t ctrl_slot_idx) const noexcept {
@@ -246,6 +264,11 @@ struct DirectSlabLayout {
         mix(ctrl_ring_offset);
         mix(relay_ctrl_offset);
         mix(relay_slot_stride);
+        if (reduce_plane_bytes) {
+            mix(reduce_tx_offset);
+            mix(reduce_rx_offset);
+            mix(reduce_plane_bytes);
+        }
         mix(total_slab_bytes);
         return h;
     }
@@ -402,6 +425,14 @@ public:
 
     /* Data-Plane Collectives on K_2 □ K_8 */
 
+    // Startup EP16 reshard. All 16 ranks call in the same order with the
+    // same sequence and byte count. Buffers must be CPU-accessible outside
+    // the fabric slab and either disjoint or exactly in-place. On failure
+    // discard the destination and abort startup.
+    virtual bool exchange_sibling_bytes(uint64_t, const void*, void*, size_t) {
+        return false;
+    }
+
     /* 1-Hop Intra-Switch Sibling Exchange (pos ^ 1, EP=8 MoE-TP=2 PAIR_LOCAL) */
     virtual bool pair_local_ar2_f32_to_bf16(
         uint64_t seq,
@@ -409,7 +440,11 @@ public:
         bf16_t* out_reduced_bf16,
         size_t num_elems) = 0;
 
-    /* 2-Hop AllGather (PAIR_AG16: S/16 -> S; Hop 1 Direct <=256B inline, Hop 2 Switch AG8) */
+    /* 2-Hop AllGather (PAIR_AG16: S/16 -> S; Hop 1 Direct <=256B inline, Hop 2 Switch AG8)
+     * For SP16, all 16 ranks may select sp_gather_offset() as destination
+     * immediately after rs16_bf16. Finish reading the result before the next
+     * RS. That RS synchronizes every peer before this area can be reused.
+     * All other gathers must use ordinary caller-owned output storage. */
     virtual bool pair_ag16(
         uint64_t seq,
         const void* local_shard,
@@ -423,9 +458,12 @@ public:
         bf16_t* out_local_shard,
         size_t total_elems) = 0;
 
-    /* Adaptive 2-Hop (<=64 KiB: DIRECT_AR2 -> SWITCH_FULL_AR8) /
-     * 3-Hop (>64 KiB: SWITCH_RS8 -> DIRECT_AR2 -> SWITCH_AG8 with 7-phase K8 XOR >512 KiB)
-     * 0-ULP Canonical Balanced-Tree AllReduce */
+    /* Adaptive 2-Hop (default <=28 KiB: DIRECT_AR2 -> SWITCH_FULL_AR8) /
+     * 3-Hop (SWITCH_RS8 -> DIRECT_AR2 -> SWITCH_AG8 with 7-phase K8 XOR >512 KiB)
+     * 0-ULP Canonical Balanced-Tree AllReduce.
+     * For dedicated MR planes all ranks must pass their own reduce_tx_offset
+     * and reduce_rx_offset bases together with the same in-bounds count.
+     * Otherwise every rank uses the ordinary ring staging path. */
     virtual bool ar16_bf16(
         uint64_t seq,
         const bf16_t* local_partial,
@@ -475,6 +513,11 @@ public:
         const void* local_q_slice,
         size_t slice_bytes,
         void* out_owner_joined_8x /* populated on rank where island_pos == mla_ordinal % 8 */) = 0;
+
+    // In-place island broadcast. First uint32_t is total bytes including
+    // the length field. All ranks must supply the same capacity.
+    virtual bool owner_cache_broadcast(
+        uint64_t seq, uint32_t mla_ordinal, void* packet, size_t capacity) = 0;
 
     virtual bool owner_cache_scatter_outputs(
         uint64_t seq,

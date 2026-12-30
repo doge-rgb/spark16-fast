@@ -1,6 +1,6 @@
 # Building and running spark16-fast on 16 GB10 nodes
 
-**2026-12-26 · Live qualification is underway.** The CUDA 13.0.88 `sm_121a` build passed the binary audit and GPU parity tests, including rank 0’s layer 1 with real weights at `M=1, 8, 24`. See [qualification criteria](parity-and-qualification.md) for the separate 93-layer, quality and performance checks.
+See the [Direct runtime notes](direct-blackwell.md) for supported hardware, [qualification criteria](parity-and-qualification.md) for acceptance checks and [current measurements](direct-qualification.md) for results.
 
 The serving profile reads the existing `part16` and draft checkpoints directly. Keep all model directories read-only. Put build products, logs, temporary files and benchmark receipts in separate locations. Use a bounded launcher and preserve unrelated services, containers and clock policies.
 
@@ -19,14 +19,15 @@ For additional instrumentation, `make test-asan` and `make test-tsan` run saniti
 
 ### GB10 build
 
-Build once on the rank 0 GB10 host (`spark-07`) with driver `580.196.07`. Pin both `nvcc` and the CUDA binary tools to the 13.0 installation, even when a different driver or toolkit is installed on another rank. The compiler version must report `V13.0.88`. The Makefile targets `compute_121a` and `sm_121a` and links `libibverbs` when the development headers are present. No `libnuma` development package is required.
+Build one matching server and library on a GB10 host with the CUDA 13 toolkit and libibverbs development headers. Distribute that pair to every rank. The default Direct backend packs offline `sm_121a` code. The CUDA reference build and GPU operator parity program live under `build/cuda-ref`.
 
 ```bash
-export PATH="/usr/local/cuda-13.0/bin:$PATH"
-export NVCC=/usr/local/cuda-13.0/bin/nvcc
-"$NVCC" --version
-make lib-cuda build/s16-serve s16-parity-harness s16-pack-local build/test_cuda_sm121_gpu_parity
-python3 tools/audit_sm121_kernels.py --selftest --binary build/libs16_fast.so
+export PATH="/usr/local/cuda/bin:$PATH"
+nvcc --version
+make BACKEND=direct audit
+make BACKEND=direct check-direct
+make BACKEND=cuda gpu s16-parity-harness s16-pack-local build/cuda-ref/test_cuda_sm121_gpu_parity
+python3 tools/audit_sm121_kernels.py --selftest --binary build/cuda-ref/libs16_fast.so
 ```
 
 Inspect `ptxas` output for zero spills. Preserve the `101,376 B` per-block shared-memory limit. Use `__float_as_uint` and `__uint_as_float` on the device behind `__CUDA_ARCH__` when reinterpreting floating-point bits. CUDA 13.0.88 can silently miscompile a device-side `std::bit_cast`.
@@ -41,7 +42,7 @@ Inspect `ptxas` output for zero spills. Preserve the `101,376 B` per-block share
 ```bash
 TARGET=/srv/models/Kimi-K3.1-Pro-DERISKED-v2-part16
 DRAFT=/srv/models/Kimi-K3.1-Pro-DSpark
-./build/test_cuda_sm121_gpu_parity --real-part16 "$TARGET"
+./build/cuda-ref/test_cuda_sm121_gpu_parity --real-part16 "$TARGET"
 ```
 
 Run the GPU test on a build host with sufficient free memory. It exercises the rank 0 shard using seeded activations. Serving this layout needs no on-disk conversion, repacking or cache files in the checkpoint tree. The public `.s16p` tooling supports a separate offline format.
@@ -52,7 +53,7 @@ The [example topology](../scripts/cluster16.conf.example) uses logical hosts and
 
 ```bash
 python3 scripts/fleet_preflight.py --config scripts/cluster16.conf.example --offline-selftest
-./scripts/cluster_start.sh --config scripts/cluster16.conf.example --ep-size 8 --max-tree-nodes 16 --dry-run
+./scripts/cluster_start.sh --config scripts/cluster16.conf.example --backend direct --ep-size 8 --max-tree-nodes 24 --dense-mxfp8 --dry-run
 ```
 
 Before deploying the read-only profile, check all 16 nodes.
@@ -68,18 +69,18 @@ Before deploying the read-only profile, check all 16 nodes.
 
 ## 4. Launch and verify the read-only profile
 
-Start workers on ranks `1..15` and the coordinator on rank 0 through the deployment’s lifecycle scripts. The equivalent per-rank arguments below illustrate the `C=64`, `W<=16` profile. Set `RANK`, `CONFIG` and `BIN_DIR` for the local process. Supply the coordinator’s credential at runtime through the named environment variable.
+Start workers on ranks `1..15` and the coordinator on rank 0 through the deployment’s lifecycle scripts. The equivalent per-rank arguments below illustrate the `C=32`, `W<=24` profile. Set `RANK`, `CONFIG` and `BIN_DIR` for the local process. Supply the coordinator’s credential at runtime through the named environment variable.
 
 ```bash
 args=(
   --lib "$BIN_DIR/libs16_fast.so" --cluster-conf "$CONFIG"
   --rank "$RANK" --world-size 16 --ep-size 8 --moe-tp-size 2
   --pack "$TARGET" --dspark-pack "$DRAFT" --tokenizer "$TARGET/tiktoken.model"
-  --max-slots 64 --max-tree-nodes 16 --prefill-chunk 2048
+  --max-slots 32 --max-tree-nodes 24 --prefill-chunk 4800
   --gpc-clock-mhz 2200 --vrm-pace-c 81.5
 )
 if [[ "$RANK" == 0 ]]; then
-  args+=(--host 127.0.0.1 --port 8199 --api-key-env S16_ENDPOINT_KEY)
+  args+=(--host 127.0.0.1 --port 8199 --http-threads 34 --api-key-env S16_ENDPOINT_KEY)
 else
   args+=(--worker)
 fi

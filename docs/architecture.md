@@ -1,8 +1,10 @@
 # System & `sm_121a` Runtime Architecture (`spark16-fast`)
 
-**2026-12-26 · Live qualification is underway** on 16 NVIDIA GB10 Spark nodes (`spark-00` through `spark-15`). The CUDA 13.0.88 `sm_121a` build passed the binary audit and GPU parity tests, including a real-weight layer 1 check at `M=1, 8, 24` on rank 0. [Qualification criteria](parity-and-qualification.md) distinguish that check from 93-layer SGLang parity, end-to-end quality and [matched serving measurements](roofline-and-targets.md).
+The [Direct backend](direct-blackwell.md) is the default on GB10. A separate CUDA build runs the same model and transport for comparison.
 
-The live `part16` profile uses 16-way tensor parallelism for attention, eight expert groups and two ranks per expert. Each rank holds 112 half-experts with an intermediate width of 1,536. `C` denotes active slots, `W` counts tree nodes including the anchor, and `M` counts active rows in a forward pass. A prefill batch contains consecutive positions from one slot. A verification batch can contain trees of different widths across slots.
+The [Phase 3c Direct MXFP8 run](direct-qualification.md#phase-3c-qualification-on-2026-12-30) passed 6/6 decode width comparisons, 4/4 retrieval checks and 15/15 agent checks. Default `max` quality remained **3/4** after restoring the wide MoE threshold to 33. A [separate width-1 run](direct-qualification.md#width-1-diagnostic-at-max-effort) passed **4/4** at the same effort. Both Chinese QA requests used 128 prefill rows. The default run produced 15 Chinese characters and width 1 produced 665. The service retains its width cap of 24.
+
+The live `part16` profile uses 16-way tensor parallelism for attention, eight expert groups and two ranks per expert. Each rank holds 112 half-experts with an intermediate width of 1,536. `C` denotes active slots, `W` counts tree nodes including the anchor, and `M` counts active rows in a forward pass. A packed prefill batch contains a contiguous span per slot. A verification batch can contain trees of different widths across slots.
 
 ---
 
@@ -10,7 +12,39 @@ The live `part16` profile uses 16-way tensor parallelism for attention, eight ex
 
 Default eight-way ownership distributes the MLA pages. The optional `--replicate-mla` mode stores all 24 layers per rank, computes the same sparse attention on six local heads and bypasses query gathering and context scattering. For a 131,072-token pool, the extra 21 layers cost 1.68 GiB per rank. Both modes use the same page mapping, causal tree mask, copy-on-write and accepted-path commit.
 
-When a latent down-projection shard ends on a 32-element boundary, the producer rounds to BF16 and encodes the same MXFP8 blocks before exchanging them. Each 224-element shard sends 224 E4M3 values and seven UE8M0 scale bytes. The receiver restores both planes in row order. Router logits retain FP32 precision. Unaligned shards and the separate sequence-parallel path retain the BF16 gather.
+When a latent down-projection shard ends on a 32-element boundary, the producer rounds to BF16 and encodes the same MXFP8 blocks before exchanging them. Each 224-element shard sends 224 E4M3 values and seven UE8M0 scale bytes. The receiver restores both planes in row order. Router logits retain FP32 precision. Unaligned shards retain the BF16 gather.
+
+### OwnerCache and prefill attention
+
+For decode and short prefill, the K3.1 production path gathers absorbed BF16
+queries and scatters BF16 contexts within each island. The owner kernel reads
+and writes these types directly. The softmax and split merge still use FP32.
+
+At 256 or more prefill rows, each rank computes its six local heads. Long
+contexts keep the distributed DSA score calculation. The owner gathers
+the selected indices, assigns one compact ID per referenced physical slot
+and [broadcasts the entries and remapped rows](k2k8-roce-collectives.md)
+within the island. It preserves key order, duplicates and masks in each
+row. Every rank uses the same BF16 rounding points as the owner path.
+
+The temporary replica reuses the shared expert output buffer before the
+feed-forward stage. Its capacity is the smaller of 65,535 entries and the
+number of 656-byte entries that fit in that buffer. If the sum of visible
+lengths exceeds capacity, each tile allows for 2,048 distinct keys per query
+and runs the same unsplit attention calculation. A configuration with too
+little projection scratch for a physical slot map uses the owner path.
+
+### Sequence-parallel prefill
+
+At 96 or more packed prefill rows, both EP8/TP2 and EP16/TP1 use 16-way sequence parallelism on the production GPU path. From 96 through 255 rows, MLA still uses the BF16 owner gather and scatter. The scheduler counts real tokens. The reduction planes round the row count up to the next multiple of 16 and zero any extra rows. Those rows have no slot, page address, recurrence, snapshot or output. Rank `r` owns a contiguous range starting at `r × ceil(M / 16)`. A rank with no real rows still participates in every exchange.
+
+1. After attention projection each rank reduces its portion of the 7,168-channel output. It updates its residual history, normalizes and runs the replicated BF16 router locally. The MXFP8 gather sends 7,392 bytes for each hidden row and 96 bytes for the top-16 IDs and FP32 weights. Every rank builds its local expert work list from these selections.
+2. After expert combination, the ranks reduce-scatter the 3,584-channel latent output. They normalize locally, then gather 3,696 bytes per MXFP8 row for the up-projection.
+3. The shared and routed projection sum uses the same 7,168-channel reduce-scatter as attention. The next layer processes its local residual and gathers the normalized rows. The final layer retains the draft tap for each prompt row and normalizes only the logit-producing ends of the completed spans.
+
+Unpacked projections and BF16 mode have a BF16 exchange path. Draft tap payloads retain BF16 precision. The GPU keeps the expert lists and projection workspaces. The CPU drives the [registered transport and canonical reductions](k2k8-roce-collectives.md).
+
+The 16-node launcher requests 4,800 prefill rows by default for Direct and 2,048 for CUDA. An explicit `--prefill-chunk` takes precedence. The activation allocator reserves MLA query replicas before negotiating the largest safe prefill chunk across ranks. It leaves 512 MiB above the configured free-memory floor for graphs and DSA scratch. Attention, expert intermediates and output scratch reuse a region at disjoint times. Residual history and inputs shared with another stream live outside that region.
 
 ## 1. Two-Layer Process Architecture & Layout-Locked C ABI (`v1`)
 
@@ -40,8 +74,8 @@ flowchart LR
 ### 1.1 Symmetric Lockstep Replica Invariant
 - **Rank 0 (`spark-07`)** schedules requests, distributes Philox4x32 seeds and coordinates pacing. It serves HTTP and SSE on `127.0.0.1:8199` by default. External binding requires `--allow-remote-bind`.
 - **Workers on ranks `1..15`** launch with `--worker` and expose no HTTP ports. The wired fabric carries collective payloads. Measure management traffic separately from the four HCA counters on each node.
-- **Rank agreement** depends on each rank applying the same step header and payload. Ranks independently assign slots and 64-token KV pages using `LowestFreeBitmap` in [the KV state manager](../include/s16_kv_state.hpp). The ABI supports up to 256 slots. The qualification profile budgets 64.
-- **Segmented CUDA Graphs** require an eligible exact row bucket of at most 32 rows, slot 0 only, a short context, no vision rows and no probes. The runtime also supports uncaptured execution for prefill, long contexts and multi-slot verification.
+- **Rank agreement** depends on each rank applying the same step header and payload. Ranks independently assign slots and 64-token KV pages using `LowestFreeBitmap` in [the KV state manager](../include/s16_kv_state.hpp). The ABI supports up to 256 slots. The measured Direct configuration reserves 32 slots.
+- **Captured commands** support exact row counts up to 255 for packed prefill and 256 for multi-slot verification with OwnerCache. Shape keys include span count, attention stride, sampling and reduction mode. Device buffers receive current positions and parents before replay. Vision and layer probes use eager execution. Smaller segment captures also require slot zero, a short context and an eligible bucket.
 
 ### 1.2 Compile-Time C ABI Layout Locks
 The public [C header](../include/s16_fast.h) checks the size and alignment of each ABI structure at compile time in C11 and C++20.
@@ -67,9 +101,27 @@ The [control protocol](../include/s16_ctrl_wire.hpp) checks that the ranks agree
 3. **Memory registration.** Ranks exchange 32-byte `DirectSlabMrInfo` records containing virtual base addresses, switch and direct remote keys, and the coherent slab layout checksum.
 4. **Agreement.** The 64-byte `StartupAgreement` records include the ABI and protocol revisions, parallelism, feature flags, MTU and digests. The minimum available memory across ranks governs admission with an `8 GiB` floor.
 
+### Optional EP16 conversion
+
+With an EP8/TP2 SafeTensors directory, `--ep-size 16` requests an in-memory conversion
+after agreement and before allocation of inference state. The agreement
+includes the request and the source layout. Each pair of adjacent ranks
+exchanges half of each packed expert plane on its switch. The even rank
+keeps the first 56 experts and the odd rank keeps the last 56. Both now
+have two intermediate-width slices per expert.
+
+[The permutation](../include/s16_ep16_repack.hpp) interleaves the W13 and
+W2 slices and their scale tiles using one reusable 588 MiB coherent
+buffer and 113 KiB of scratch. All ranks check each copy and permutation.
+The server reports EP16/TP1 only after successful conversion. The original
+packs stay read-only. For `.s16p` files, select the layout already in the header.
+The two layouts sum
+partial expert outputs in different orders, so each needs separate quality
+and width-parity measurements.
+
 ### Two-hop wired RDMA control ring
 - **Two-hop tree.** Rank 0 (`spark-07`) sends commands to seven switch peers and its direct partner, rank 3 (`spark-11`). That partner relays commands to the other seven peers. The ring has 64 frames of 320 KiB each.
-- **Prefill bursts.** Long prompts fragment across up to eight `CompactPrefillBurstHeader` frames with four payload bytes per token.
+- **Prefill and Radix bursts.** Packed prefill sends each slot's new tokens. A Radix resume sends the full prompt so every worker can verify and restore the same prefix. Protocol revision 7 counts committed tokens in a PARK command, including the final partial page. Up to 16 frames fit a million 32-bit token IDs and pending truncations within the 48-credit window.
 - **Coalesced truncation.** A 24-byte `CoalescedTruncateItem` carries the accepted path, KV extent and KDA replay flags. These records can travel with the next forward or draft command.
 
 ---
@@ -91,32 +143,42 @@ These figures describe an example configuration with 64 slots, a 16-node tree li
 | Eight-way `OwnerCache` | `5.08 GiB` at 1,049,600 tokens | Device VMM or fallback allocation | Three owned MLA layers and all 24 DSA key arrays per rank, with a planning allowance for metadata. |
 | Draft state | `0.322 GiB` | Device allocation | BF16 sliding-window K/V rings per slot and snapshot, plus pending rank-local fusion inputs. |
 | **69-Layer KDA + Delta Log** | `2.585 GiB` (`C=64, W=16`) | `cudaMalloc` | Calculated from `26.785 MiB/slot` committed state and `955,512 B` per reserved verification row. |
-| **Radix KDA snapshots** | `1.674 GiB` (64 snapshots) | `cudaMalloc` | Each `26.785 MiB` snapshot stores FP32 recurrent and BF16 convolution state at a 64-token `HybridRadixPrefixCache` boundary. |
+| **Radix KDA snapshots** | `1.674 GiB` (64 snapshots) | Device allocation | Each `26.785 MiB` snapshot stores FP32 recurrent and BF16 convolution state at an exact token boundary. |
 
 ### 3.3 Collective synchronization
 
-The [GPU runner](../src/cuda_runtime/s16_gpu_model_runner.cu) submits the active row count to the fabric. The synchronous collective wrappers wait for the producing CUDA stream before handing off buffers. Additional gathers, routing reductions and cache exchanges depend on the operator and checkpoint layout. Count calls and transferred bytes at the fabric boundary for each mode.
-
-The following diagram describes the device-signaled proxy design. Its sequence counters are separate from host-side synchronization in the synchronous wrappers.
-
-> [!CAUTION]
-> Let the CPU proxy issue ConnectX-7 MMIO doorbells. GPU kernels must never write UAR doorbells directly on this platform.
+The [GPU runner](../src/cuda_runtime/s16_gpu_model_runner.cu) signals each
+collective after producing its input. The CPU drives the ConnectX-7 work queues.
+It waits for the required remote flags and completes the canonical FP32
+reduction before acknowledging the result. The command processor can run
+independent shared-expert work during either MoE exchange. GPU kernels never
+write the NIC doorbells.
 
 ```mermaid
 sequenceDiagram
-    participant GPU_TX as "Local GPU Stream (Captured CUDA Graph)"
-    participant Proxy as "Pinned Cortex-X925 Proxy (ibv_td + ibv_qp_ex)"
-    participant NIC as "Remote ConnectX-7 -> Remote HOST_NUMA"
-    participant GPU_RX as "Remote GPU Consumer Kernel"
-
-    GPU_TX->>GPU_TX: "Write payload into HOST_NUMA tx_slot[seq % 3]"
-    GPU_TX->>Proxy: "__threadfence_system() + st.release.sys.global.u64(gpu_ready_seq, seq)"
-    Proxy->>NIC: "Single doorbell: WR#1 RDMA_WRITE(payload) + WR#2 RDMA_WRITE(INLINE 8B seq)"
-    NIC->>GPU_RX: "PCIe posted-write ordered: payload visible before peer_rx_flag == seq"
-    GPU_RX->>GPU_RX: "Leader warp polls ld.acquire.sys.global.u64 (5.0s globaltimer fault latch)"
-    GPU_RX->>GPU_RX: "Helper warps prefetch next-layer weights"
-    GPU_RX->>GPU_RX: "Unpack via __ldcv (L1 bypass) + canonical 0-ULP FP32 tree sum + PDL launch"
+    participant GPU as "Direct compute queue"
+    participant CPU as "Rank transport thread"
+    participant Peer as "Peer ranks over RoCE"
+    GPU->>CPU: QMD RELEASE0 publishes ready sequence
+    par Independent work
+        GPU->>GPU: Shared projection when available
+    and Collective
+        CPU->>Peer: RDMA write payload and flag
+        Peer->>CPU: Peer contributions and flags
+        CPU->>CPU: Reduce or assemble shards
+    end
+    CPU->>GPU: Advance GPPut one entry and ring the GPU doorbell
+    opt Independent work was launched
+        GPU->>GPU: Wait for the shared projection to complete
+    end
+    GPU->>GPU: Launch the next segment
 ```
+
+For a three-hop BF16 reduction, ranks can use disjoint registered input and
+output regions within the coherent slab. Each rank sends its own reduced shard
+to the corresponding offset in every receiver's output. Slot flags and credits
+still order reuse. All peers agree on layout before the first forward pass.
+The CUDA reference retains its device-side synchronization kernels.
 
 ### 3.4 `sm_121a` Kernel Design Rules (`48` SMs, `<= 101,376 B` SMEM)
 1. **Instruction set.** Compile for `compute_121a` and `sm_121a`. The kernels use warp-level `m16n8k32` block-scaled MXFP8 × MXFP4 and `m16n8k16` BF16 operations. The audit rejects `tcgen05` and `TMEM` instructions.
@@ -125,9 +187,11 @@ sequenceDiagram
 
 ### 3.5 Batched layer execution
 
-- **KDA** processes each row’s four causal convolution taps using the slot’s committed history and the row’s ancestors. Linear prefill keeps one FP32 state row per warp in registers across all prompt positions. Tree verification reads the packed row and slot metadata. On a fork the warp replays the new parent’s path. The selected root-to-leaf path commits FP32 recurrent operands and BF16 convolution inputs. The `B_T=64` WY implementation serves as a comparison path.
+- **Dense projections** use native Tensor Cores in both backends. In MXFP8 mode, attention residual normalization writes the BF16 router input and its block-32 E4M3 copy together. Other projections can pack a BF16 activation once before dispatch. Each row has one UE8M0 scale per 32 channels, with scale rows padded to four bytes. Two-stage shared-memory tiles use up to 128 × 128 × 64 for MXFP8 and 64 × 128 × 64 for BF16. Thin MXFP8 projections split K across warps for batches of up to 32 rows. The split depends only on the matrix widths.
+- **Output placement** uses up to six contiguous column ranges. Each range selects its own destination and BF16 or FP32 precision. On Direct, the shared MoE projection can run while the CPU exchanges shards. The next segment waits for this projection before the routed up-projection adds its FP32 result and rounds once to BF16. CUDA waits on the separate shared stream before adding the two FP32 results.
+- **KDA** uses a register scan for short or packed prefill. One grid dimension selects the slot span, including its checkpoint rows. A long single-slot slice with a whole number of 64-token pages can prepare WY factors for the full sequence in parallel. The scan carries FP32 state across four 16-row factors per page. Unaligned checkpoint boundaries use the register scan. Tree verification replays the parent path on a fork and commits only the accepted path.
 - **Sparse MLA and DSA** use the same row metadata to select visible positions. Short contexts can bypass index selection. Longer contexts score candidate keys and select the top 2,048 with a full-width radix cutoff.
-- **Latent MoE** routes 16 experts per row and combines the 3,584-dimensional routed contributions before normalization and up-projection. The shared experts have a separate CUDA stream. The `SP=16, EP=16` prefill branch requires unsplit experts and is ineligible for this `EP=8, MoE-TP=2` layout.
+- **Latent MoE** routes each row to 16 experts. A warp ballot on the top-k IDs selects local contributions during the ordered combine. The production W2 path uses 256 threads for 32 columns with two K partitions. Batches up to 16 rows use fixed task strides. For aligned, full-K projections with work stealing and at least 64 rows, each rank selects the wide 64-row `ldmatrix` tile when its [local routing table](../kernels/s16_latent_moe_mxfp4_sm121.cu) has at least **33 token–expert pairs per active expert** on average. Both queues test `local_pairs >= 33 × active_local_experts` on the GPU, including during replay. The 96-row sequence-parallel threshold is independent of this decision. The 3,584-dimensional reduction completes before normalization and up-projection. Both expert layouts retain their existing scale and weight formats.
 - **Attention residuals** move each completed block into the frozen bank and clear its running prefix. DSpark captures the prefix at target layers 76, 80, 84, 88 and 92 before any reset. See [operator equations](kimi-k31-math.md).
 
 ---
@@ -143,13 +207,35 @@ stateDiagram-v2
     RADIX_RESUME --> ACTIVE_DECODE: ">=1 uncached suffix token forward"
     PREFILL --> ACTIVE_DECODE: "All chunks prefilled"
     ACTIVE_DECODE --> ACTIVE_DECODE: "Draft, verify packed rows, commit accepted path"
-    ACTIVE_DECODE --> PARKED_RADIX: "Eligible 64-token boundary with matched KV and KDA"
-    ACTIVE_DECODE --> CANCELLED: "s16_engine_cancel (retains completed 64-tok checkpoints)"
-    PARKED_RADIX --> FREE: "LRU leaf eviction releases BOTH MLA & KDA COW refs"
+    ACTIVE_DECODE --> PARKED_RADIX: "Save the committed prefix on a cacheable turn"
+    ACTIVE_DECODE --> CANCELLED: "s16_engine_cancel retains completed checkpoints"
+    PARKED_RADIX --> FREE: "Release slot, retain cache references until eviction"
     CANCELLED --> FREE
 ```
 
+When idle with spare slots, the HTTP driver allows 2 ms from the first
+ready short text request for another socket to arrive. This covers the gap
+between channels opened serially over an SSH tunnel. In a burst, the driver
+waits for pending parsers and 2.5 ms of quiet after the latest accept or
+first byte on a reused connection. It stops waiting as soon as the batch
+fills or 22 ms have elapsed since the first submission. During decode the
+driver waits only for active parsers, for up to 1.5 ms. A single-slot
+engine skips both waits. The `s16_prefill_waits_total` metric counts batches
+that entered a timed wait, including solo requests that waited for peers.
+
+The scheduler packs up to 32 eligible tails within the configured chunk and
+thermal limits, with separate positions, KDA spans, sampling parameters and
+output rows. Each live stream needs its own HTTP worker. The cluster launcher
+reserves 34 workers for 32 slots.
+
+Each prefill slice can store up to three checkpoints. Candidates include
+the common XTML header, a 16-row boundary near the end of the prompt,
+paragraph and turn boundaries, and 8,192-token intervals. A completed turn
+also parks the exact committed length, which excludes the unevaluated
+anchor. Pending draft projections are flushed before saving its DSpark ring.
+
 ### Critical Hybrid Prefix-Cache Invariants ([`../include/s16_kv_state.hpp`](../include/s16_kv_state.hpp))
+- **Partial pages.** A partial terminal and a full page may share the same physical storage. Each terminal compares only its own token IDs. On a hit, the slot shares complete pages and copies the tail's MLA and DSA entries to a private page before writing the suffix. If eviction has already given the slot exclusive ownership, it can reuse the page.
 - **Matched state.** A cache hit needs valid MLA pages and the corresponding recurrent and convolution state at the same token boundary. The GPU stores FP32 recurrent state and BF16 convolution history without requantization. When drafting is enabled, restore the corresponding DSpark ring as well. `HybridRadixPrefixCache::match_longest_valid_prefix()` leaves at least one uncached suffix token to compute fresh logits.
 - **Tenant isolation.** Cache lookups incorporate `namespace_id` and `cache_salt_hash`. Use a unique `cache_salt` per tenant or disable prefix sharing with `--no-prefix-cache`.
 

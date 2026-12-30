@@ -85,9 +85,10 @@ struct Cluster16Fixture {
     std::vector<std::unique_ptr<AlignedSlab>>      slabs;
     std::vector<std::unique_ptr<s16::S16Fabric>>   fabrics;
 
-    explicit Cluster16Fixture(size_t per_peer_slab_bytes = 2097152u, uint32_t delay_us = 0u)
+    explicit Cluster16Fixture(size_t per_peer_slab_bytes = 2097152u, uint32_t delay_us = 0u,
+                              size_t reduce_plane_bytes = 0u)
         : topo(s16::S16ClusterTopology::default_spark16()),
-          layout(s16::DirectSlabLayout::compute(16u, per_peer_slab_bytes))
+          layout(s16::DirectSlabLayout::compute(16u, per_peer_slab_bytes, reduce_plane_bytes))
     {
         s16::SimFabricFaultConfig fcfg{};
         fcfg.randomize_inter_qp_order = true;
@@ -144,6 +145,54 @@ float adversarial_val(uint32_t rank, size_t idx) noexcept {
 /* ============================================================================
  * 1. `pair_local_ar2_f32_to_bf16` (1-Rail <=16 KiB + 2-Rail >16 KiB, 0 Cross-Island)
  * ============================================================================ */
+
+void test_exchange_sibling_bytes() {
+    using namespace s16;
+    // 36 two-rail chunks, a short inline tail and repeated slot reuse.
+    // The simulated NIC reads the registered source after the post returns.
+    constexpr size_t bytes = (9u << 20) + 53u;
+    Cluster16Fixture fx(256u << 10, 3u);
+    auto fill = [](uint8_t* p, size_t n, uint32_t rank) {
+        for (size_t i = 0; i < n; i += 4093u) {
+            std::memset(p + i, static_cast<uint8_t>(rank * 17u + i / 4093u),
+                        std::min<size_t>(4093u, n - i));
+        }
+    };
+    fx.run_16_threads([&](uint32_t r, S16Fabric* fab) {
+        const uint32_t sibling = fx.topo.intra_switch_sibling_rank(r);
+        if (!fab->exchange_sibling_bytes(0, nullptr, nullptr, 0)) return false;
+        std::vector<uint8_t> buf(bytes + 2u, 0xcf), expected(bytes);
+        auto* p = buf.data() + 1u;
+        fill(p, bytes, r);
+        for (uint64_t pass = 1; pass <= 2; ++pass) {
+            if (!fab->exchange_sibling_bytes(pass, p, p, bytes)) return false;
+            fill(expected.data(), bytes, pass == 1 ? sibling : r);
+            if (buf.front() != 0xcf || buf.back() != 0xcf ||
+                std::memcmp(p, expected.data(), bytes)) return false;
+        }
+        // A separate destination and a split just above the one-rail limit.
+        constexpr size_t short_bytes = 16385u;
+        std::array<uint8_t, short_bytes> out{};
+        if (!fab->exchange_sibling_bytes(3, p, out.data(), out.size()) ||
+            std::memcmp(p, expected.data(), bytes)) return false;
+        fill(expected.data(), out.size(), sibling);
+        if (std::memcmp(out.data(), expected.data(), out.size())) return false;
+
+        // Invalid ranges cannot touch ring state. Disagreements must be
+        // detected before either endpoint overwrites any packed weights.
+        if (fab->exchange_sibling_bytes(4, nullptr, p, 1u) ||
+            fab->exchange_sibling_bytes(4, p, p + 1u, 2u) ||
+            fab->exchange_sibling_bytes(4, p, fab->ring_control(), 1u)) return false;
+        fill(expected.data(), bytes, r);
+        if (fab->exchange_sibling_bytes(5, p, p, bytes - (r & 1u)) ||
+            fab->exchange_sibling_bytes(6 + (r & 1u), p, p, bytes)) return false;
+        return std::memcmp(p, expected.data(), bytes) == 0;
+    });
+    const auto traffic = query_simulated_hub_traffic(*fx.hub);
+    S16_CHECK(traffic.cross_island_tx_bytes == 0u);
+    S16_CHECK(traffic.intra_switch_tx_bytes >= 16u * (2u * bytes + 16385u));
+    S16_CHECK(traffic.dual_rail_striped_ops >= 16u * 2u * 36u);
+}
 
 void test_pair_local_ar2_zero_cross_island() {
     using namespace s16;
@@ -222,15 +271,55 @@ void test_pair_ag16_inline_and_bulk_xor() {
     }
 }
 
+void test_sp_gather_registered_after_rs() {
+    using namespace s16;
+    // 32 KiB pair chunks exercise both rails, slot wrap and an uneven tail.
+    Cluster16Fixture fx(65536u, 3u, 3u << 20);
+    constexpr size_t max_bytes = (3u << 20) / 16u * 15u / 16u;
+    S16_CHECK(fx.layout.can_gather_sp(max_bytes));
+    S16_CHECK(!fx.layout.can_gather_sp(max_bytes + 1));
+    S16_CHECK(!DirectSlabLayout::compute(16u, 65536u).can_gather_sp(1u));
+    fx.run_16_threads([&](uint32_t rank, S16Fabric* fab) {
+        auto* base = static_cast<uint8_t*>(fx.slabs[rank]->ptr);
+        auto* tx = reinterpret_cast<bf16_t*>(base + fx.layout.reduce_tx_offset);
+        auto* rx = reinterpret_cast<bf16_t*>(base + fx.layout.reduce_rx_offset);
+        auto* out = base + fx.layout.sp_gather_offset();
+        constexpr size_t n = 16384u;
+        std::fill_n(tx, n, bf16_t::from_float(float(rank)));
+        std::vector<uint8_t> shard(max_bytes + 1u);
+        if (fab->pair_ag16(0, shard.data(), max_bytes + 1u, out)) return false;
+        uint64_t seq = 1;
+        // Each RS starts only after this rank consumed the previous gather.
+        // Do not barrier between iterations or clear peers' destinations.
+        for (size_t bytes : {6u * 3696u, 7u * 7488u, 19u * 7392u, 4u * 32768u + 53u,
+                             6u * 3696u, 19u * 7392u}) {
+            if (!fab->rs16_bf16(seq++, tx, rx, n)) return false;
+            const auto value = [round = seq](uint32_t r, size_t i) {
+                return static_cast<uint8_t>(r * 29u + i * 13u + (i >> 13) + round * 37u);
+            };
+            for (size_t i = 0; i < bytes; ++i) shard[i] = value(rank, i);
+            if (!fab->pair_ag16(seq++, shard.data(), bytes, out)) return false;
+            if (rank == seq % 16u) std::this_thread::yield();
+            for (size_t i = 0; i < n / 16u; ++i)
+                if (rx[i] != bf16_t::from_float(120.f)) return false;
+            for (uint32_t src = 0; src < 16u; ++src)
+                for (size_t i = 0; i < bytes; ++i)
+                    if (out[src * bytes + i] != value(src, i)) return false;
+        }
+        return true;
+    });
+}
+
 /* ============================================================================
  * 3. `rs16_bf16` (2-Hop Reduce-Scatter, 0-ULP `canonical_tree_sum_f32_16` -> BF16)
  * ============================================================================ */
 
 void test_rs16_bf16_zero_ulp_canonical() {
     using namespace s16;
-    Cluster16Fixture fx(524288u);
+    // A 512 KiB TX slot would split every input at the XOR threshold.
+    Cluster16Fixture fx(655360u, 3u, 1u << 20);
 
-    for (size_t total_elems : {4096u, 327680u /* 640 KiB -> triggers 7-phase K8 XOR */}) {
+    for (size_t total_elems : {4096u, 262160u, 327680u /* 640 KiB -> triggers 7-phase K8 XOR */}) {
         std::vector<bf16_t> oracle_full(total_elems);
         for (size_t i = 0u; i < total_elems; ++i) {
             float vals[16];
@@ -251,9 +340,54 @@ void test_rs16_bf16_zero_ulp_canonical() {
                 return false;
             }
             const bf16_t* exp_ptr = oracle_full.data() + static_cast<size_t>(r) * shard_elems;
-            return std::memcmp(out_shard.data(), exp_ptr, shard_elems * sizeof(bf16_t)) == 0;
+            if (std::memcmp(out_shard.data(), exp_ptr, shard_elems * sizeof(bf16_t))) return false;
+            auto* base = static_cast<uint8_t*>(fx.slabs[r]->ptr);
+            auto* tx = reinterpret_cast<bf16_t*>(base + fx.layout.reduce_tx_offset);
+            auto* rx = reinterpret_cast<bf16_t*>(base + fx.layout.reduce_rx_offset);
+            for (uint64_t n = 0; n < 4u; ++n) {
+                const bool staged = n == 1u && r % 3u == 0u;
+                std::copy(local_in.begin(), local_in.end(), tx);
+                if (!fab->rs16_bf16(2u + n, staged ? local_in.data() : tx, rx, total_elems)) return false;
+                // Force reuse while delayed peers may still be in the direct hop.
+                std::fill_n(tx, total_elems, bf16_t::from_bits(0x7fc1));
+                if (std::memcmp(rx, exp_ptr, shard_elems * sizeof(bf16_t))) return false;
+            }
+            return true;
         });
     }
+}
+
+void test_paired_xor_rail_completions() {
+    using namespace s16;
+    // The first six phases each use a single parity QP. Only phase seven
+    // needs flags on both rails. Check the actual delivery cells after all
+    // ranks join, including ring reuse for RS8 -> DIRECT_AR2 -> AG8.
+    constexpr size_t n = 327680u;
+    Cluster16Fixture fx(n * sizeof(bf16_t), 3u);
+    const auto check_flags = [&](uint64_t seq) {
+        const uint32_t slot = GpuDirectRingControl::slot_index_for_seq(seq);
+        for (uint32_t r = 0u; r < 16u; ++r) {
+            const auto& rx = fx.fabrics[r]->ring_control()->slots[slot].peer_rx_flag;
+            for (uint32_t p = 1u; p <= 7u; ++p) {
+                const auto peer = fx.topo.k8_xor_phase_peer_rank(r, p);
+                S16_CHECK((rx[peer][0].seq == seq) == (p == 7u || !(p & 1u)));
+                S16_CHECK((rx[peer][1].seq == seq) == (p == 7u || (p & 1u)));
+            }
+        }
+    };
+    fx.run_16_threads([&](uint32_t r, S16Fabric* fab) {
+        std::vector<bf16_t> in(n, bf16_t::from_float(float(r))), out(n / 16u);
+        return fab->rs16_bf16(1u, in.data(), out.data(), n) &&
+            std::all_of(out.begin(), out.end(), [](bf16_t v) { return v.to_float() == 120.f; });
+    });
+    check_flags(1u);
+    fx.run_16_threads([&](uint32_t r, S16Fabric* fab) {
+        std::vector<float> in(n / 2u, float(r));
+        return fab->ar16_f32(2u, in.data(), in.data(), in.size()) &&
+            std::all_of(in.begin(), in.end(), [](float v) { return v == 120.f; });
+    });
+    check_flags(3u);
+    check_flags(5u);
 }
 
 /* ============================================================================
@@ -263,7 +397,7 @@ void test_rs16_bf16_zero_ulp_canonical() {
 void test_ar16_f32_and_bf16_all_regimes_zero_ulp() {
     using namespace s16;
     /* Use 1 MiB/peer slab so even >4 MiB tensors test both single-pass XOR and multi-pass chunking! */
-    Cluster16Fixture fx(1048576u);
+    Cluster16Fixture fx(1048576u, 0u, 3u << 20);
 
     /* Test sizes spanning:
      *   - 3,584 elems  (14 KiB F32 / 7 KiB BF16)   -> 2-hop <= 64 KiB
@@ -329,7 +463,20 @@ void test_ar16_f32_and_bf16_all_regimes_zero_ulp() {
             std::vector<bf16_t> in_bf16(n), out_bf16(n);
             for (size_t i = 0u; i < n; ++i) in_bf16[i] = bf16_t::from_float(adversarial_val(r, i));
             if (!fab->ar16_bf16(3ULL, in_bf16.data(), out_bf16.data(), n)) return false;
-            return std::memcmp(out_bf16.data(), oracle_bf16.data(), n * sizeof(bf16_t)) == 0;
+            if (std::memcmp(out_bf16.data(), oracle_bf16.data(), n * sizeof(bf16_t))) return false;
+            auto* base = reinterpret_cast<uint8_t*>(fx.slabs[r]->ptr);
+            auto* tx = reinterpret_cast<bf16_t*>(base + fx.layout.reduce_tx_offset);
+            auto* rx = reinterpret_cast<bf16_t*>(base + fx.layout.reduce_rx_offset);
+            for (uint64_t pass = 0; pass < 3; ++pass) {
+                // Force immediate reuse with different contents, including
+                // odd tails, ring wrap and multiple registered chunks.
+                for (size_t i = 0; i < n; ++i) tx[i] = pass == 1 ? bf16_t::from_float(1.f) : in_bf16[i];
+                if (!fab->ar16_bf16(4 + pass, tx, rx, n)) return false;
+                if (pass == 1) {
+                    for (size_t i = 0; i < n; ++i) if (rx[i].to_float() != 16.f) return false;
+                } else if (std::memcmp(rx, oracle_bf16.data(), n * sizeof(bf16_t))) return false;
+            }
+            return true;
         });
     }
 }
@@ -550,6 +697,40 @@ void test_ep16_dispatch_and_canonical_latent_combine() {
  * 6. `owner_cache_gather_queries` & `owner_cache_scatter_outputs` (0 Cross-Island!)
  * ============================================================================ */
 
+void test_owner_cache_compact_broadcast() {
+    using namespace s16;
+    Cluster16Fixture fx(64u << 10, 3u);
+    reset_simulated_hub_traffic(*fx.hub);
+    constexpr size_t cap = (9u << 16) + 37u;
+    fx.run_16_threads([&](uint32_t r, S16Fabric* fab) {
+        std::vector<uint8_t> packet(cap);
+        for (uint32_t ord = 0; ord < 8u; ++ord) {
+            const uint32_t root = fx.topo.owner_cache_rank_for_caller(r, ord);
+            const uint32_t n = fx.topo.entry(r).island_group ? cap : (ord ? 65541u : 4u);
+            const uint8_t value = static_cast<uint8_t>(root + 16u * ord);
+            std::fill(packet.begin(), packet.end(), 0xfe);
+            if (r == root) {
+                std::memcpy(packet.data(), &n, sizeof(n));
+                std::fill(packet.begin() + sizeof(n), packet.begin() + n, value);
+            }
+            if (!fab->owner_cache_broadcast(ord, ord, packet.data(), cap) ||
+                std::memcmp(packet.data(), &n, sizeof(n))) return false;
+            for (size_t i = sizeof(n); i < cap; ++i)
+                if (packet[i] != (i < n ? value : 0xfe)) return false;
+        }
+        return true;
+    });
+    const auto traffic = query_simulated_hub_traffic(*fx.hub);
+    S16_CHECK(traffic.cross_island_tx_bytes == 0u);
+    S16_CHECK(traffic.intra_switch_tx_bytes == 7u * (8u * cap + 7u * 65541u + 4u));
+    // A different number of chunks on each island must not desynchronize
+    // the next operation on the direct links.
+    fx.run_16_threads([](uint32_t r, S16Fabric* fab) {
+        float x = static_cast<float>(r), sum = 0;
+        return fab->ar16_f32(9u, &x, &sum, 1u) && sum == 120.0f;
+    });
+}
+
 void test_owner_cache_24_mla_layers_zero_cross_island() {
     using namespace s16;
     Cluster16Fixture fx(262144u);
@@ -691,12 +872,16 @@ void test_16thread_ring_wraparound_tsan_stress() {
 int main() {
     std::printf("=== spark16-fast Phase 2B Track 2: 16-Rank K2xK8 Collectives & TSan Suite ===\n");
     S16_RUN_TEST(test_pair_local_ar2_zero_cross_island);
+    S16_RUN_TEST(test_exchange_sibling_bytes);
     S16_RUN_TEST(test_pair_ag16_inline_and_bulk_xor);
+    S16_RUN_TEST(test_sp_gather_registered_after_rs);
     S16_RUN_TEST(test_rs16_bf16_zero_ulp_canonical);
+    S16_RUN_TEST(test_paired_xor_rail_completions);
     S16_RUN_TEST(test_ar16_f32_and_bf16_all_regimes_zero_ulp);
     S16_RUN_TEST(test_ar16_f32_to_bf16_round_once);
     S16_RUN_TEST(test_xor_mixed_collective_dma_lifetime);
     S16_RUN_TEST(test_ep16_dispatch_and_canonical_latent_combine);
+    S16_RUN_TEST(test_owner_cache_compact_broadcast);
     S16_RUN_TEST(test_owner_cache_24_mla_layers_zero_cross_island);
     S16_RUN_TEST(test_16thread_ring_wraparound_tsan_stress);
     std::printf("=== ALL %d 16-RANK COLLECTIVE TEST SUITES PASSED 100%% ===\n", g_tests_run);
