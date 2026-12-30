@@ -96,6 +96,30 @@
 
 ---
 
+## Zero-CUDA Direct-Blackwell 硬件直驱架构
+
+```mermaid
+flowchart LR
+  HTTP["s16-serve C++20 HTTP/SSE (Chat, Messages, Responses)"] --> RUN["libs16_fast.so 直驱引擎 (5.49 MiB, 零 CUDA 库)"]
+  RUN --> CUBIN["284 个离线 sm_121a 内核 (ACQBULK -> PREEXIT, 零溢出)"]
+  RUN --> RM["OpenRM / UVM ioctl (自适应 580.196.07 与 620.73.04)"]
+  RM --> MEM["RM 0x3e 缓存权重/KV + RM 0x71 一致性 RDMA 通信区"]
+  CUBIN --> FIFO["4,096 槽用户态 GPFIFO + QMD v5.0 指令图"]
+  FIFO --> BELL["主机步进 GPPut + 用户态 MMIO 门铃"]
+  BELL <-->|"单步 419 段分段推进, GPU 零空转"| RDMA["64 口 200GbE libibverbs RoCEv2 (20.52 us AR16)"]
+  BELL --> GPU["GB10 sm_121a Tensor Core 与 273 GB/s 统一内存"]
+```
+
+| 执行栈层级 | Zero-CUDA Direct（`BACKEND=direct`，默认） | CUDA 对照后端（`BACKEND=cuda`） | SGLang 容器基线 |
+| --- | --- | --- | --- |
+| 运行时 GPU / 语言依赖 | **零 `libcuda` / `libcudart` / Python**（直调 `/dev/nvidiactl`、`/dev/nvidia0`、`/dev/nvidia-uvm` `ioctl`） | `libcuda.so.1` + 静态 `libcudart`（零 Python） | Python + PyTorch + FlashInfer + Triton + CUDA |
+| 算子封装与硬件提交 | `284` 个离线 `sm_121a` cubin -> `QMD v5.0`（`ACQBULK -> PREEXIT`）+ `4,096` 槽用户态 `GPFIFO` | `.nv_fatbin` + `cudaGraphLaunch`（`WholePassGraph`） | Python 调度器 + 拆分 CUDA Graph + JIT 缓存 |
+| GPU <-> RDMA 集合通信交接 | `QMD RELEASE0` 完成字 + **CPU 步进 `GPPut` 与用户态 MMIO 门铃**（GPU 零自旋等待） | `WholePassGraph` + GPU 门铃核轮询主机 `cpu_done_seq` | Python / 自定义 Verbs / NCCL 流同步屏障 |
+| `GB10` 统一内存映射 | `RM 0x3e` 设备可缓存权重/KV（`2 MiB` 弹性页块）+ 一致性 `RM 0x71`（`gpuCachingType=0`）RDMA 通信区 | `cudaMalloc` + `cudaHostAlloc` 锁页通信区 | PyTorch 缓存分配器（最低余量仅 `5.10 GiB`） |
+| 驱动 ABI 适配与部署体积 | 运行期自动识别 OpenRM `580.196.07`（`368 B`）与 `620.73.04`（`376 B`）· **`5.49 MiB`** | 依赖驱动 `libcuda.so.1` · `15.3 MiB`（`build/cuda-ref/`） | 容器镜像 · `~18 GiB` |
+
+---
+
 ## 集群部署架构
 
 ![16 台 DGX Spark 双岛 200GbE 物理拓扑与多模型推理部署架构](docs/deployment-architecture.zh-CN.svg)

@@ -201,7 +201,7 @@
 <path d="M 1219 218 V 243 H 48 V 774 H 430 V 750" stroke="#0369a1" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke-dasharray="6,4" marker-end="url(#arr-cyan)"/>
 <rect x="36" y="802" width="692" height="102" rx="10" fill="#f0fdfa" stroke="#5eead4" stroke-width="1.5"/>
 <text x="56" y="829" text-anchor="start" font-size="15" font-weight="750" fill="#0f766e">全群 16 机 1M 模式（TP=16 · 32 口 64-HCA 全激活）</text>
-<text x="56" y="856" text-anchor="start" font-size="13.3" font-weight="550" fill="#0f172a">• spark16-fast 原生 C++20/CUDA：Kimi K3.1 Pro (2.78T MoE, MXFP8/BF16 + DSpark)</text>
+<text x="56" y="856" text-anchor="start" font-size="13.3" font-weight="550" fill="#0f172a">• spark16-fast（Zero-CUDA Direct，TP=16/EP=8）：Kimi K3.1 Pro (2.78T MoE + DSpark)</text>
 <text x="56" y="881" text-anchor="start" font-size="13.3" font-weight="550" fill="#0f172a">• SGLang 16 机容器栈：Kimi K3.1 Pro / GLM-5.4 / DeepSeek V4.1 Flash (TP=16, EP=8)</text>
 <rect x="752" y="802" width="692" height="102" rx="10" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.5"/>
 <text x="772" y="829" text-anchor="start" font-size="15" font-weight="750" fill="#1d4ed8">跨岛 8 机闭环 1M 模式（TP=8）与本地 NVMe 多模型热切换</text>

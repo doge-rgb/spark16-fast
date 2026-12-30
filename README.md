@@ -96,6 +96,30 @@ Measured on the same 16 NVIDIA DGX Spark (`GB10`, `128 GiB` UMA) nodes over dual
 
 ---
 
+## Zero-CUDA Direct-Blackwell Architecture
+
+```mermaid
+flowchart LR
+  HTTP["s16-serve C++20 HTTP/SSE (Chat, Messages, Responses)"] --> RUN["libs16_fast.so Runner (5.49 MiB, 0 CUDA libs)"]
+  RUN --> CUBIN["284 Offline sm_121a Kernels (ACQBULK -> PREEXIT, 0 spills)"]
+  RUN --> RM["OpenRM / UVM ioctl (580.196.07 & 620.73.04 ABI)"]
+  RM --> MEM["RM 0x3e Cached Weights/KV + RM 0x71 Pinned RDMA Slab"]
+  CUBIN --> FIFO["4,096-Entry User GPFIFO + QMD v5.0 Graph"]
+  FIFO --> BELL["Host-Stepped GPPut + User-Mode MMIO Doorbell"]
+  BELL <-->|"419 segments/pass, 0 GPU spin"| RDMA["64-Port 200GbE libibverbs RoCEv2 (20.52 us AR16)"]
+  BELL --> GPU["GB10 sm_121a Tensor Cores & 273 GB/s LPDDR5X"]
+```
+
+| Execution Layer | Zero-CUDA Direct (`BACKEND=direct`, default) | CUDA Reference (`BACKEND=cuda`) | SGLang Container Baseline |
+| --- | --- | --- | --- |
+| Runtime GPU / Python Stack | **Zero `libcuda` / `libcudart` / Python** (`ioctl` on `/dev/nvidiactl`, `/dev/nvidia0`, `/dev/nvidia-uvm`) | `libcuda.so.1` + static `libcudart` (`0` Python) | Python + PyTorch + FlashInfer + Triton + CUDA |
+| Kernel Packaging & Submission | `284` offline `sm_121a` cubins -> `QMD v5.0` (`ACQBULK -> PREEXIT`) + `4,096`-slot `GPFIFO` | `.nv_fatbin` + `cudaGraphLaunch` (`WholePassGraph`) | Python runner + split CUDA Graphs + JIT caches |
+| GPU <-> RDMA Collective Handoff | `QMD RELEASE0` ready word + **host-stepped `GPPut` & user-mode MMIO doorbell** (`0` GPU spin-wait) | `WholePassGraph` + GPU doorbell kernels polling host `cpu_done_seq` | Python / custom Verbs / NCCL stream barriers |
+| Unified Memory Mapping (`GB10`) | `RM 0x3e` device-cached weights/KV (`2 MiB` elastic slabs) + coherent `RM 0x71` (`gpuCachingType=0`) RDMA slab | `cudaMalloc` + `cudaHostAlloc` pinned collective slab | PyTorch caching allocator (`5.10 GiB` min free) |
+| Driver ABI & Deployed Bundle | Runtime dispatch across OpenRM `580.196.07` (`368 B`) & `620.73.04` (`376 B`) · **`5.49 MiB`** | Driver `libcuda.so.1` · `15.3 MiB` (`build/cuda-ref/`) | Container image · `~18 GiB` |
+
+---
+
 ## Deployment Architecture
 
 ![16-Node DGX Spark Dual-Island 200GbE Deployment Architecture](docs/deployment-architecture.svg)
