@@ -65,11 +65,13 @@ Before deploying the read-only profile, check all 16 nodes.
 | Clock | Request the matched `2,200 MHz` cap. Sample actual SM clocks under load and report the observed range. Preserve existing cap services. |
 | Thermal | Check `acpitz < 80 °C` before loading. Track the hottest rank during each workload and respect the `81.5 °C` hold threshold. |
 | Files | Stage the same audited binary and library over the wired fabric. Verify input revisions, tokenizer availability and free space outside the checkpoint tree. |
-| Isolation | Confirm the job owns its process IDs and loopback port. Never stop unrelated workloads to satisfy a preflight check. |
+| Isolation | Confirm the job owns its process IDs and HTTP port. Never stop unrelated workloads to satisfy a preflight check. |
 
 ## 4. Launch and verify the read-only profile
 
-Start workers on ranks `1..15` and the coordinator on rank 0 through the deployment’s lifecycle scripts. The equivalent per-rank arguments below illustrate the `C=32`, `W<=24` profile. Set `RANK`, `CONFIG` and `BIN_DIR` for the local process. Supply the coordinator’s credential at runtime through the named environment variable.
+Start workers on ranks `1..15` and the coordinator on rank 0 through the deployment’s lifecycle scripts. The equivalent per-rank arguments below illustrate the `C=32`, `W<=24` profile. Set `RANK`, `CONFIG` and `BIN_DIR` for the local process. Export a single-line API key as `S16_KEY` on the launcher host before a real launch. The script sends it to rank 0 over SSH standard input. By default, rank 0 listens on `0.0.0.0:8199`. Connect directly to `http://<rank-0-host>:8199/v1` with the key as a bearer token. HTTP is unencrypted, so restrict access to trusted clients on the LAN. Use `--loopback-only` for local access.
+
+For live qualification, set `S16_ENDPOINT=http://<rank-0-host>:8199` and export `S16_KEY` on the client. `scripts/qualify_spark16.py` also accepts `--endpoint`. Without either address override it assumes execution on Rank 0 itself.
 
 ```bash
 args=(
@@ -80,7 +82,7 @@ args=(
   --gpc-clock-mhz 2200 --vrm-pace-c 81.5
 )
 if [[ "$RANK" == 0 ]]; then
-  args+=(--host 127.0.0.1 --port 8199 --http-threads 34 --api-key-env S16_ENDPOINT_KEY)
+  args+=(--host 0.0.0.0 --allow-remote-bind --port 8199 --http-threads 34 --api-key-env S16_KEY)
 else
   args+=(--worker)
 fi
@@ -121,7 +123,7 @@ By default each GPU stores three of the 24 MLA layers and exchanges absorbed que
 
 `--max-tree-nodes` sets a capacity limit. Record actual tree sizes and accepted path lengths. Use `--max-tree-nodes 1` for a dedicated non-speculative configuration. Size the KV pool for the workload and measured memory headroom. The [architecture guide](architecture.md) gives per-slot and per-tree memory costs.
 
-- Confirm all 16 ranks are healthy and report zero RDMA faults. Check the authenticated loopback endpoint through the local tunnel, including after a restart.
+- Confirm all 16 ranks are healthy and report zero RDMA faults. Check the authenticated endpoint from a LAN client, including after a restart.
 - Record first-token latency, generated token counts, cache hits, clock and temperature samples, memory minima and interface counter deltas. Keep credentials, prompts and model output out of receipts.
-- Isolate tenants with a per-tenant `cache_salt` or disable prefix sharing with `--no-prefix-cache`. Keep HTTP bound to loopback.
-- At shutdown, signal only the tracked coordinator and workers for this deployment. Check that the processes and tunnel have exited, then repeat the start and health checks. Leave unrelated processes and persistent system settings unchanged.
+- Isolate tenants with a per-tenant `cache_salt` or disable prefix sharing with `--no-prefix-cache`.
+- At shutdown, signal only the tracked coordinator and workers for this deployment. Check that the processes have exited, then repeat the start and health checks. Leave unrelated processes and persistent system settings unchanged.

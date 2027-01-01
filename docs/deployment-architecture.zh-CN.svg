@@ -10,10 +10,10 @@
 </style>
 <rect x="0" y="0" width="1480" height="924" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="2"/>
 <text x="36" y="48" text-anchor="start" font-size="28" font-weight="750" fill="#0f172a">16 台 DGX Spark 双岛 200GbE 物理拓扑与多模型推理部署架构</text>
-<text x="36" y="78" text-anchor="start" font-size="15.5" font-weight="500" fill="#475569">2 TiB 统一内存 (16 × 128 GiB GB10)  ·  双 200G 交换机无上联 + 8 条跨岛 200G 直连 (32 口 / 64 RoCEv2 HCA)  ·  本机回环安全接入</text>
+<text x="36" y="78" text-anchor="start" font-size="15.5" font-weight="500" fill="#475569">2 TiB 统一内存 (16 × 128 GiB GB10)  ·  双 200G 交换机无上联 + 8 条跨岛 200G 直连 (32 口 / 64 RoCEv2 HCA)  ·  局域网直连</text>
 <path d="M 36 98 H 1444" stroke="#e2e8f0" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
 <rect x="36" y="114" width="1408" height="118" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.6"/>
-<text x="56" y="140" text-anchor="start" font-size="15.5" font-weight="700" fill="#0f172a">控制机与客户端入口层（macOS / Linux 工作站 · 仅监听 127.0.0.1 回环 · 控制机零权重占用）</text>
+<text x="56" y="140" text-anchor="start" font-size="15.5" font-weight="700" fill="#0f172a">控制机与客户端入口层（macOS / Linux 工作站 · 局域网直连 · 控制机零权重占用）</text>
 <rect x="56" y="154" width="410" height="64" rx="9" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4"/>
 <text x="261" y="180" text-anchor="middle" font-size="15" font-weight="700" fill="#0f172a">Agent 与开发客户端</text>
 <text x="261" y="203" text-anchor="middle" font-size="13.5" font-weight="500" fill="#475569" class="mono">Claude Code  ·  Orca  ·  Codex  ·  OpenCode</text>
@@ -21,8 +21,8 @@
 <text x="740" y="180" text-anchor="middle" font-size="15" font-weight="700" fill="#0369a1">本机多合一总控 + 统一网关 (127.0.0.1:18017)</text>
 <text x="740" y="203" text-anchor="middle" font-size="13" font-weight="500" fill="#0f172a">Anthropic /v1/messages · public_web MCP · fleet.lock 空闲互斥</text>
 <rect x="1014" y="154" width="410" height="64" rx="9" fill="#ffffff" stroke="#38bdf8" stroke-width="1.5"/>
-<text x="1219" y="180" text-anchor="middle" font-size="14.5" font-weight="700" fill="#0f172a">SSH 回环隧道 + Prometheus/Grafana (:9090/:3000)</text>
-<text x="1219" y="203" text-anchor="middle" font-size="12.8" font-weight="500" fill="#0369a1" class="mono">:18199 → Rank0:8199 (s16-serve)  |  :18016 → Rank0:8000</text>
+<text x="1219" y="180" text-anchor="middle" font-size="14.5" font-weight="700" fill="#0f172a">局域网直连 · API 密钥鉴权</text>
+<text x="1219" y="203" text-anchor="middle" font-size="12.8" font-weight="500" fill="#0369a1" class="mono">Rank 0 · s16-serve :8199  |  SGLang / vLLM :8000</text>
 <path d="M 468 186 H 512" stroke="#0369a1" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" fill="none" marker-end="url(#arr-cyan)"/>
 <path d="M 966 186 H 1010" stroke="#0369a1" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" fill="none" marker-end="url(#arr-cyan)"/>
 <rect x="36" y="254" width="1408" height="534" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.8"/>

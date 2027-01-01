@@ -453,7 +453,8 @@ The engine used EP8/TP2, MXFP4 experts, 32 slots,
 a 1,048,576-token context limit and a 1,049,600-token KV pool. Each launch
 provisioned all 4,800 requested prefill rows. Both dense modes used the same executable,
 profiling, pinned mappings, `S16_DIRECT_RETAIN_L1=1`, a 2,200 MHz GPC cap
-and the same SSH tunnel. The MXFP8 suite ran concurrency, context, quality,
+and the same SSH tunnel for this historical measurement. The current launcher
+uses direct LAN access. The MXFP8 suite ran concurrency, context, quality,
 decode and the agent verifier in that order. A separate BF16-dense launch
 ran concurrency and decode. The comparison changes dense precision and
 restarts the service. It does not isolate the effect of any one patch.

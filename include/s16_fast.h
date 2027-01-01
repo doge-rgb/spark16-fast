@@ -13,7 +13,7 @@ extern "C" {
  *
  * Loaded via dlopen(..., RTLD_NOW | RTLD_NODELETE) or direct link by `front/`
  * (`s16-serve`, zero-dependency C++20 HTTP/SSE + XTML + BPE server):
- *   - Rank 0 runs HTTP/SSE (127.0.0.1:8199 default) + lockstep engine driver.
+ *   - Rank 0 runs HTTP/SSE (0.0.0.0:8199 via cluster launcher) + lockstep engine driver.
  *   - Ranks 1..15 run `--worker` lockstep mode with ZERO open HTTP ports.
  * ============================================================================ */
 

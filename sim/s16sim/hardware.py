@@ -123,7 +123,7 @@ class NodeRankSpec:
     sibling_rank: int       # Intra-switch pos^1 sibling (= rank ^ 1)
     direct_peer_rank: int   # Cross-island 1:1 DAC partner at (1-group, pos)
     ctrl_tcp_port: int
-    http_port: int          # 8199 on rank 0 (127.0.0.1), 0 on worker ranks 1..15
+    http_port: int          # 8199 on rank 0, 0 on worker ranks 1..15
     hcas: Tuple[HcaEndpointSpec, HcaEndpointSpec, HcaEndpointSpec, HcaEndpointSpec]
 
     @property

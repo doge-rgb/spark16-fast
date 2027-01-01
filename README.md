@@ -118,7 +118,7 @@ flowchart LR
 ![16-Node DGX Spark Dual-Island 200GbE Deployment Architecture](docs/deployment-architecture.svg)
 
 - **Dual-island 200GbE fabric with zero inter-switch bottleneck (`2 TiB` unified memory, `32` ports / `64` RoCEv2 HCAs)**: Eight DGX Spark (`GB10`, `128 GiB` UMA) nodes in Island A (`spark-00 .. spark-07`) connect port `P0` (`2 × 100GbE` dual-rail) to Switch A (`CRS804-4DDQ`), and eight nodes in Island B (`spark-08 .. spark-15`) connect `P0` to Switch B. The two switches have **no uplink between them**; every node's second 200GbE port (`P1`) connects 1-to-1 across islands over eight direct QSFP56 DAC cables (`1.6 Tb/s` bi-directional cross-island bandwidth).
-- **Single-head loopback control plane (`Rank 0` + 15 headless workers)**: Only **Rank 0 (`spark-07`)** listens on `127.0.0.1` (`:8199` for native `s16-serve`, `:8000` for container engines); worker ranks `1..15` expose zero HTTP ports and receive step commands over a 2-hop wired RDMA ring (`spark-07 → Island A + direct peer spark-11 → Island B`). The control workstation forwards local `:18199` / `:18016` over SSH into Rank 0 and fronts coding agents (`Claude Code`, `Orca`, `Codex`, `OpenCode`) through a local `127.0.0.1:18017` gateway + web-search MCP with zero model weights stored on the workstation.
+- **Direct LAN access.** The cluster launcher binds Rank 0 to `0.0.0.0:8199` with API key authentication. Clients use the head node’s LAN address. Ranks 1–15 expose no HTTP ports and receive commands over wired RDMA. Use `--loopback-only` for head-local access.
 - **Multi-model local NVMe coexistence & idle-checked switching**: Multiple 1M-context checkpoints live side-by-side read-only on each node's local NVMe under a single `fleet.lock` idle check—spanning full 16-node engines (`spark16-fast` Zero-CUDA Direct **Kimi K3.1 Pro**, SGLang **Kimi K3.1 Pro**, **GLM-5.4**, **DeepSeek V4.1 Flash**, and **MAGI-2 482B** video DiT) plus 8-node `TP=8` sub-rings (**NemoChonk-Flash-422B**).
 
 ---
@@ -135,6 +135,7 @@ make -j8 BACKEND=direct gpu audit && make BACKEND=direct check-direct
 make -j8 BACKEND=cuda gpu
 
 # 3. Launch 16-Spark cluster (defaults: EP=2/MoE-TP=8 online shuffle, sharded MLA Q-A, BF16 LM-head)
+# Export S16_KEY from a secure source first. Use HTTP only on a trusted LAN.
 ./scripts/cluster_start.sh --backend direct --config scripts/cluster16.conf.example --apply-gpc-cap --dense-mxfp8   # Online MXFP8 shared projections
 ./scripts/cluster_start.sh --backend direct --config scripts/cluster16.conf.example --apply-gpc-cap --bf16-dense    # Original BF16 shared layers
 
@@ -146,9 +147,9 @@ You can select backend, precision, and layout via `S16_BACKEND=direct|cuda`, `S1
 
 | Client | Base URL | Endpoint / Protocol |
 | --- | --- | --- |
-| Claude Code | `http://127.0.0.1:8199` | Anthropic `/v1/messages` & `/v1/messages/count_tokens` |
-| Orca / OpenCode / OpenAI SDK | `http://127.0.0.1:8199/v1` | OpenAI `/v1/chat/completions` & `/v1/models` |
-| Codex | `http://127.0.0.1:8199/v1` | OpenAI `/v1/responses` (`wire_api = "responses"`) |
+| Claude Code | `http://<rank-0-host>:8199` | Anthropic `/v1/messages` & `/v1/messages/count_tokens` |
+| Orca / OpenCode / OpenAI SDK | `http://<rank-0-host>:8199/v1` | OpenAI `/v1/chat/completions` & `/v1/models` |
+| Codex | `http://<rank-0-host>:8199/v1` | OpenAI `/v1/responses` (`wire_api = "responses"`) |
 
 ---
 

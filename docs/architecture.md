@@ -53,7 +53,7 @@ Every node in the 16-node cluster runs the same self-contained C++20 binary `bui
 ```mermaid
 flowchart LR
     subgraph Rank0["Rank 0 Coordinator (spark-07, Island A Slot 7)"]
-        HTTP["HTTP/1.1 & SSE Pool (127.0.0.1:8199 default)"]
+        HTTP["HTTP/1.1 & SSE Pool (0.0.0.0:8199 via launcher)"]
         XTML["XTML Wire Parser + FlatMergeMap BPE + SHA-256 Think LRU"]
         Pace["PaceHub Smooth SSE Token Pacer"]
         Drv["Lockstep Engine Driver Thread (s16_engine_step)"]
@@ -72,7 +72,7 @@ flowchart LR
 ```
 
 ### 1.1 Symmetric Lockstep Replica Invariant
-- **Rank 0 (`spark-07`)** schedules requests, distributes Philox4x32 seeds and coordinates pacing. It serves HTTP and SSE on `127.0.0.1:8199` by default. External binding requires `--allow-remote-bind`.
+- **Rank 0 (`spark-07`)** schedules requests, distributes Philox4x32 seeds and coordinates pacing. The cluster launcher serves authenticated HTTP and SSE on `0.0.0.0:8199` by default. It passes `--allow-remote-bind` to the binary, which otherwise defaults to loopback.
 - **Workers on ranks `1..15`** launch with `--worker` and expose no HTTP ports. The wired fabric carries collective payloads. Measure management traffic separately from the four HCA counters on each node.
 - **Rank agreement** depends on each rank applying the same step header and payload. Ranks independently assign slots and 64-token KV pages using `LowestFreeBitmap` in [the KV state manager](../include/s16_kv_state.hpp). The ABI supports up to 256 slots. The measured Direct configuration reserves 32 slots.
 - **Captured commands** support exact row counts up to 255 for packed prefill and 256 for multi-slot verification with OwnerCache. Shape keys include span count, attention stride, sampling and reduction mode. Device buffers receive current positions and parents before replay. Vision and layer probes use eager execution. Smaller segment captures also require slot zero, a short context and an eligible bucket.
@@ -244,7 +244,7 @@ stateDiagram-v2
 
 When idle with spare slots, the HTTP driver allows 2 ms from the first
 ready short text request for another socket to arrive. This covers the gap
-between channels opened serially over an SSH tunnel. In a burst, the driver
+between successive client connections. In a burst, the driver
 waits for pending parsers and 2.5 ms of quiet after the latest accept or
 first byte on a reused connection. It stops waiting as soon as the batch
 fills or 22 ms have elapsed since the first submission. During decode the

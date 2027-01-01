@@ -111,7 +111,7 @@ struct S16NodeRankEntry {
     uint32_t       sibling_rank;     /* Intra-switch pos^1 sibling (= rank ^ 1) */
     uint32_t       direct_peer_rank; /* Cross-island 1:1 DAC partner at (1-group, pos) */
     uint16_t       ctrl_tcp_port;    /* Wired RoCE/TCP bootstrap port (default 29500 + rank) */
-    uint16_t       http_port;        /* 8199 on rank 0 (127.0.0.1), 0 on worker ranks 1..15 */
+    uint16_t       http_port;        /* 8199 on rank 0, 0 on worker ranks 1..15 */
     S16HcaEndpoint hcas[S16_HCAS_PER_NODE]; /* Indexed by S16HcaRole (sw_r0, sw_r1, dr_r0, dr_r1) */
 
     constexpr bool has_swapped_ports() const noexcept {

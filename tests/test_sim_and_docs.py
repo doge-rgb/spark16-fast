@@ -435,7 +435,7 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
             )
             self.assertIn("[dry-run]", proc.stdout)
 
-        # Verify cluster_start.sh defaults to 127.0.0.1:8199 on Rank 0 and --worker on Ranks 1..15
+        # Verify cluster_start.sh defaults to authenticated LAN on port 8199 on Rank 0 and --worker on Ranks 1..15
         start_out = subprocess.run(
             [
                 str(REPO_ROOT / "scripts" / "cluster_start.sh"),
@@ -449,12 +449,20 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
             timeout=20,
             check=True,
         ).stdout
-        self.assertIn("127.0.0.1:8199", start_out)
+        self.assertIn("http=0.0.0.0:8199", start_out)
+        self.assertEqual(start_out.count("--allow-remote-bind"), 1)
+        self.assertEqual(start_out.count("--api-key-env S16_KEY"), 1)
         self.assertIn("--worker", start_out)
         self.assertIn("lossless-bf16", start_out)
 
         start = [str(REPO_ROOT / "scripts" / "cluster_start.sh"), "--config",
                  str(REPO_ROOT / "scripts" / "cluster16.conf.example"), "--dry-run"]
+        local = subprocess.run(start + ["--loopback-only"], env={**os.environ, "S16_KEY": "dry-run-marker"},
+                               capture_output=True, text=True, check=True, timeout=20).stdout
+        self.assertIn("http=127.0.0.1:8199", local)
+        self.assertNotIn("--allow-remote-bind", local)
+        self.assertNotIn("dry-run-marker", local)
+        self.assertIn("--api-key-env S16_KEY", local)
         defaults = {"S16_MOE_EP1_TP16": "0", "S16_MLA_QA_SHARD": "1", "S16_LMHEAD_BF16": "1"}
         plan = subprocess.run(start, env={k: v for k, v in os.environ.items() if k not in defaults},
                               cwd=REPO_ROOT, capture_output=True, text=True, timeout=20, check=True).stdout

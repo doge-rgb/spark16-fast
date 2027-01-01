@@ -6,7 +6,7 @@
 #   - Runs one-shot fail-closed `fleet_preflight.py` audit BEFORE launching.
 #   - Default precision is Lossless BF16 Dense + MXFP4 Routed (`DERISKED-v2`);
 #     `--dense-mxfp8` is strictly opt-in lossy and requires 4/4 quality gate.
-#   - Rank 0 (`spark-07`) binds HTTP strictly to `127.0.0.1:8199` by default;
+#   - Rank 0 (`spark-07`) binds authenticated HTTP to `0.0.0.0:8199` by default;
 #     Workers (`ranks 1..15`) run `--worker` with ZERO open HTTP ports.
 #   - 100% of rank control & data-plane traffic traverses the wired 200GbE
 #     ConnectX-7 K_2 □ K_8 fabric (RFC 2544 `198.18.*` logical subnets).
@@ -26,7 +26,7 @@ SERVE_BIN=""
 ENGINE_LIB=""
 TOKENIZER_PATH="/srv/models/kimi-k31-s16p/tiktoken.model"
 LOG_DIR="/tmp/spark16-fast"
-HTTP_BIND="127.0.0.1"
+HTTP_BIND="0.0.0.0"
 HTTP_PORT="8199"
 MAX_SLOTS="64"
 MAX_TREE_NODES="24"
@@ -36,7 +36,7 @@ KV_POOL_TOKENS="1049600"
 VRM_PACE_C="81.5"
 GPC_CLOCK_MHZ="2200"
 S16_DENSE_PRECISION="${S16_DENSE_PRECISION:-bf16}"
-ALLOW_REMOTE_BIND="0"
+ALLOW_REMOTE_BIND="1"
 APPLY_GPC_CAP="0"
 DRY_RUN="0"
 
@@ -56,7 +56,8 @@ Options:
   --ep-size <8|16>         Source layout (default 8 for EP8/TP2 packs)
   --bf16-dense             Use lossless BF16 dense projections (default)
   --dense-mxfp8            Opt in to lossy MXFP8 block-32 E4M3+UE8M0 dense projections
-  --allow-remote-bind      Bind Rank 0 HTTP to 0.0.0.0 instead of 127.0.0.1
+  --allow-remote-bind      Bind Rank 0 HTTP to 0.0.0.0 (default, requires S16_KEY)
+  --loopback-only          Bind Rank 0 HTTP to 127.0.0.1
   --apply-gpc-cap          Apply one-shot nvidia-smi -lgc 2200,2200 before preflight
   --dry-run                Validate config & preflight selftest and print launch plan (no SSH)
   -h, --help               Show this help text
@@ -90,6 +91,7 @@ while [[ $# -gt 0 ]]; do
         --bf16-dense)       S16_DENSE_PRECISION="bf16"; shift ;;
         --dense-mxfp8)      S16_DENSE_PRECISION="mxfp8"; shift ;;
         --allow-remote-bind) ALLOW_REMOTE_BIND="1"; HTTP_BIND="0.0.0.0"; shift ;;
+        --loopback-only)    ALLOW_REMOTE_BIND="0"; HTTP_BIND="127.0.0.1"; shift ;;
         --apply-gpc-cap)    APPLY_GPC_CAP="1"; shift ;;
         --dry-run)          DRY_RUN="1"; shift ;;
         -h|--help)          usage; exit 0 ;;
@@ -236,6 +238,14 @@ if [[ "${#RANK_ROWS[@]}" -ne 16 ]]; then
     exit 2
 fi
 
+# Keep the token out of command arguments, worker environments and dry-run output.
+endpoint_key="${S16_KEY:-}"
+unset S16_KEY
+if [[ "$DRY_RUN" == 0 && ( "$endpoint_key" != *[![:space:]]* || "$endpoint_key" == *$'\n'* || "$endpoint_key" == *$'\r'* ) ]]; then
+    echo "ERROR: export a nonempty single-line S16_KEY before launch" >&2
+    exit 2
+fi
+
 # Step 1: Fail-closed preflight audit
 if [[ "${DRY_RUN}" == "1" ]]; then
     echo "[dry-run] Validating topology & fail-closed preflight logic via offline selftest..."
@@ -250,7 +260,7 @@ else
     python3 "${SCRIPT_DIR}/fleet_preflight.py" --config "${CONFIG_PATH}"
 fi
 
-# Step 2: Launch Worker Ranks 1..15 first (zero HTTP ports), then Rank 0 on 127.0.0.1:8199
+# Step 2: Launch Worker Ranks 1..15 first (zero HTTP ports), then the authenticated Rank 0 endpoint
 RANK0_ROW=""
 for row in "${RANK_ROWS[@]}"; do
     read -r _ rank node grp pos sw_p dr_p sw_ip0 sw_ip1 dr_ip0 dr_ip1 ctrl_port <<< "${row}"
@@ -285,13 +295,14 @@ if [[ "${ALLOW_REMOTE_BIND}" == "1" ]]; then
     BIND_FLAG="${BIND_FLAG} --allow-remote-bind"
 fi
 
-rank0_cmd="ulimit -l unlimited || exit 1; mkdir -p '${LOG_DIR}' || exit 1; nohup env${RANK_ENV} '${SERVE_BIN}' --lib '${ENGINE_LIB}' --cluster-conf '${CONFIG_PATH}' --rank 0 --world-size 16 --ep-size ${EP_SIZE} --moe-tp-size ${MOE_TP_SIZE} --pack '${PACK_DIR}/rank00.s16p' --dspark-pack '${PACK_DIR}/dspark_rank00.s16p' --tokenizer '${TOKENIZER_PATH}' --max-slots ${MAX_SLOTS} --max-tree-nodes ${MAX_TREE_NODES} --kv-pool-tokens ${KV_POOL_TOKENS} ${BIND_FLAG} ${EXTRA_FLAGS} >'${LOG_DIR}/rank00.log' 2>&1 </dev/null & echo \$! >'${LOG_DIR}/rank00.pid'"
+rank0_cmd="IFS= read -r S16_KEY && export S16_KEY || exit 1; ulimit -l unlimited || exit 1; mkdir -p '${LOG_DIR}' || exit 1; nohup env${RANK_ENV} '${SERVE_BIN}' --lib '${ENGINE_LIB}' --cluster-conf '${CONFIG_PATH}' --rank 0 --world-size 16 --ep-size ${EP_SIZE} --moe-tp-size ${MOE_TP_SIZE} --pack '${PACK_DIR}/rank00.s16p' --dspark-pack '${PACK_DIR}/dspark_rank00.s16p' --tokenizer '${TOKENIZER_PATH}' --max-slots ${MAX_SLOTS} --max-tree-nodes ${MAX_TREE_NODES} --kv-pool-tokens ${KV_POOL_TOKENS} ${BIND_FLAG} --api-key-env S16_KEY ${EXTRA_FLAGS} >'${LOG_DIR}/rank00.log' 2>&1 </dev/null & echo \$! >'${LOG_DIR}/rank00.pid'"
 
 if [[ "${DRY_RUN}" == "1" ]]; then
     echo "[dry-run] Coordinator Rank 00 (${node0}, group=${grp0}, pos=${pos0}, sw=${sw0}, dr=${dr0}, http=${HTTP_BIND}:${HTTP_PORT}):"
     echo "          ssh ${node0} \"${rank0_cmd}\""
     echo "[dry-run] Launch plan verified cleanly (16/16 ranks, dense precision=${DENSE_MODE})."
 else
-    ssh -o BatchMode=yes "${node0}" "${rank0_cmd}"
-    echo "spark16-fast launched across 16 nodes. Rank 0 (${node0}) HTTP endpoint: http://${HTTP_BIND}:${HTTP_PORT}"
+    printf '%s\n' "$endpoint_key" | ssh -T -o BatchMode=yes "${node0}" "${rank0_cmd}"
+    unset endpoint_key
+    echo "spark16-fast launched across 16 nodes. Rank 0 (${node0}) HTTP listener: ${HTTP_BIND}:${HTTP_PORT}"
 fi

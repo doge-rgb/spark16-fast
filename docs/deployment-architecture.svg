@@ -13,7 +13,7 @@
 <text x="36" y="78" text-anchor="start" font-size="15.5" font-weight="500" fill="#475569">2 TiB Unified Memory (16 × 128 GiB GB10)  ·  Dual Unlinked 200G Switches + 8 × 200G Direct Cross-Island Links (32 Ports / 64 HCAs)</text>
 <path d="M 36 98 H 1444" stroke="#e2e8f0" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
 <rect x="36" y="114" width="1408" height="118" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.6"/>
-<text x="56" y="140" text-anchor="start" font-size="15.5" font-weight="700" fill="#0f172a">Workstation Control &amp; Client Layer (macOS / Linux · 127.0.0.1 Loopback Only · Zero Local Weight Storage)</text>
+<text x="56" y="140" text-anchor="start" font-size="15.5" font-weight="700" fill="#0f172a">Workstation Control &amp; Client Layer (macOS / Linux · Direct LAN · Zero Local Weight Storage)</text>
 <rect x="56" y="154" width="410" height="64" rx="9" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4"/>
 <text x="261" y="180" text-anchor="middle" font-size="15" font-weight="700" fill="#0f172a">Coding Agents &amp; Clients</text>
 <text x="261" y="203" text-anchor="middle" font-size="13.5" font-weight="500" fill="#475569" class="mono">Claude Code  ·  Orca  ·  Codex  ·  OpenCode</text>
@@ -21,8 +21,8 @@
 <text x="740" y="180" text-anchor="middle" font-size="15" font-weight="700" fill="#0369a1">Multi-Model Launcher + Local Gateway (127.0.0.1:18017)</text>
 <text x="740" y="203" text-anchor="middle" font-size="13" font-weight="500" fill="#0f172a">Anthropic /v1/messages · Local Web MCP · fleet.lock Idle Switch</text>
 <rect x="1014" y="154" width="410" height="64" rx="9" fill="#ffffff" stroke="#38bdf8" stroke-width="1.5"/>
-<text x="1219" y="180" text-anchor="middle" font-size="14.5" font-weight="700" fill="#0f172a">SSH Loopback Tunnel + Monitoring (:9090/:3000)</text>
-<text x="1219" y="203" text-anchor="middle" font-size="12.8" font-weight="500" fill="#0369a1" class="mono">:18199 → Rank0:8199 (s16-serve)  |  :18016 → Rank0:8000</text>
+<text x="1219" y="180" text-anchor="middle" font-size="14.5" font-weight="700" fill="#0f172a">Direct LAN · API key required</text>
+<text x="1219" y="203" text-anchor="middle" font-size="12.8" font-weight="500" fill="#0369a1" class="mono">Rank 0 · s16-serve :8199  |  SGLang / vLLM :8000</text>
 <path d="M 468 186 H 512" stroke="#0369a1" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" fill="none" marker-end="url(#arr-cyan)"/>
 <path d="M 966 186 H 1010" stroke="#0369a1" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" fill="none" marker-end="url(#arr-cyan)"/>
 <rect x="36" y="254" width="1408" height="534" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.8"/>

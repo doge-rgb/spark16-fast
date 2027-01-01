@@ -3,7 +3,7 @@
 Power-on 16-Spark Qualification & SGLang Parity Runner (`qualify_spark16.py`).
 
 Executes the four mandatory live power-on qualification suites against Rank 0's
-`127.0.0.1:8199` endpoint while preserving strict outcome semantics
+authenticated LAN endpoint (`S16_ENDPOINT` or `--endpoint`) while preserving strict outcome semantics
 (`PASS`, `partial`, `failed`, `unsafe`, `not measured`):
   1. `quality4`: 4/4 `DERISKED-v2` Quality Gate (`python_codegen`, `math_reasoning`,
      `multi_turn_tools` with Turn-2+ `<think>` preservation check, `chinese_qa`).
@@ -29,6 +29,7 @@ import hashlib
 import http.server
 import json
 import math
+import os
 import socketserver
 import sys
 import threading
@@ -43,6 +44,7 @@ UMA_MIN_SAFE_FLOOR_BYTES = 10 << 30
 VRM_SAFE_HOLD_CEILING_C = 81.5
 VRM_HARD_CUTOFF_C = 85.5
 MAX_SENSOR_AGE_MS = 15_000
+DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 @dataclass
@@ -72,7 +74,9 @@ def _http_json(
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+    if token := os.environ.get("S16_KEY"):
+        req.add_unredirected_header("Authorization", "Bearer " + token)
+    with DIRECT.open(req, timeout=timeout_s) as resp:
         raw = resp.read().decode("utf-8")
         dt_ms = (time.perf_counter() - t0) * 1e3
         return resp.status, json.loads(raw), dt_ms
@@ -465,7 +469,7 @@ def _run_offline_selftest() -> int:
             return response
 
         srv = None
-        mock_http = patch.object(urllib.request, "urlopen", in_memory)
+        mock_http = patch.object(DIRECT, "open", in_memory)
         mock_http.start()
         url = "http://127.0.0.1"
     else:
@@ -535,7 +539,8 @@ def _run_offline_selftest() -> int:
 
 def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(description="Power-on 16-Spark qualification & SGLang parity runner")
-    p.add_argument("--endpoint", default="http://127.0.0.1:8199", help="Rank 0 HTTP endpoint")
+    p.add_argument("--endpoint", default=os.environ.get("S16_ENDPOINT", "http://127.0.0.1:8199"),
+                   help="Rank 0 HTTP endpoint (default S16_ENDPOINT or head-local)")
     p.add_argument("--suite", choices=("all", "quality4", "needle1m", "sweep", "thermal", "width"), default="all")
     p.add_argument("--ep-size", type=int, choices=(1, 2, 8), help="Effective EP size for --suite width")
     p.add_argument("--width", type=int, default=24, help="Tree cap for --suite width (2..32)")
@@ -544,7 +549,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = p.parse_args(argv)
 
     if args.offline_selftest:
-        return _run_offline_selftest()
+        from unittest.mock import patch
+        with patch.dict(os.environ, S16_KEY=""):
+            return _run_offline_selftest()
 
     all_results: List[CaseResult] = []
     for suite in ("quality4", "needle1m", "sweep"):

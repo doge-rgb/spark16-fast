@@ -118,7 +118,7 @@ flowchart LR
 ![16 台 DGX Spark 双岛 200GbE 物理拓扑与多模型推理部署架构](docs/deployment-architecture.zh-CN.svg)
 
 - **双岛交换机 + 8 条跨岛 200GbE 直连（共 `2 TiB` 统一内存、`32` 个物理口 / `64` 个双轨 RoCEv2 HCA）**：A 岛 8 台 DGX Spark（`spark-00 .. spark-07`，每台 `128 GiB` `GB10`）通过 `P0` 口接 Switch A（`CRS804-4DDQ`），B 岛 8 台（`spark-08 .. spark-15`）通过 `P0` 口接 Switch B。**两台交换机之间不拉上联线**，而是把全部 16 台机器的第二个 200GbE 口（`P1`）用 8 根 QSFP56 铜缆一一跨岛直连（双向跨岛带宽 `1.6 Tb/s`），彻底避开交换机级联瓶颈。
-- **单头节点回环接入（`Rank 0` + 15 台无端口 Worker）**：全集群仅 **Rank 0（`spark-07`）** 在本机回环监听推理端口（裸金属 `s16-serve` 为 `127.0.0.1:8199`，容器引擎为 `:8000`）；其余 15 台 Worker 不开放任何 HTTP 端口，由 Rank 0 通过 2 跳有线 RDMA 控制环锁步驱动。控制机（本机零权重占用）经 SSH 回环隧道（`:18199` / `:18016`）与本地 `127.0.0.1:18017` 统一网关（内置联网检索 MCP）对接 `Claude Code`、`Orca`、`Codex` 与 `OpenCode`。
+- **局域网直连**。启动脚本默认让 Rank 0 在 `0.0.0.0:8199` 监听并使用 API 密钥鉴权。客户端直接访问头节点的局域网地址。其余 15 台 Worker 不开放 HTTP 端口，通过有线 RDMA 网络接收指令。仅限本机访问时使用 `--loopback-only`。
 - **本地 NVMe 多模型只读共存与无损热切换**：多套 1M 上下文权重同时只读保存在各节点本地 NVMe 上，通过 `fleet.lock` 空闲检查安全互斥切换——覆盖 16 机全群模型（`spark16-fast` Zero-CUDA Direct **Kimi K3.1 Pro**、SGLang **Kimi K3.1 Pro** / **GLM-5.4** / **DeepSeek V4.1 Flash**、**MAGI-2 482B** 音视频生成）与 8 机 `TP=8` 闭环模型（**NemoChonk-Flash-422B**）。
 
 ---
@@ -135,6 +135,7 @@ make -j8 BACKEND=direct gpu audit && make BACKEND=direct check-direct
 make -j8 BACKEND=cuda gpu
 
 # 3. 启动 16 机集群（默认在线 EP=2/MoE-TP=8 重排、分片 MLA Q-A、无损 BF16 输出头）
+# 先将 API 密钥安全地导出为 S16_KEY。仅在可信局域网中开放 HTTP。
 ./scripts/cluster_start.sh --backend direct --config scripts/cluster16.conf.example --apply-gpc-cap --dense-mxfp8   # 启动期在线转 MXFP8 公共投影
 ./scripts/cluster_start.sh --backend direct --config scripts/cluster16.conf.example --apply-gpc-cap --bf16-dense    # 原样无损 BF16 公共层
 
@@ -146,9 +147,9 @@ make -j8 BACKEND=cuda gpu
 
 | 客户端 | 接口地址 | 协议 |
 | --- | --- | --- |
-| Claude Code | `http://127.0.0.1:8199` | Anthropic `/v1/messages`、`/v1/messages/count_tokens` |
-| Orca / OpenCode / OpenAI SDK | `http://127.0.0.1:8199/v1` | OpenAI `/v1/chat/completions`、`/v1/models` |
-| Codex | `http://127.0.0.1:8199/v1` | OpenAI `/v1/responses`（`wire_api = "responses"`） |
+| Claude Code | `http://<rank-0-host>:8199` | Anthropic `/v1/messages`、`/v1/messages/count_tokens` |
+| Orca / OpenCode / OpenAI SDK | `http://<rank-0-host>:8199/v1` | OpenAI `/v1/chat/completions`、`/v1/models` |
+| Codex | `http://<rank-0-host>:8199/v1` | OpenAI `/v1/responses`（`wire_api = "responses"`） |
 
 ---
 
