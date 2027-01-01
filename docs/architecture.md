@@ -36,7 +36,7 @@ little projection scratch for a physical slot map uses the owner path.
 
 ### Sequence-parallel prefill
 
-At 96 or more packed prefill rows, both EP8/TP2 and EP16/TP1 use 16-way sequence parallelism on the production GPU path. From 96 through 255 rows, MLA still uses the BF16 owner gather and scatter. The scheduler counts real tokens. The reduction planes round the row count up to the next multiple of 16 and zero any extra rows. Those rows have no slot, page address, recurrence, snapshot or output. Rank `r` owns a contiguous range starting at `r × ceil(M / 16)`. A rank with no real rows still participates in every exchange.
+At 64 or more packed prefill rows, the production GPU path uses 16-way sequence parallelism with EP1/TP16, EP2/TP8, EP8/TP2 and EP16/TP1. The scheduler counts real tokens. The reduction planes round the row count up to the next multiple of 16 and zero any extra rows. Those rows have no slot, page address, recurrence, snapshot or output. Rank `r` owns a contiguous range starting at `r × ceil(M / 16)` within each attention batch. A rank with no real rows still participates in every exchange. [Hybrid prefill](direct-blackwell.md) pipelines two batches through attention and routed down, then combines their rows for a single expert pass.
 
 1. After attention projection each rank reduces its portion of the 7,168-channel output. It updates its residual history, normalizes and runs the replicated BF16 router locally. The MXFP8 gather sends 7,392 bytes for each hidden row and 96 bytes for the top-16 IDs and FP32 weights. Every rank builds its local expert work list from these selections.
 2. After expert combination, the ranks reduce-scatter the 3,584-channel latent output. They normalize locally, then gather 3,696 bytes per MXFP8 row for the up-projection.
@@ -82,7 +82,7 @@ The public [C header](../include/s16_fast.h) checks the size and alignment of ea
 
 | Struct Name | Exact Size | Alignment | Responsibility |
 | :--- | ---: | ---: | :--- |
-| `s16_init_cfg_t` | `128 B` | `8 B` | Rank/world geometry, `ep_size`, checkpoint paths, UMA floor (`>= 8 GiB`), `2200 MHz` cap, `81.5 °C` VRM hold |
+| `s16_init_cfg_t` | `128 B` | `8 B` | Rank/world geometry, `ep_size`, checkpoint paths, UMA floor (`> 10 GiB`), `2200 MHz` cap, `81.5 °C` VRM hold |
 | `s16_engine_info_t` | `128 B` | `8 B` | `S16_CAP_*` bitmask, `startup_digest`, `pack_digest`, `cache_namespace_id`, `model_id[48]` |
 | `s16_submit_opts_t` | `80 B` | `8 B` | `request_id`, `cache_salt_hash`, `seed`, `temperature`, `thinking_effort`, `verify_mode`, stop IDs |
 | `s16_step_token_t` | `40 B` | `8 B` | Emitted token ID, `S16_TOK_FLAG_IS_SPECIAL` provenance, `IN_THINK`, `draft_tree_size`, `accepted_in_step` |
@@ -99,7 +99,37 @@ The [control protocol](../include/s16_ctrl_wire.hpp) checks that the ranks agree
 1. **Bootstrap.** Lower ranks dial higher ranks across the configured wired interfaces, using port `29500 + rank` and a 180-second retry window.
 2. **Queue pairs.** Each rank uses four ConnectX-7 RoCEv2 HCAs, two per rail type. Verify active ports, the selected RoCEv2 GID and `IBV_MTU_1024` before moving reliable connected queue pairs to `RTS`.
 3. **Memory registration.** Ranks exchange 32-byte `DirectSlabMrInfo` records containing virtual base addresses, switch and direct remote keys, and the coherent slab layout checksum.
-4. **Agreement.** The 64-byte `StartupAgreement` records include the ABI and protocol revisions, parallelism, feature flags, MTU and digests. The minimum available memory across ranks governs admission with an `8 GiB` floor.
+4. **Agreement.** The 64-byte `StartupAgreement` records include the ABI and protocol revisions, parallelism, feature flags, MTU and digests. The minimum available memory across ranks governs admission with a `10 GiB` floor.
+
+### Two-stage expert shuffle
+
+Protocol revision 10 checks the source pack coordinates, both shuffle
+stages, target head precision, probe mode, DSpark layout and Markov W1
+replication. The startup digest includes the effective UMA allocation floor.
+For eligible K3.1 EP8/TP2 inputs the default GPU layout is EP2/TP8 with
+sharded Q-A and a BF16 target head, including under `--dense-mxfp8`.
+Set `S16_MOE_EP1_TP16=1` for the experimental second stage or
+`S16_MOE_EP2_TP8=0` to retain the input layout. An
+explicit EP16 request takes precedence.
+
+1. Each rank [validates the source layout](../include/s16_ep2_shuffle.hpp)
+   and joins a group of four by island and source TP index. Three XOR
+   rounds on the switch exchange 384-channel quarters in EP order. Island
+   A holds IDs 0–111 and 560–895. Island B holds IDs 112–559.
+2. In the optional second stage, the two DAC partners split their local 448 experts in
+   half along the intermediate axis. A retains the low 192 channels and B
+   retains the high 192. Each sends the other half using the fabric's
+   direct route, including relay routing for a bypassed cable. The receiver
+   places the peer's ranges in global ID order. All ranks hold IDs 0–895.
+
+Both stages reuse one 588 MiB coherent plane before allocating KV and
+activation storage. W13 scale rows are reindexed across the 192-row split.
+W2 uses six scale bytes per row, so all four weight and scale planes keep
+their original sizes. The checkpoint stays read-only.
+
+Check the effective EP and TP sizes in `/health`. TP partitioning changes
+partial-output rounding. Compare greedy and stochastic W=1 and W=N hashes
+within each layout and precision.
 
 ### Optional EP16 conversion
 
@@ -115,12 +145,11 @@ W2 slices and their scale tiles using one reusable 588 MiB coherent
 buffer and 113 KiB of scratch. All ranks check each copy and permutation.
 The server reports EP16/TP1 only after successful conversion. The original
 packs stay read-only. For `.s16p` files, select the layout already in the header.
-The two layouts sum
-partial expert outputs in different orders, so each needs separate quality
-and width-parity measurements.
 
 ### Two-hop wired RDMA control ring
 - **Two-hop tree.** Rank 0 (`spark-07`) sends commands to seven switch peers and its direct partner, rank 3 (`spark-11`). That partner relays commands to the other seven peers. The ring has 64 frames of 320 KiB each.
+- **Admission.** The scheduler reserves pages for the prompt and the longest possible verification before the final bonus token. Every tree fits the remaining generation budget. Finishing or cancelling releases the reservation. Radix-only pages can be evicted. A request exceeding available capacity returns `S16_ERR_SLOT_FULL` before prefill.
+- **Vision.** A control command fits at most 16 × 327,560 = 5,240,960 payload bytes. Rank 0 counts image descriptors, prepared pixels and pending truncations before reserving a slot or committing any paths. All ranks vote on encoding before prefill starts. A failed broadcast after local commit latches a fatal fault.
 - **Prefill and Radix bursts.** Packed prefill sends each slot's new tokens. A Radix resume sends the full prompt so every worker can verify and restore the same prefix. Protocol revision 7 counts committed tokens in a PARK command, including the final partial page. Up to 16 frames fit a million 32-bit token IDs and pending truncations within the 48-credit window.
 - **Coalesced truncation.** A 24-byte `CoalescedTruncateItem` carries the accepted path, KV extent and KDA replay flags. These records can travel with the next forward or draft command.
 
@@ -130,11 +159,11 @@ and width-parity measurements.
 
 ### 3.1 CPU affinity
 
-The default `Gb10CpuAffinity` layout assigns the switch and direct proxy threads to Cortex-X925 CPUs 5 and 15. It reserves CPU 6 for the lockstep driver and CPU 4 for thermal work. Verify active thread placement separately when profiling host overhead.
+On a 20-core GB10 the engine runs on CPU 9 and the fabric proxy defaults to CPU 8. The seven reduction helpers use Cortex-X925 CPUs 19 through 15, 7 and 6. An eighth helper can use CPU 5. Verify active thread placement separately when profiling host overhead.
 
 ### 3.2 UMA planning estimates
 
-These figures describe an example configuration with 64 slots, a 16-node tree limit and 64 snapshot slots. Buffer sizes exclude allocator alignment. Actual memory use also depends on replicated tensors, mapped KV pages, activation workspace and collective payload limits. Check `MemAvailable` on each rank and maintain at least `8 GiB` throughout each workload.
+These figures describe an example configuration with 64 slots, a 16-node tree limit and 64 snapshot slots. Buffer sizes exclude allocator alignment. Actual memory use also depends on replicated tensors, mapped KV pages, activation workspace and collective payload limits. Check `MemAvailable` on each rank and maintain more than `10 GiB` throughout each workload.
 
 | Memory pool | Per-node estimate | Backing API | Basis |
 | :--- | ---: | :--- | :--- |
@@ -191,8 +220,8 @@ The CUDA reference retains its device-side synchronization kernels.
 - **Output placement** uses up to six contiguous column ranges. Each range selects its own destination and BF16 or FP32 precision. On Direct, the shared MoE projection can run while the CPU exchanges shards. The next segment waits for this projection before the routed up-projection adds its FP32 result and rounds once to BF16. CUDA waits on the separate shared stream before adding the two FP32 results.
 - **KDA** uses a register scan for short or packed prefill. One grid dimension selects the slot span, including its checkpoint rows. A long single-slot slice with a whole number of 64-token pages can prepare WY factors for the full sequence in parallel. The scan carries FP32 state across four 16-row factors per page. Unaligned checkpoint boundaries use the register scan. Tree verification replays the parent path on a fork and commits only the accepted path.
 - **Sparse MLA and DSA** use the same row metadata to select visible positions. Short contexts can bypass index selection. Longer contexts score candidate keys and select the top 2,048 with a full-width radix cutoff.
-- **Latent MoE** routes each row to 16 experts. A warp ballot on the top-k IDs selects local contributions during the ordered combine. The production W2 path uses 256 threads for 32 columns with two K partitions. Batches up to 16 rows use fixed task strides. For aligned, full-K projections with work stealing and at least 64 rows, each rank selects the wide 64-row `ldmatrix` tile when its [local routing table](../kernels/s16_latent_moe_mxfp4_sm121.cu) has at least **33 token–expert pairs per active expert** on average. Both queues test `local_pairs >= 33 × active_local_experts` on the GPU, including during replay. The 96-row sequence-parallel threshold is independent of this decision. The 3,584-dimensional reduction completes before normalization and up-projection. Both expert layouts retain their existing scale and weight formats.
-- **Attention residuals** move each completed block into the frozen bank and clear its running prefix. DSpark captures the prefix at target layers 76, 80, 84, 88 and 92 before any reset. See [operator equations](kimi-k31-math.md).
+- **Latent MoE** routes each row to 16 experts. A warp ballot on the top-k IDs selects local contributions during the ordered combine. For aligned weights in batches of at least 64 rows the [GPU queues](../kernels/s16_latent_moe_mxfp4_sm121.cu) assign each expert with at least 33 rows to the wide tile and the remaining experts to the narrow tile. The 3,584-dimensional reduction completes before normalization and up-projection.
+- **Attention residuals** move each completed block into the frozen bank and clear its running prefix. DSpark captures the prefix at target layers 75, 79, 83, 87 and 91 before any reset. See [operator equations](kimi-k31-math.md).
 
 ---
 

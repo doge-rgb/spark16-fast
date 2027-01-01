@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <ctime>
 #include <sstream>
 
@@ -326,7 +327,13 @@ bool read_http_request(int fd, std::string& rx_buf, HttpRequest& out_req, int ti
             if (semi != std::string::npos) size_line.resize(semi);
             char* endp = nullptr;
             const unsigned long chunk_sz = std::strtoul(size_line.c_str(), &endp, 16);
-            if (endp == size_line.c_str() || out_req.body.size() + chunk_sz > kMaxHttpBodyBytes) {
+            if (endp == size_line.c_str() || endp != size_line.c_str() + size_line.size() ||
+                size_line.front() == '-' || size_line.front() == '+') {
+                (void)send_http_response(fd, 400, "text/plain", "Invalid chunk size", false);
+                return false;
+            }
+            if (chunk_sz > kMaxHttpBodyBytes - out_req.body.size()) {
+                (void)send_http_response(fd, 413, "text/plain", "Request body too large", false);
                 return false;
             }
             rx_buf.erase(0u, crlf + 2u);
@@ -334,12 +341,12 @@ bool read_http_request(int fd, std::string& rx_buf, HttpRequest& out_req, int ti
             while (rx_buf.size() < chunk_sz + 2u) {
                 if (!recv_more(15000)) return false;
             }
+            if (rx_buf[chunk_sz] != '\r' || rx_buf[chunk_sz + 1u] != '\n') return false;
             if (chunk_sz == 0ul) {
                 rx_buf.erase(0u, 2u);
                 break;
             }
             out_req.body.append(rx_buf.data(), chunk_sz);
-            if (rx_buf[chunk_sz] != '\r' || rx_buf[chunk_sz + 1u] != '\n') return false;
             rx_buf.erase(0u, chunk_sz + 2u);
         }
         return true;
@@ -570,9 +577,9 @@ bool populate_common_submit_opts(
                 if (out_err) *out_err = std::string("Invalid '") + k + "': expected positive integer";
                 return false;
             }
-            const int64_t v = mv->as_int64();
-            if (v <= 0) {
-                if (out_err) *out_err = std::string("Invalid '") + k + "': must be > 0";
+            const double v = mv->as_double();
+            if (!(v >= 1 && v <= UINT32_MAX) || std::floor(v) != v) {
+                if (out_err) *out_err = std::string("Invalid '") + k + "': expected integer in [1, 4294967295]";
                 return false;
             }
             max_toks = static_cast<uint32_t>(v);
@@ -890,9 +897,7 @@ HttpServer::HttpServer(
         tokenizer_ = TiktokenTokenizer::build_synthetic(sp);
     }
 
-    if (engine_ && api_.engine_metrics) {
-        (void)api_.engine_metrics(engine_, &cached_metrics_);
-    }
+    refresh_metrics();
 }
 
 HttpServer::~HttpServer() {
@@ -967,7 +972,7 @@ bool HttpServer::start(std::string* out_err) {
     running_.store(true, std::memory_order_release);
 
     driver_thread_ = std::thread(&HttpServer::driver_thread_main, this);
-    const uint32_t nworkers = std::clamp<uint32_t>(cfg_.http_threads, 1u, 64u);
+    const uint32_t nworkers = std::clamp<uint32_t>(cfg_.http_threads, 1u, S16_MAX_SLOTS + 2u);
     worker_threads_.reserve(nworkers);
     for (uint32_t i = 0u; i < nworkers; ++i) {
         worker_threads_.emplace_back(&HttpServer::http_worker_main, this);
@@ -1053,18 +1058,14 @@ struct HttpServer::ParsingConnection {
 
 void HttpServer::driver_thread_main() {
     std::unordered_set<uint64_t> in_flight;
+    auto cancel_active = [&](uint64_t id) {
+        const auto status = api_.engine_cancel ? api_.engine_cancel(engine_, id) : S16_ERR_INTERNAL;
+        latch_failure(status);
+        return status;
+    };
     // Each slot can accept its entire verify path in the same step.
     const uint32_t slots = std::clamp(engine_info_.max_slots, 1u, S16_MAX_SLOTS);
     std::vector<s16_step_token_t> step_buf(static_cast<size_t>(slots) * S16_DSPARK_MAX_TREE_NODES);
-
-    auto refresh_metrics = [&]() {
-        if (!api_.engine_metrics) return;
-        s16_metrics_t m{};
-        if (api_.engine_metrics(engine_, &m) == S16_OK) {
-            std::lock_guard<std::mutex> mlk(metrics_mu_);
-            cached_metrics_ = m;
-        }
-    };
 
     while (!stop_flag_.load(std::memory_order_acquire)) {
         /* 1. Drain newly submitted requests */
@@ -1101,8 +1102,11 @@ void HttpServer::driver_thread_main() {
                     sub->prepared_images[i].resized_rgb_hwc.size();
             }
 
-            s16_status_t st = S16_OK;
-            if (!sub->image_refs.empty() && api_.engine_submit_multimodal != nullptr) {
+            s16_status_t st = fatal_status_.load();
+            if (st == S16_OK && !sub->image_refs.empty() &&
+                (!api_.engine_submit_multimodal || sub->image_refs.size() != sub->prepared_images.size()))
+                st = S16_ERR_INVALID_ARG;
+            if (st == S16_OK && !sub->image_refs.empty()) {
                 st = api_.engine_submit_multimodal(
                     engine_,
                     sub->token_ids.data(),
@@ -1110,7 +1114,7 @@ void HttpServer::driver_thread_main() {
                     sub->image_refs.data(),
                     static_cast<uint32_t>(sub->image_refs.size()),
                     &sub->opts);
-            } else {
+            } else if (st == S16_OK) {
                 st = api_.engine_submit(
                     engine_,
                     sub->token_ids.data(),
@@ -1134,11 +1138,12 @@ void HttpServer::driver_thread_main() {
                     sub->grammar_schema_utf8.data(),
                     static_cast<uint32_t>(sub->grammar_schema_utf8.size()));
                 if (gst != S16_OK) {
-                    if (api_.engine_cancel) (void)api_.engine_cancel(engine_, sub->request_id);
-                    st = gst;
+                    const auto cancelled = cancel_active(sub->request_id);
+                    st = cancelled == S16_OK ? gst : cancelled;
                 }
             }
 
+            if (st == S16_ERR_RDMA_FAULT) latch_failure(st);
             if (st == S16_OK) {
                 in_flight.insert(sub->request_id);
             } else {
@@ -1180,14 +1185,19 @@ void HttpServer::driver_thread_main() {
         /* 2. Drain cancellations from disconnected HTTP/SSE clients */
         const std::vector<uint64_t> cancels = pace_hub_.drain_pending_cancellations();
         for (uint64_t rid : cancels) {
-            if (in_flight.erase(rid) > 0u && api_.engine_cancel) {
-                (void)api_.engine_cancel(engine_, rid);
-            }
+            if (!in_flight.contains(rid)) continue;
+            if (fatal_status_.load() != S16_OK || cancel_active(rid) != S16_OK) break;
+            in_flight.erase(rid);
         }
 
         if (stop_flag_.load(std::memory_order_acquire)) break;
 
         /* 3. Step active engine batch or run idle tick */
+        if (fatal_status_.load() != S16_OK) {
+            for (uint64_t rid : in_flight) pace_hub_.close_stream(rid);
+            in_flight.clear();
+            continue;
+        }
         if (!in_flight.empty()) {
             if (api_.set_pace_deadline_us != nullptr) {
                 const uint64_t dl = pace_hub_.earliest_starvation_deadline_us();
@@ -1195,11 +1205,15 @@ void HttpServer::driver_thread_main() {
             }
 
             uint32_t num_out = 0u;
-            const s16_status_t st = api_.engine_step(
+            latch_failure(api_.engine_step(
                 engine_,
                 step_buf.data(),
                 static_cast<uint32_t>(step_buf.size()),
-                &num_out);
+                &num_out));
+            // Publish the matching sensor sample and check for a poisoned
+            // queue before the last token can wake a waiting HTTP client.
+            refresh_metrics();
+            const auto st = fatal_status_.load();
 
             if (st == S16_OK && num_out > 0u) {
                 pace_hub_.dispatch_step_tokens(step_buf.data(), num_out);
@@ -1216,10 +1230,9 @@ void HttpServer::driver_thread_main() {
                 }
                 in_flight.clear();
             }
-            refresh_metrics();
         } else {
-            if (api_.engine_idle_tick != nullptr) {
-                (void)api_.engine_idle_tick(engine_, 500u);
+            if (api_.engine_idle_tick != nullptr && fatal_status_.load() == S16_OK) {
+                latch_failure(api_.engine_idle_tick(engine_, 500u));
             }
             refresh_metrics();
         }
@@ -1286,7 +1299,13 @@ void HttpServer::http_worker_main() {
             conn_queue_.pop_front();
         }
         if (cfd >= 0) {
-            handle_client_connection(cfd);
+            try {
+                handle_client_connection(cfd);
+            } catch (const std::exception&) {
+                // Keep the failure path allocation-free even on bad_alloc.
+                (void)send_all_str(cfd, "HTTP/1.1 500 Internal Server Error\r\n"
+                                       "Connection: close\r\nContent-Length: 0\r\n\r\n");
+            }
             ::close(cfd);
         }
     }
@@ -1302,7 +1321,11 @@ void HttpServer::handle_client_connection(int client_fd) {
         HttpRequest req;
         const int wait_ms = (reqs_on_conn == 0u) ? 10000 : 2000;
         PendingPost post{unfinished_posts_};
-        if (!read_http_request(client_fd, rx_buf, req, wait_ms, post, [&] { parsing.begin(); })) {
+        try {
+            if (!read_http_request(client_fd, rx_buf, req, wait_ms, post, [&] { parsing.begin(); })) break;
+        } catch (const std::exception&) {
+            (void)send_all_str(client_fd, "HTTP/1.1 400 Bad Request\r\n"
+                                          "Connection: close\r\nContent-Length: 0\r\n\r\n");
             break;
         }
         ++reqs_on_conn;
@@ -1385,8 +1408,29 @@ uint64_t HttpServer::pending_requests() {
     return conn_queue_.size() + unfinished_posts_.load();
 }
 
-s16_metrics_t HttpServer::snapshot_metrics() const {
+void HttpServer::latch_failure(s16_status_t status) {
+    s16_status_t expected = S16_OK;
+    if (status != S16_OK) fatal_status_.compare_exchange_strong(expected, status);
+}
+
+void HttpServer::refresh_metrics() {
+    if (!engine_) return;
+    uint64_t sample_ms = 0;
+    if (api_.engine_health) latch_failure(api_.engine_health(engine_, &sample_ms));
+    if (!api_.engine_metrics) return;
+    s16_metrics_t m{};
+    const auto status = api_.engine_metrics(engine_, &m);
+    latch_failure(status);
+    if (status == S16_OK) {
+        std::lock_guard<std::mutex> lk(metrics_mu_);
+        cached_metrics_ = m;
+        cached_sensor_ms_ = sample_ms;
+    }
+}
+
+s16_metrics_t HttpServer::snapshot_metrics(uint64_t* sensor_ms) const {
     std::lock_guard<std::mutex> lk(metrics_mu_);
+    if (sensor_ms) *sensor_ms = cached_sensor_ms_;
     return cached_metrics_;
 }
 
@@ -1452,7 +1496,8 @@ static const char* backend_name(uint64_t caps) {
 
 bool HttpServer::handle_get_health(int client_fd, bool keep_alive) {
     const s16_metrics_t m = snapshot_metrics();
-    const bool healthy = (m.rdma_fault_code == 0u);
+    const auto fatal = fatal_status_.load();
+    const bool healthy = m.rdma_fault_code == 0u && fatal == S16_OK;
 
     JsonValue obj = JsonValue::make_object();
     obj.set("status", healthy ? "ok" : "degraded");
@@ -1466,6 +1511,7 @@ bool HttpServer::handle_get_health(int client_fd, bool keep_alive) {
     obj.set("pending_requests", pending_requests());
     obj.set("active_slots", static_cast<uint64_t>(m.active_slots));
     obj.set("rdma_fault_code", static_cast<uint64_t>(m.rdma_fault_code));
+    obj.set("engine_fault_code", static_cast<uint64_t>(fatal));
     obj.set("max_vrm_acpitz_c", static_cast<double>(m.max_vrm_acpitz_c));
 
     return send_http_response(
@@ -1496,7 +1542,8 @@ bool HttpServer::handle_get_metrics(
     const HttpRequest& req,
     bool keep_alive)
 {
-    const s16_metrics_t m = snapshot_metrics();
+    uint64_t sample_ms = 0;
+    const s16_metrics_t m = snapshot_metrics(&sample_ms);
     const bool want_json =
         (req.query.find("format=json") != std::string::npos) ||
         (to_lower(req.header("accept")).find("application/json") != std::string::npos);
@@ -1511,6 +1558,8 @@ bool HttpServer::handle_get_metrics(
     if (want_json) {
         JsonValue j = JsonValue::make_object();
         j.set("backend", backend_name(engine_info_.capabilities));
+        j.set("ep_size", static_cast<uint64_t>(engine_info_.ep_size));
+        j.set("moe_tp_size", static_cast<uint64_t>(engine_info_.moe_tp_size));
         j.set("steps_total", m.steps_total);
         j.set("prefill_tokens_total", m.prefill_tokens_total);
         j.set("emitted_tokens_total", m.emitted_tokens_total);
@@ -1531,6 +1580,10 @@ bool HttpServer::handle_get_metrics(
         j.set("kv_used_pages", static_cast<uint64_t>(m.kv_used_pages));
         j.set("kv_free_pages", static_cast<uint64_t>(m.kv_free_pages));
         j.set("rdma_fault_code", static_cast<uint64_t>(m.rdma_fault_code));
+        j.set("engine_fault_code", static_cast<uint64_t>(fatal_status_.load()));
+        const auto now_ms = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+        if (sample_ms && sample_ms <= now_ms) j.set("sensor_age_ms", now_ms - sample_ms);
         j.set("last_step_ms", static_cast<double>(m.last_step_ms));
         j.set("mean_accept_len", static_cast<double>(m.mean_accept_len));
         j.set("max_vrm_acpitz_c", static_cast<double>(m.max_vrm_acpitz_c));
@@ -1558,6 +1611,8 @@ bool HttpServer::handle_get_metrics(
 
     prom << "# TYPE s16_backend_info gauge\ns16_backend_info{backend=\""
          << backend_name(engine_info_.capabilities) << "\"} 1\n";
+    gauge_u64("s16_ep_size",                   "gauge",   engine_info_.ep_size);
+    gauge_u64("s16_moe_tp_size",               "gauge",   engine_info_.moe_tp_size);
     gauge_u64("s16_steps_total",               "counter", m.steps_total);
     gauge_u64("s16_prefill_tokens_total",      "counter", m.prefill_tokens_total);
     gauge_u64("s16_emitted_tokens_total",      "counter", m.emitted_tokens_total);
@@ -1570,6 +1625,7 @@ bool HttpServer::handle_get_metrics(
     gauge_u64("s16_rdma_bytes_rx_total",       "counter", m.rdma_bytes_rx_total);
     gauge_u64("s16_uma_allocated_bytes",       "gauge",   m.uma_allocated_bytes);
     gauge_u64("s16_uma_available_bytes",       "gauge",   m.uma_available_bytes);
+    gauge_u64("s16_engine_fault_code",         "gauge",   static_cast<uint64_t>(fatal_status_.load()));
     gauge_u64("s16_pending_requests",          "gauge",   pending_requests());
     gauge_u64("s16_queued_generations",        "gauge",   queued);
     gauge_u64("s16_in_flight_parsing_connections", "gauge", parsing);

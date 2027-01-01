@@ -6,9 +6,9 @@ Verifies:
   1. Silicon hardware, topology (`0..15 <-> spark-07..00`, swapped ports on
      `spark-06, 08, 09, 10`, RFC 2544 `198.18.*` `/24` subnets, FNV-1a64 digest),
      and `scripts/cluster16.conf.example` bit-exact equivalence to `s16_topo.hpp`.
-  2. Collective physics: dual-rail 16 KiB/256 B striping, conflict-free 7-phase
-     K_8 XOR 1-factorization schedule, 2-hop/3-hop AR16 64 KiB crossover & 15x
-     cross-island compression, 0-cross-island `OwnerCache`, and ~268x 65K prefill
+  2. Collective physics: dual-rail 16 KiB/512 B striping, conflict-free 7-phase
+     K_8 XOR 1-factorization schedule, 2-hop and 3-hop AR16 crossover,
+     island FP32 traffic, 0-cross-island `OwnerCache`, and ~268x 65K prefill
      RDMA reduction (`~61.5 GB` vs SGLang `16.50 TB`).
   3. Per-node 128 GB UMA budget: `5,200 B/tok` (`332,800 B/page`) `OwnerCache`,
      `<=4,100` tok/slot KV capacity at `C=256`, and FP32 delta-log sizing
@@ -38,6 +38,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from typing import Dict, List, Set
 from urllib.parse import unquote
@@ -146,6 +147,8 @@ class TestSimPhysicsAndTopology(unittest.TestCase):
 
         mla_layers = KIMI_K31_MODEL.mla_layer_indices()
         self.assertEqual(len(mla_layers), 24)
+        self.assertEqual(KIMI_K31_MODEL.dspark_tap_layers, (75, 79, 83, 87, 91))
+        self.assertEqual(KIMI_K31_MODEL.dspark_tap_layers, mla_layers[-6:-1])
         self.assertEqual(mla_layers[-2:], (91, 92))  # Back-to-back MLA layers L91 & L92
 
     def test_k2k8_topology_and_cluster16_conf_parity(self) -> None:
@@ -177,6 +180,10 @@ class TestSimPhysicsAndTopology(unittest.TestCase):
         self.assertFalse(s_inline.use_dual_rail)
         self.assertEqual(s_inline.rail0_bytes, 80)
         self.assertEqual(s_inline.rail1_bytes, 0)
+        for n in (448, 455, 512):
+            self.assertTrue(plan_one_to_one_striping(False, n).use_inline_blueflame)
+        for n in (513, 910, 948, 956):
+            self.assertFalse(plan_one_to_one_striping(False, n).use_inline_blueflame)
 
         s_1rail = plan_one_to_one_striping(True, 16_384)
         self.assertFalse(s_1rail.use_inline_blueflame)
@@ -201,21 +208,31 @@ class TestSimPhysicsAndTopology(unittest.TestCase):
                 all_directed.add((a, b))
         self.assertEqual(len(all_directed), 8 * 7)
 
-        # AR16 2-hop vs 3-hop crossover, 15x cross-island compression, and calibration
-        ar_small = predict_ar16(14_336, mode="auto")
+        # AR16 crossover, island FP32 transport and the historical latency fit
+        self.assertEqual(K2K8_FABRIC.ar16_two_hop_max_bytes, 7_168)
+        self.assertEqual(predict_ar16(7_168).hops, 2)
+        self.assertEqual(predict_ar16(7_169).hops, 3)
+        self.assertEqual(predict_ar16(14_336), predict_ar16(14_336, mode="3hop"))
+        two_hop = replace(K2K8_FABRIC, ar16_two_hop_max_bytes=28_672)
+        self.assertEqual(predict_ar16(28_672, fabric=two_hop).hops, 2)
+        self.assertEqual(predict_ar16(28_673, fabric=two_hop).hops, 3)
+        ar_small = predict_ar16(14_336, mode="2hop")
         self.assertEqual(ar_small.hops, 2)
-        self.assertLess(ar_small.latency_us, 32.0)
+        self.assertEqual(ar_small.switch_wire_bytes_per_node, 14 * 14_336)
+        self.assertAlmostEqual(ar_small.latency_us, 8.5 + K2K8_FABRIC.rdma_write_16b_us
+                               + 14_336 / (1e3 * K2K8_FABRIC.single_rail_GBps) + 13.0
+                               + 14 * 14_336 / (1e3 * K2K8_FABRIC.dual_rail_GBps))
 
         ar_bulk = predict_ar16(40 * 1024 * 1024, mode="auto")
         self.assertEqual(ar_bulk.hops, 3)
         self.assertTrue(ar_bulk.uses_xor_7phase)
         self.assertTrue(4500.0 <= ar_bulk.latency_us <= 5400.0)  # Calibrated to 4.964 ms @ 40 MiB
         ar_ring = predict_ar16(40 * 1024 * 1024, mode="nccl_ring16")
-        self.assertAlmostEqual(
-            ar_ring.direct_wire_bytes_per_node / ar_bulk.direct_wire_bytes_per_node,
-            15.0,
-            places=5,
-        )
+        self.assertEqual(ar_ring.direct_wire_bytes_per_node / ar_bulk.direct_wire_bytes_per_node, 7.5)
+        for dtype, size_in, size_out in (("bf16", 2, 2), ("f32", 4, 4), ("f32_to_bf16", 4, 2)):
+            ar = predict_ar16(8192 * size_in, dtype=dtype)
+            self.assertEqual(ar.direct_wire_bytes_per_node, 1024 * 4)
+            self.assertEqual(ar.switch_wire_bytes_per_node, 7 * 1024 * (size_in + size_out))
 
         # OwnerCache 0 cross-island bytes
         oc = predict_owner_cache_roundtrip(8)
@@ -232,6 +249,7 @@ class TestSimPhysicsAndTopology(unittest.TestCase):
         self.assertAlmostEqual(predict_pair_local(4096).latency_us, 13.87, delta=0.5)
         self.assertTrue(predict_pair_ag16(1280).uses_blueflame_inline)
         self.assertEqual(predict_rs16(131072).hops, 2)
+        self.assertEqual(predict_rs16(131072).direct_wire_bytes_per_node, 4 * 4096)
 
     def test_uma_budget_and_delta_log_vs_naive_oom(self) -> None:
         dl64 = compute_uma_budget(UmaBudgetConfig(max_slots=64, max_tree_nodes=32))
@@ -435,6 +453,47 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
         self.assertIn("--worker", start_out)
         self.assertIn("lossless-bf16", start_out)
 
+        start = [str(REPO_ROOT / "scripts" / "cluster_start.sh"), "--config",
+                 str(REPO_ROOT / "scripts" / "cluster16.conf.example"), "--dry-run"]
+        defaults = {"S16_MOE_EP1_TP16": "0", "S16_MLA_QA_SHARD": "1", "S16_LMHEAD_BF16": "1"}
+        plan = subprocess.run(start, env={k: v for k, v in os.environ.items() if k not in defaults},
+                              cwd=REPO_ROOT, capture_output=True, text=True, timeout=20, check=True).stdout
+        self.assertEqual(plan.count("--ep-size 8 --moe-tp-size 2"), 16)
+        self.assertIn("--http-threads 66", plan)
+        self.assertEqual(plan.count("|| exit 1; nohup env"), 16)
+        self.assertEqual(plan.count("</dev/null & echo"), 16)
+        for name, value in defaults.items():
+            self.assertEqual(plan.count(f"{name}={value} "), 16)
+        for name in [*defaults, "S16_DSPARK_CONF_MODE", "S16_DSPARK_MAX_BLOCKS"]:
+            empty = subprocess.run(start, env={**os.environ, name: ""}, cwd=REPO_ROOT,
+                                   capture_output=True, text=True, timeout=20)
+            self.assertEqual(empty.returncode, 2)
+            self.assertIn(name, empty.stderr)
+        original = subprocess.run(start, env={**os.environ, "S16_MOE_EP2_TP8": "0", "S16_MOE_EP1_TP16": "0"},
+                                  cwd=REPO_ROOT, capture_output=True, text=True, timeout=20, check=True).stdout
+        self.assertEqual(original.count("S16_MOE_EP2_TP8=0 "), 16)
+        overrides = {"S16_MOE_EP2_TP8": "1", "S16_PREFILL_DUAL_MB": "2", "S16_SP16_MIN_ROWS": "64",
+                     "S16_PREFILL_RS_SLICES": "4", "S16_MOE_TILE_POLICY": "auto", "S16_DSPARK_GUMBEL_DRAFT": "0",
+                     "S16_AR16_TWOHOP_MAX_BYTES": "7168", "S16_REDUCE_POOL_THREADS": "6",
+                     "S16_MLA_QA_SHARD": "0", "S16_REDUCE_POOL_MIN_ELEMS": "512",
+                     "S16_REDUCE_SUBTREE8_MIN_ELEMS": "1024", "S16_REDUCE_FINAL2_MIN_ELEMS": "4096",
+                     "S16_MOE_EP1_TP16": "1", "S16_LMHEAD_BF16": "0",
+                     "S16_DSPARK_CONF_MODE": "raw_q", "S16_DSPARK_MAX_BLOCKS": "2"}
+        overrides["S16_ENABLE_PARITY_PROBES"] = "0"
+        plan = subprocess.run(start + ["--dense-mxfp8"], env={**os.environ, **overrides}, cwd=REPO_ROOT,
+                              capture_output=True, text=True, timeout=20, check=True).stdout
+        for name, value in overrides.items():
+            self.assertEqual(plan.count(f"{name}={value} "), 16)
+        probes = subprocess.run(start, env={**os.environ, "S16_ENABLE_PARITY_PROBES": "yes"}, cwd=REPO_ROOT,
+                                capture_output=True, text=True, timeout=20, check=True).stdout
+        self.assertEqual(probes.count("S16_ENABLE_PARITY_PROBES=1 "), 16)
+        for name, bad in zip(overrides, ("2", "3", "257", "3", "invalid", "2", "-1", "9",
+                                         "2", "-1", "1K", "4.0", "2", "2", "bad", "4")):
+            proc = subprocess.run(start, env={**os.environ, **overrides, name: bad}, cwd=REPO_ROOT,
+                                  capture_output=True, text=True, timeout=20)
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn(name, proc.stderr)
+
         # Cross-track CLI flag verification against pack/*.py and mk/cpu_pack.mk
         pack_dry_ep16 = subprocess.run(
             [
@@ -463,8 +522,6 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
                 str(REPO_ROOT / "scripts" / "pack_and_distribute.sh"),
                 "--config",
                 str(REPO_ROOT / "scripts" / "cluster16.conf.example"),
-                "--ep-size",
-                "8",
                 "--dry-run",
             ],
             cwd=REPO_ROOT,
@@ -751,6 +808,9 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
         }
         word_re = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{3,}")
         banned_host_pat = re.compile(r"\b[d]gx-[a-z0-9_-]+\b|\b[d]gx[0-9]+\b", re.IGNORECASE)
+        private_path_pat = re.compile(
+            r"(?:/(?:Users|home|root)/[\w.-]+|[A-Za-z]:\\Users\\[\w.-]+)", re.IGNORECASE
+        )
         private_ip_pat = re.compile(
             r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|"
             r"192\.168\.\d{1,3}\.\d{1,3}|"
@@ -763,10 +823,13 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
         )
         latest_tag_pat = re.compile(r":[ \t]*" + "lat" + r"est\b")
 
-        scan_paths: List[Path] = [REPO_ROOT / "README.md", REPO_ROOT / "mk" / "sim.mk", Path(__file__).resolve()]
+        scan_paths: List[Path] = [REPO_ROOT / "README.md", REPO_ROOT / "mk" / "sim.mk"]
         scan_paths.extend(sorted((REPO_ROOT / "sim").rglob("*.py")))
         scan_paths.extend(sorted((REPO_ROOT / "scripts").iterdir()))
         scan_paths.extend(sorted((REPO_ROOT / "docs").glob("*.md")))
+        for directory in ("include", "src", "kernels", "front", "tests"):
+            scan_paths.extend(sorted(p for p in (REPO_ROOT / directory).rglob("*")
+                                     if "__pycache__" not in p.parts and p.suffix != ".pyc"))
 
         token_ok_cache: set[str] = set()
         for p in scan_paths:
@@ -775,6 +838,7 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
             content = p.read_text(encoding="utf-8")
             self.assertIsNone(banned_host_pat.search(content), f"forbidden physical hostname in {p}")
             self.assertIsNone(private_ip_pat.search(content), f"private/CGNAT IP found in {p}")
+            self.assertIsNone(private_path_pat.search(content), f"private filesystem path found in {p}")
             self.assertIsNone(secret_pat.search(content), f"secret token pattern found in {p}")
             self.assertIsNone(deferred_marker_pat.search(content), f"unfinished marker found in {p}")
             self.assertIsNone(latest_tag_pat.search(content), f"mutable container tag found in {p}")

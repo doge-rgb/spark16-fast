@@ -312,8 +312,8 @@ s16_status_t mock_info(const s16_engine_t*, s16_engine_info_t* out) {
     out->abi_version   = S16_ABI_VERSION;
     out->world_size    = 16u;
     out->rank          = 0u;
-    out->ep_size       = 16u;
-    out->moe_tp_size   = 1u;
+    out->ep_size       = 2u;
+    out->moe_tp_size   = 8u;
     out->num_layers    = 93u;
     out->hidden_size   = 7168u;
     out->vocab_size    = S16_K31_VOCAB_SIZE;
@@ -572,6 +572,8 @@ void test_openai_chat_sync_sse_lru_grammar_and_vision() {
     S16_CHECK(JsonValue::parse(h_res.body, hj));
     S16_CHECK(hj.get_or_null("status").as_string() == "ok");
     S16_CHECK(hj.get_or_null("world_size").as_int64() == 16);
+    S16_CHECK(hj.get_or_null("ep_size").as_int64() == 2);
+    S16_CHECK(hj.get_or_null("moe_tp_size").as_int64() == 8);
 
     const auto m_res = http_request_raw(port, "GET", "/v1/models");
     S16_CHECK(m_res.status_code == 200);
@@ -764,6 +766,8 @@ void test_openai_chat_sync_sse_lru_grammar_and_vision() {
     /* 5. GET /metrics (Prometheus + JSON) */
     const auto prom_res = http_request_raw(port, "GET", "/metrics");
     S16_CHECK(prom_res.status_code == 200);
+    S16_CHECK(prom_res.body.find("s16_ep_size 2\n") != std::string::npos);
+    S16_CHECK(prom_res.body.find("s16_moe_tp_size 8\n") != std::string::npos);
     S16_CHECK(prom_res.body.find("s16_think_lru_hits_total 1") != std::string::npos);
     S16_CHECK(prom_res.body.find("s16_grammar_requests_total 3") != std::string::npos);
 
@@ -771,6 +775,8 @@ void test_openai_chat_sync_sse_lru_grammar_and_vision() {
     S16_CHECK(mjson_res.status_code == 200);
     JsonValue met_j;
     S16_CHECK(JsonValue::parse(mjson_res.body, met_j));
+    S16_CHECK(met_j.get_or_null("ep_size").as_int64() == 2);
+    S16_CHECK(met_j.get_or_null("moe_tp_size").as_int64() == 8);
     S16_CHECK(met_j.get_or_null("think_lru_hits_total").as_int64() == 1);
 
     srv.stop();
@@ -919,6 +925,46 @@ JsonValue json(std::string_view text) {
     JsonValue value;
     S16_CHECK(JsonValue::parse(text, value));
     return value;
+}
+
+void test_health_latches_fatal_step_and_queue() {
+    for (const bool poison : {false, true}) {
+        struct Engine : s16_engine_s {
+            std::atomic<bool> poisoned{false};
+        } eng;
+        auto api = make_mock_api_table();
+        api.engine_health = [](const s16_engine_t* e, uint64_t* sample) {
+            *sample = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count()) - 20000u;
+            return static_cast<const Engine*>(e)->poisoned.load() ? S16_ERR_INTERNAL : S16_OK;
+        };
+        api.engine_step = [](s16_engine_t*, s16_step_token_t*, uint32_t, uint32_t*) {
+            return S16_ERR_THERMAL_TRIP;
+        };
+        HttpServerConfig cfg{};
+        cfg.port = 0;
+        HttpServer srv(api, &eng, cfg);
+        S16_CHECK(srv.start());
+        const auto port = srv.bound_port();
+        auto health = [&]() { return http_request_raw(port, "GET", "/health"); };
+        S16_CHECK(health().status_code == 200);
+        const auto metrics = json(http_request_raw(port, "GET", "/metrics?format=json").body);
+        S16_CHECK(metrics.get_or_null("sensor_age_ms").as_uint64() >= 20000u);
+        const std::string body = R"({"max_tokens":1,"messages":[{"role":"user","content":"ok"}]})";
+        if (poison) eng.poisoned.store(true);
+        else (void)http_request_raw(port, "POST", "/v1/chat/completions", body);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (health().status_code != 503) S16_CHECK(std::chrono::steady_clock::now() < deadline);
+        eng.poisoned.store(false);
+        S16_CHECK(http_request_raw(port, "POST", "/v1/chat/completions", body).status_code == 503);
+        const auto after = health();
+        S16_CHECK(after.status_code == 503);
+        const auto info = json(after.body);
+        S16_CHECK(info.get_or_null("rdma_fault_code").as_uint64() == 0u);
+        S16_CHECK(info.get_or_null("engine_fault_code").as_uint64() ==
+                  (poison ? S16_ERR_INTERNAL : S16_ERR_THERMAL_TRIP));
+        srv.stop();
+    }
 }
 
 void test_idle_prefill_redrain() {
@@ -1668,6 +1714,8 @@ void test_live_dlopen_16rank_cluster_http_sse_e2e() {
         JsonValue met_j;
         S16_CHECK(JsonValue::parse(met.body, met_j));
         S16_CHECK(met_j.get_or_null("steps_total").as_uint64() > 0ULL);
+        S16_CHECK(met_j.get_or_null("ep_size").as_int64() == 16);
+        S16_CHECK(met_j.get_or_null("moe_tp_size").as_int64() == 1);
         S16_CHECK(met_j.get_or_null("emitted_tokens_total").as_uint64() >= 10ULL);
         S16_CHECK(met_j.get_or_null("rdma_bytes_tx_total").as_uint64() > 0ULL);
 
@@ -1692,6 +1740,7 @@ int main() {
     S16_RUN_TEST(test_openai_chat_sync_sse_lru_grammar_and_vision);
     S16_RUN_TEST(test_openai_responses_and_anthropic_messages_e2e);
     S16_RUN_TEST(test_idle_prefill_redrain);
+    S16_RUN_TEST(test_health_latches_fatal_step_and_queue);
     S16_RUN_TEST(test_prefill_debounce_deadlines);
     S16_RUN_TEST(test_prefill_wait_and_parser_accounting);
     S16_RUN_TEST(test_agent_tool_policy_streams_and_history);

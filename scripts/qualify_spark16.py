@@ -12,12 +12,13 @@ Executes the four mandatory live power-on qualification suites against Rank 0's
      `thinking=True` (detecting historical `Config C` `partial` retrieval bugs!).
   3. `sweep`: Concurrency sweep `C = 1, 4, 8, 16, 32, 64, 128, 256` recording
      matched-concurrency `C=8` speedup vs SGLang `R6v4` (`49.89 tok/s`),
-     high-batch `C=128..256` ridge throughput, and `MemAvailable >= 4.5 GiB` floor.
+     high-batch `C=128..256` ridge throughput, and `MemAvailable > 10.0 GiB` floor.
   4. `thermal`: `/metrics` VRM `max_vrm_acpitz_c <= 81.5 C` (`< 85.5 C` cutoff)
      and `rdma_fault_code == 0` audit.
 
-Supports `--offline-selftest` using an ephemeral local `127.0.0.1` mock server
-to verify all 4 qualification gates + failure classifications on macOS/CI.
+Use --suite width --ep-size 1, 2 or 8 separately for greedy and seeded
+W=1 vs W=N token SHA-256 checks on an idle cluster. The offline selftest
+exercises the gates and fault classifications with a mock HTTP server.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ import concurrent.futures
 import hashlib
 import http.server
 import json
+import math
 import socketserver
 import sys
 import threading
@@ -37,9 +39,10 @@ from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 EXPECTED_MODEL_ID = "Blackfrost-Research/Kimi-K3.1-Pro-DERISKED-v2"
-UMA_MIN_SAFE_FLOOR_BYTES = int(4.5 * (1 << 30))
+UMA_MIN_SAFE_FLOOR_BYTES = 10 << 30
 VRM_SAFE_HOLD_CEILING_C = 81.5
 VRM_HARD_CUTOFF_C = 85.5
+MAX_SENSOR_AGE_MS = 15_000
 
 
 @dataclass
@@ -75,9 +78,8 @@ def _http_json(
         return resp.status, json.loads(raw), dt_ms
 
 
-def run_quality4_gate(base_url: str, timeout_s: float = 120.0) -> List[CaseResult]:
-    """Runs the 4-case DERISKED-v2 quality gate (mandatory for BF16 and opt-in --dense-mxfp8)."""
-    cases = [
+def _quality_cases() -> list:
+    return [
         (
             "python_codegen",
             [{"role": "user", "content": "Write a pure Python Fenwick tree with range_sum(l, r) and doctest."}],
@@ -118,8 +120,10 @@ def run_quality4_gate(base_url: str, timeout_s: float = 120.0) -> List[CaseResul
         ),
     ]
 
+def run_quality4_gate(base_url: str, timeout_s: float = 120.0) -> List[CaseResult]:
+    """Runs the 4-case DERISKED-v2 quality gate (mandatory for BF16 and opt-in --dense-mxfp8)."""
     results: List[CaseResult] = []
-    for cid, msgs, must_contain, tools in cases:
+    for cid, msgs, must_contain, tools in _quality_cases():
         req: Dict[str, Any] = {
             "model": EXPECTED_MODEL_ID,
             "messages": msgs,
@@ -153,6 +157,57 @@ def run_quality4_gate(base_url: str, timeout_s: float = 120.0) -> List[CaseResul
             results.append(CaseResult("quality4", cid, status, elapsed_ms, tps, cached_toks, detail))
         except Exception as exc:
             results.append(CaseResult("quality4", cid, "failed", None, None, 0, str(exc)))
+    return results
+
+
+def run_width_gate(base_url: str, ep: int, width: int) -> List[CaseResult]:
+    """Compare token streams within one live Direct layout on an idle cluster."""
+    results = []
+    metrics_url = f"{base_url}/metrics?format=json"
+
+    def drafts() -> int:
+        _, m, _ = _http_json(metrics_url)
+        if (m["backend"], m["ep_size"], m["moe_tp_size"]) != ("direct", ep, 16 // ep):
+            raise ValueError("unexpected backend or effective MoE layout")
+        return int(m["draft_tokens_total"])
+
+    for cid, msgs, _, tools in _quality_cases():
+        if tools:
+            continue
+        for mode, temp in (("greedy", 0.0), ("seeded", 1.0)):
+            name = f"ep{ep}_tp{16 // ep}_{cid}_{mode}"
+            hashes = []
+            try:
+                before = drafts()
+                for cap in (1, width):
+                    req = {
+                        "model": EXPECTED_MODEL_ID, "messages": msgs, "max_tokens": 1024,
+                        "temperature": temp, "top_p": 0.95 if temp else 1.0, "seed": 42,
+                        "return_token_ids": True, "max_spec_tree_nodes": cap,
+                        "chat_template_kwargs": {"thinking": True, "thinking_effort": "high"},
+                        "cache_salt": f"{name}_w{cap}_{time.monotonic_ns()}",
+                    }
+                    code, data, _ = _http_json(f"{base_url}/v1/chat/completions", req, 300.0)
+                    choice = data["choices"][0]
+                    ids = choice["token_ids"]
+                    if code != 200 or not ids or len(ids) != data["usage"]["completion_tokens"]:
+                        raise ValueError("incomplete token stream")
+                    raw = json.dumps([ids, choice["finish_reason"], choice["message"]],
+                                     sort_keys=True, separators=(",", ":")).encode()
+                    hashes.append(hashlib.sha256(raw).hexdigest())
+                    after = drafts()
+                    if after < before or (after > before) != (cap > 1):
+                        raise ValueError(f"unexpected draft count at W={cap}: {after - before}")
+                    before = after
+                detail = f"W=1 {hashes[0]} W={width} {hashes[1]}"
+                status = "PASS" if hashes[0] == hashes[1] else "failed"
+            except Exception as exc:
+                status, detail = "failed", str(exc)
+            results.append(CaseResult("width", name, status, None, None, 0, detail))
+            guard = run_thermal_and_uma_audit(base_url)
+            if guard.status != "PASS":
+                results.append(guard)
+                return results
     return results
 
 
@@ -243,6 +298,11 @@ def run_concurrency_sweep(
             )
         except Exception as exc:
             results.append(CaseResult("sweep", f"concurrency_C{c}", "failed", None, None, 0, str(exc)))
+        guard = run_thermal_and_uma_audit(base_url)
+        guard.case_id = f"metrics_C{c}"
+        results.append(guard)
+        if guard.status != "PASS":
+            break
     return results
 
 
@@ -252,16 +312,26 @@ def run_thermal_and_uma_audit(base_url: str, timeout_s: float = 15.0) -> CaseRes
         code, m, elapsed_ms = _http_json(f"{base_url}/metrics?format=json", None, timeout_s)
         if code != 200:
             return CaseResult("thermal", "metrics_guardrails", "failed", elapsed_ms, None, 0, f"HTTP {code}")
-        vrm_c = float(m.get("max_vrm_acpitz_c", 0.0))
-        gpu_c = float(m.get("max_gpu_temp_c", 0.0))
-        uma_avail = int(m.get("uma_available_bytes", 0))
-        rdma_fault = int(m.get("rdma_fault_code", 0))
+        def required(name: str) -> float:
+            value = m.get(name)
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise ValueError(f"missing or invalid {name}")
+            return value
 
-        if rdma_fault != 0:
-            return CaseResult("thermal", "metrics_guardrails", "failed", elapsed_ms, None, 0, f"rdma_fault_code={rdma_fault}")
+        vrm_c = required("max_vrm_acpitz_c")
+        gpu_c = required("max_gpu_temp_c")
+        uma_avail = required("uma_available_bytes")
+        age_ms = required("sensor_age_ms")
+        if not 0 <= age_ms <= MAX_SENSOR_AGE_MS:
+            raise ValueError(f"stale or invalid sensor_age_ms={age_ms}")
+        if vrm_c <= 0 or gpu_c <= 0 or uma_avail <= 0:
+            raise ValueError("invalid thermal or UMA reading")
+        for name in ("rdma_fault_code", "engine_fault_code"):
+            if required(name) != 0:
+                return CaseResult("thermal", "metrics_guardrails", "failed", elapsed_ms, None, 0, f"{name}={m[name]}")
         if vrm_c >= VRM_HARD_CUTOFF_C:
             return CaseResult("thermal", "metrics_guardrails", "failed", elapsed_ms, None, 0, f"VRM tripped {vrm_c:.1f} C >= 85.5 C")
-        if vrm_c > VRM_SAFE_HOLD_CEILING_C + 0.5 or uma_avail < UMA_MIN_SAFE_FLOOR_BYTES:
+        if vrm_c > VRM_SAFE_HOLD_CEILING_C or uma_avail <= UMA_MIN_SAFE_FLOOR_BYTES:
             return CaseResult(
                 "thermal",
                 "metrics_guardrails",
@@ -269,7 +339,7 @@ def run_thermal_and_uma_audit(base_url: str, timeout_s: float = 15.0) -> CaseRes
                 elapsed_ms,
                 None,
                 0,
-                f"unsafe headroom: acpitz={vrm_c:.1f} C (limit 81.5 C), uma_avail={uma_avail / (1<<30):.2f} GiB (floor 4.5 GiB)",
+                f"acpitz={vrm_c:g} C (limit 81.5 C), uma_avail={uma_avail / (1<<30):.2f} GiB (must exceed 10.0 GiB)",
             )
         return CaseResult(
             "thermal",
@@ -278,7 +348,7 @@ def run_thermal_and_uma_audit(base_url: str, timeout_s: float = 15.0) -> CaseRes
             elapsed_ms,
             None,
             0,
-            f"acpitz={vrm_c:.1f} C <= 81.5 C, gpu={gpu_c:.1f} C, uma_avail={uma_avail / (1<<30):.2f} GiB >= 4.5 GiB, rdma_fault=0",
+            f"acpitz={vrm_c:.1f} C <= 81.5 C, gpu={gpu_c:.1f} C, uma_avail={uma_avail / (1<<30):.2f} GiB > 10.0 GiB, age={age_ms} ms",
         )
     except Exception as exc:
         return CaseResult("thermal", "metrics_guardrails", "failed", None, None, 0, str(exc))
@@ -291,7 +361,18 @@ class _ThreadedTCPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 def _run_offline_selftest() -> int:
     """Spins up an ephemeral in-process HTTP server and verifies all 4 qualification gates + fault tags."""
     seen_salts = set()
-    state = {"vrm_c": 77.4, "inject_wrong_needle": False, "inject_empty_think": False}
+    state = {"inject_wrong_needle": False, "inject_empty_think": False}
+    metrics = {
+        "max_vrm_acpitz_c": 77.4,
+        "max_gpu_temp_c": 68.5,
+        "uma_available_bytes": int(10.4 * (1 << 30)),
+        "rdma_fault_code": 0,
+        "engine_fault_code": 0,
+        "sensor_age_ms": 200,
+    }
+
+    guard_fields = tuple(metrics)
+    metrics.update(backend="direct", ep_size=1, moe_tp_size=16, draft_tokens_total=0)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
@@ -299,15 +380,7 @@ def _run_offline_selftest() -> int:
 
         def do_GET(self) -> None:
             if self.path.startswith("/metrics"):
-                body = json.dumps(
-                    {
-                        "max_vrm_acpitz_c": state["vrm_c"],
-                        "max_gpu_temp_c": 68.5,
-                        "uma_available_bytes": int(8.4 * (1 << 30)),
-                        "rdma_fault_code": 0,
-                        "mean_accept_len": 6.8,
-                    }
-                ).encode("utf-8")
+                body = json.dumps(metrics).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -349,6 +422,12 @@ def _run_offline_selftest() -> int:
                     "prompt_tokens_details": {"cached_tokens": cached},
                 },
             }
+            if req.get("return_token_ids"):
+                wide = req["max_spec_tree_nodes"] > 1
+                if wide and not state.get("no_draft"):
+                    metrics["draft_tokens_total"] += 5
+                token = 8 if wide and state.get("wrong_token") else 7
+                resp["choices"][0].update(token_ids=[token] * 64, finish_reason="stop")
             body = json.dumps(resp).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -356,11 +435,42 @@ def _run_offline_selftest() -> int:
             self.end_headers()
             self.wfile.write(body)
 
-    srv = _ThreadedTCPServer(("127.0.0.1", 0), Handler)
-    port = srv.server_address[1]
-    th = threading.Thread(target=srv.serve_forever, daemon=True)
-    th.start()
-    url = f"http://127.0.0.1:{port}"
+    try:
+        srv = _ThreadedTCPServer(("127.0.0.1", 0), Handler)
+    except PermissionError:
+        # Sandboxed CI can deny even a loopback bind. Exercise the same
+        # request handler, HTTP framing and concurrent clients in memory.
+        from http.client import HTTPResponse
+        from io import BytesIO
+        from unittest.mock import patch
+
+        class MemorySocket:
+            def __init__(self, data: bytes = b"") -> None:
+                self.data = BytesIO(data)
+                self.output = BytesIO()
+
+            def makefile(self, *args: Any) -> BytesIO:
+                return self.data
+
+            def sendall(self, data: bytes) -> None:
+                self.output.write(data)
+
+        def in_memory(req: urllib.request.Request, timeout: float) -> HTTPResponse:
+            body = req.data or b""
+            headers = f"{req.get_method()} {req.selector} HTTP/1.0\r\nContent-Length: {len(body)}\r\n\r\n"
+            client = MemorySocket(headers.encode("ascii") + body)
+            Handler(client, ("127.0.0.1", 0), None)
+            response = HTTPResponse(MemorySocket(client.output.getvalue()))
+            response.begin()
+            return response
+
+        srv = None
+        mock_http = patch.object(urllib.request, "urlopen", in_memory)
+        mock_http.start()
+        url = "http://127.0.0.1"
+    else:
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{srv.server_address[1]}"
 
     try:
         q4 = run_quality4_gate(url)
@@ -369,23 +479,52 @@ def _run_offline_selftest() -> int:
         tm = run_thermal_and_uma_audit(url)
         assert all(r.status == "PASS" for r in q4 + nd + sw + [tm]), "healthy qualification selftest failed"
 
+        checks = run_width_gate(url, 1, 24)
+        assert len(checks) == 6 and all(r.status == "PASS" for r in checks)
+        for fault in ("wrong_token", "no_draft"):
+            state[fault] = True
+            assert all(r.status == "failed" for r in run_width_gate(url, 1, 24)), fault
+            state[fault] = False
+        assert all(r.status == "failed" for r in run_width_gate(url, 2, 24))
+
         # Verify distinct `partial`, `unsafe`, and `failed` classifications!
         state["inject_wrong_needle"] = True
         nd_bad = run_needle_gate(url, rungs=(8192,))
         assert any(r.status == "partial" for r in nd_bad), "wrong needle must classify as partial"
         state["inject_wrong_needle"] = False
 
-        state["vrm_c"] = 83.2
-        tm_unsafe = run_thermal_and_uma_audit(url)
-        assert tm_unsafe.status == "unsafe", "83.2 C VRM (> 81.5 C hold) must classify as unsafe"
-        state["vrm_c"] = 77.4
+        for field, value, expected in (
+            ("max_vrm_acpitz_c", 81.5, "PASS"),
+            ("max_vrm_acpitz_c", 81.501, "unsafe"),
+            ("max_vrm_acpitz_c", 85.5, "failed"),
+            ("max_vrm_acpitz_c", float("nan"), "failed"),
+            ("max_gpu_temp_c", 0, "failed"),
+            ("uma_available_bytes", (10 << 30) + 1, "PASS"),
+            ("uma_available_bytes", 10 << 30, "unsafe"),
+            ("uma_available_bytes", 7 << 30, "unsafe"),
+            ("sensor_age_ms", MAX_SENSOR_AGE_MS + 1, "failed"),
+            ("sensor_age_ms", -1, "failed"),
+            ("rdma_fault_code", 1, "failed"),
+            ("engine_fault_code", 11, "failed"),
+        ):
+            saved = metrics[field]
+            metrics[field] = value
+            assert run_thermal_and_uma_audit(url).status == expected, (field, value)
+            metrics[field] = saved
+        for field in guard_fields:
+            saved = metrics.pop(field)
+            assert run_thermal_and_uma_audit(url).status == "failed", field
+            metrics[field] = saved
 
         state["inject_empty_think"] = True
         q4_collapse = run_quality4_gate(url)
         assert all(r.status == "failed" for r in q4_collapse), "empty <think> collapse must classify as failed"
     finally:
-        srv.shutdown()
-        srv.server_close()
+        if srv is None:
+            mock_http.stop()
+        else:
+            srv.shutdown()
+            srv.server_close()
 
     print(
         "[qualify_spark16 --offline-selftest] PASS | 4/4 quality gate, cold+warm needle, "
@@ -397,7 +536,9 @@ def _run_offline_selftest() -> int:
 def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(description="Power-on 16-Spark qualification & SGLang parity runner")
     p.add_argument("--endpoint", default="http://127.0.0.1:8199", help="Rank 0 HTTP endpoint")
-    p.add_argument("--suite", choices=("all", "quality4", "needle1m", "sweep", "thermal"), default="all")
+    p.add_argument("--suite", choices=("all", "quality4", "needle1m", "sweep", "thermal", "width"), default="all")
+    p.add_argument("--ep-size", type=int, choices=(1, 2, 8), help="Effective EP size for --suite width")
+    p.add_argument("--width", type=int, default=24, help="Tree cap for --suite width (2..32)")
     p.add_argument("--offline-selftest", action="store_true", help="Run local ephemeral mock qualification test")
     p.add_argument("--json", action="store_true")
     args = p.parse_args(argv)
@@ -406,13 +547,27 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _run_offline_selftest()
 
     all_results: List[CaseResult] = []
-    if args.suite in ("all", "quality4"):
-        all_results.extend(run_quality4_gate(args.endpoint))
-    if args.suite in ("all", "needle1m"):
-        all_results.extend(run_needle_gate(args.endpoint, rungs=(8192, 32768, 65536, 262144, 1048576)))
-    if args.suite in ("all", "sweep"):
-        all_results.extend(run_concurrency_sweep(args.endpoint, concurrencies=(1, 4, 8, 16, 32, 64, 128, 256)))
-    if args.suite in ("all", "thermal"):
+    for suite in ("quality4", "needle1m", "sweep"):
+        if args.suite not in ("all", suite):
+            continue
+        if suite == "quality4":
+            all_results.extend(run_quality4_gate(args.endpoint))
+        elif suite == "needle1m":
+            all_results.extend(run_needle_gate(args.endpoint, rungs=(8192, 32768, 65536, 262144, 1048576)))
+        else:
+            # The sweep checks the guard after each rung.
+            all_results.extend(run_concurrency_sweep(args.endpoint, concurrencies=(1, 4, 8, 16, 32, 64, 128, 256)))
+            break
+        guard = run_thermal_and_uma_audit(args.endpoint)
+        guard.case_id = f"metrics_{suite}"
+        all_results.append(guard)
+        if guard.status != "PASS":
+            break
+    if args.suite == "width":
+        if args.ep_size is None or not 2 <= args.width <= 32:
+            p.error("width checks require --ep-size and a width between 2 and 32")
+        all_results.extend(run_width_gate(args.endpoint, args.ep_size, args.width))
+    if args.suite == "thermal":
         all_results.append(run_thermal_and_uma_audit(args.endpoint))
 
     ok = all(r.status == "PASS" for r in all_results)

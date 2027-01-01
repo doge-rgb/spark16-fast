@@ -327,6 +327,15 @@ uint64_t compute_pack_startup_digest(const S16PackHeader& hdr) noexcept {
     return h;
 }
 
+uint64_t include_companion_digest(uint64_t main_digest, const S16PackHeader& companion) noexcept {
+    const uint64_t digest = compute_pack_startup_digest(companion);
+    for (unsigned shift = 0; shift < 64u; shift += 8u) {
+        main_digest ^= (digest >> shift) & 0xffu;
+        main_digest *= 1099511628211ULL;
+    }
+    return main_digest;
+}
+
 /* ============================================================================
  * 2. PackVmmLoader Implementation
  * ============================================================================ */
@@ -428,6 +437,13 @@ s16_status_t validate_header_and_entries(
         return S16_ERR_PACK_CORRUPT;
     }
 
+    if (compute_layout_fnv1a64(hdr, entries) != hdr.layout_digest) {
+        if (out_err) *out_err = "Tensor directory layout digest mismatch";
+        return S16_ERR_PACK_CORRUPT;
+    }
+
+    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    ranges.reserve(entries.size());
     out_name_map.clear();
     out_name_map.reserve(entries.size());
 
@@ -447,13 +463,22 @@ s16_status_t validate_header_and_entries(
             if (out_err) *out_err = "Tensor offset is not 256B TMA-aligned: " + std::string(e.name, nlen);
             return S16_ERR_PACK_CORRUPT;
         }
-        if (e.nbytes > hdr.total_file_bytes - e.offset) {
+        if (e.offset > hdr.total_file_bytes || e.nbytes > hdr.total_file_bytes - e.offset) {
             if (out_err) *out_err = "Tensor payload out of file bounds: " + std::string(e.name, nlen);
             return S16_ERR_PACK_CORRUPT;
         }
+        if (e.nbytes) ranges.emplace_back(e.offset, e.offset + e.nbytes);
         const std::string key(e.name, nlen);
         if (!out_name_map.emplace(key, i).second) {
             if (out_err) *out_err = "Duplicate tensor name in .s16p: " + key;
+            return S16_ERR_PACK_CORRUPT;
+        }
+    }
+    // In-place conversion cannot safely overwrite an aliased tensor.
+    std::sort(ranges.begin(), ranges.end());
+    for (size_t i = 1; i < ranges.size(); ++i) {
+        if (ranges[i].first < ranges[i - 1].second) {
+            if (out_err) *out_err = "Overlapping tensor payloads";
             return S16_ERR_PACK_CORRUPT;
         }
     }
@@ -863,7 +888,8 @@ const S16TensorEntry* PackVmmLoader::find_entry(std::string_view name) const noe
 
 const void* PackVmmLoader::tensor_ptr(const S16TensorEntry& e) const noexcept {
     if (!loaded_ || !slab_ptr_) return nullptr;
-    if (e.offset < header_.data_offset || e.offset + e.nbytes > header_.total_file_bytes) {
+    if (e.offset < header_.data_offset || e.offset > header_.total_file_bytes ||
+        e.nbytes > header_.total_file_bytes - e.offset) {
         return nullptr;
     }
     return static_cast<const uint8_t*>(slab_ptr_) + (e.offset - header_.data_offset);
@@ -872,6 +898,132 @@ const void* PackVmmLoader::tensor_ptr(const S16TensorEntry& e) const noexcept {
 const void* PackVmmLoader::tensor_ptr(std::string_view name) const noexcept {
     const auto* e = find_entry(name);
     return e ? tensor_ptr(*e) : nullptr;
+}
+
+bool PackVmmLoader::validate_dspark_layout(const S16ModelConfig& cfg, uint32_t rank, uint32_t world,
+                                            bool prefixed, bool& replicated_w1, std::string* out_err) const {
+    const auto& h = header_;
+    // pack_dspark.py emits a standalone draft model. The streaming loader
+    // uses the parent geometry for both embedded and separate draft slabs.
+    const bool standalone = h.num_layers == cfg.dspark_num_layers && h.hidden_size == cfg.dspark_hidden_size &&
+                            !h.num_experts && h.ep_size == world && h.moe_tp_size == 1u;
+    const bool embedded = h.num_layers == cfg.num_hidden_layers && h.hidden_size == cfg.hidden_size &&
+                          h.num_experts == cfg.num_experts;
+    if (!loaded_ || !cfg.has_dspark || !(h.flags & S16_PACK_FLAG_HAS_DSPARK) || !world || rank >= world ||
+        h.rank != rank || h.world_size != world || !h.moe_tp_size || h.ep_rank != rank / h.moe_tp_size ||
+        h.moe_tp_rank != rank % h.moe_tp_size || (!standalone && !embedded)) {
+        if (out_err) *out_err = "DSpark rank, topology or model geometry mismatch";
+        return false;
+    }
+    constexpr auto repl = S16_TENSOR_FLAG_REPLICATED;
+    constexpr auto row = S16_TENSOR_FLAG_TP_ROW_SHARD;
+    constexpr auto col = S16_TENSOR_FLAG_TP_COL_SHARD;
+    auto check = [&](s16_dspark_tensor_pattern_t pat, int32_t layer, uint32_t rows, uint32_t cols, uint32_t flags) {
+        const auto name = dspark_tensor_name(pat, layer, prefixed);
+        const auto* e = find_entry(name);
+        const uint32_t m = flags == row ? rows / world : rows;
+        const uint32_t n = flags == col ? cols / world : cols;
+        if (!e || !tensor_ptr(*e) || e->section != S16_SEC_DSPARK || e->layer_idx != layer ||
+            e->expert_idx != -1 || e->dtype != S16_DTYPE_BF16 ||
+            (e->flags != flags && !(world == 1u && e->flags == repl)) ||
+            e->ndim != (cols ? 2u : 1u) || e->shape[0] != m || e->shape[1] != n ||
+            e->global_shape[0] != rows || (e->global_shape[1] != cols && (cols || e->global_shape[1] != 1u)) ||
+            e->nbytes != size_t(m) * std::max(1u, n) * sizeof(bf16_t)) {
+            if (out_err) *out_err = "Invalid DSpark tensor layout: " + name;
+            return false;
+        }
+        return true;
+    };
+    const auto* w1 = find_entry(dspark_tensor_name(S16_DSPARK_PAT_MARKOV_W1_WEIGHT, -1, prefixed));
+    const bool full = w1 && w1->flags == repl;
+    const auto hidden = cfg.dspark_hidden_size;
+    const auto mr = cfg.dspark_markov_rank;
+    const auto hd = cfg.dspark_head_dim;
+    const auto q = cfg.dspark_num_q_heads * hd;
+    const auto kv = cfg.dspark_num_kv_heads * hd;
+    const auto mid = cfg.dspark_intermediate_size;
+    if (!check(S16_DSPARK_PAT_FC_WEIGHT, -1, hidden, cfg.dspark_fusion_in_dim(), col) ||
+        !check(S16_DSPARK_PAT_HIDDEN_NORM_WEIGHT, -1, hidden, 0u, repl) ||
+        !check(S16_DSPARK_PAT_FINAL_NORM_WEIGHT, -1, hidden, 0u, repl) ||
+        !check(S16_DSPARK_PAT_MARKOV_W1_WEIGHT, -1, cfg.vocab_size, mr, full ? repl : row) ||
+        !check(S16_DSPARK_PAT_MARKOV_W2_WEIGHT, -1, cfg.vocab_size, mr, row) ||
+        !check(S16_DSPARK_PAT_CONFIDENCE_PROJ_WEIGHT, -1, 1u, cfg.dspark_conf_in_dim(), repl) ||
+        !check(S16_DSPARK_PAT_CONFIDENCE_PROJ_BIAS, -1, 1u, 0u, repl)) return false;
+    for (uint32_t i = 0; i < cfg.dspark_num_layers; ++i) {
+        if (!check(S16_DSPARK_PAT_LAYER_INPUT_LAYERNORM, i, hidden, 0u, repl) ||
+            !check(S16_DSPARK_PAT_LAYER_Q_PROJ, i, q, hidden, row) ||
+            !check(S16_DSPARK_PAT_LAYER_K_PROJ, i, kv, hidden, row) ||
+            !check(S16_DSPARK_PAT_LAYER_V_PROJ, i, kv, hidden, row) ||
+            !check(S16_DSPARK_PAT_LAYER_Q_NORM, i, hd, 0u, repl) ||
+            !check(S16_DSPARK_PAT_LAYER_K_NORM, i, hd, 0u, repl) ||
+            !check(S16_DSPARK_PAT_LAYER_O_PROJ, i, hidden, q, col) ||
+            !check(S16_DSPARK_PAT_LAYER_POST_ATTN_LAYERNORM, i, hidden, 0u, repl) ||
+            !check(S16_DSPARK_PAT_LAYER_MLP_GATE_PROJ, i, mid, hidden, row) ||
+            !check(S16_DSPARK_PAT_LAYER_MLP_UP_PROJ, i, mid, hidden, row) ||
+            !check(S16_DSPARK_PAT_LAYER_MLP_DOWN_PROJ, i, hidden, mid, col)) return false;
+    }
+    replicated_w1 = full || world == 1u;
+    return true;
+}
+
+bool PackVmmLoader::validate_gpu_experts(const S16ModelConfig& cfg, int32_t layer, bool& zero_copy,
+                                         std::string* out_err) const {
+    if (!loaded_ || !header_.ep_size || !header_.moe_tp_size) return false;
+    const auto count = cfg.num_experts / header_.ep_size;
+    const auto first = header_.ep_rank * count;
+    const auto mid = cfg.moe_intermediate_size / header_.moe_tp_size;
+    const auto latent = cfg.routed_expert_hidden_size;
+    const S16TensorEntry* base[4]{};
+    zero_copy = true;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto expert = static_cast<int32_t>(first + i);
+        auto check = [&](const S16TensorEntry* e, uint32_t rows, uint32_t cols, bool scale, bool down = false) {
+            if (!e || !tensor_ptr(*e) || e->section != S16_SEC_MOE_ROUTED_MXFP4 ||
+                e->layer_idx != layer || e->expert_idx != expert || e->ndim != 2u ||
+                e->global_shape[0] != rows * (down ? 1u : header_.moe_tp_size) ||
+                e->global_shape[1] != cols * (down ? header_.moe_tp_size : 1u) ||
+                e->shape[0] != rows || e->shape[1] != cols || (e->flags & S16_TENSOR_FLAG_INLINE_W2_DESC))
+                return false;
+            const bool sf = (e->flags & S16_TENSOR_FLAG_SFATOM_32X4) != 0;
+            if (!scale) return !sf && e->dtype == S16_DTYPE_MXFP4_E2M1X2 && e->nbytes == size_t(rows) * cols;
+            if (sf != bool(header_.flags & S16_PACK_FLAG_SFATOM_SWIZZLED)) return false;
+            if (sf) return e->dtype == S16_DTYPE_UE8M0_SFATOM &&
+                           e->nbytes == SfAtom32x4::swizzled_size_bytes(rows, cols);
+            zero_copy = false;
+            return e->dtype == S16_DTYPE_UE8M0 && e->nbytes == size_t(rows) * cols;
+        };
+        const S16TensorEntry* planes[]{
+            find_entry(k31_stacked_w13_name(layer, expert, false)),
+            find_entry(k31_stacked_w13_name(layer, expert, true)),
+            find_entry(k31_tensor_name(S16_PAT_MOE_EXPERT_W2_PACKED, layer, expert)),
+            find_entry(k31_tensor_name(S16_PAT_MOE_EXPERT_W2_SCALE, layer, expert))};
+        const bool stacked = planes[0] || planes[1];
+        bool valid = check(planes[2], latent, mid / 2u, false, true) &&
+                     check(planes[3], latent, mid / 32u, true, true);
+        if (stacked) {
+            valid = valid && check(planes[0], 2u * mid, latent / 2u, false) &&
+                    check(planes[1], 2u * mid, latent / 32u, true);
+        } else {
+            zero_copy = false;
+            auto get = [&](s16_k31_tensor_pattern_t pat) { return find_entry(k31_tensor_name(pat, layer, expert)); };
+            const auto* s1 = get(S16_PAT_MOE_EXPERT_W1_SCALE);
+            const auto* s3 = get(S16_PAT_MOE_EXPERT_W3_SCALE);
+            valid = valid && check(get(S16_PAT_MOE_EXPERT_W1_PACKED), mid, latent / 2u, false) &&
+                    check(get(S16_PAT_MOE_EXPERT_W3_PACKED), mid, latent / 2u, false) &&
+                    check(s1, mid, latent / 32u, true) && check(s3, mid, latent / 32u, true) &&
+                    s1->dtype == s3->dtype;
+        }
+        if (!valid) {
+            if (out_err) *out_err = "Invalid MXFP4 expert layout on layer " + std::to_string(layer) +
+                                    " expert " + std::to_string(expert);
+            return false;
+        }
+        if (zero_copy) for (size_t p = 0; p < 4u; ++p) {
+            if (!i) base[p] = planes[p];
+            if (planes[p]->offset != base[p]->offset + i * base[p]->nbytes) zero_copy = false;
+        }
+    }
+    return count != 0u;
 }
 
 bool PackVmmLoader::decode_scales_row_major(

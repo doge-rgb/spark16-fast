@@ -42,7 +42,7 @@ Let $H = 7168$, $\varepsilon = 10^{-5}$, and $N_B = \lceil 93 / 12 \rceil = 8$. 
    $$m_t = \text{bf16}\!\left(\sum_{r=0}^{\text{nvb}} \alpha_{t, r}\,\text{float}(V_{t, r})\right), \qquad h_{\text{in}, t} = \text{RMSNorm}(m_t;\; w_{\text{sublayer\_ln}})$$
 
 > [!IMPORTANT]
-> **Mix-Before-Snapshot Invariant:** At block boundaries `L in {12, 24, 36, 48, 60, 72, 84}` **pre-attention only**, compute $m_t$ using current `nvb` **first**, and **only afterwards** write the un-mixed running prefix into the bank ($B_{:, \text{nvb}, :} \leftarrow p$, $\text{nvb} \leftarrow \text{nvb} + 1$). Clear $p$ after every write, including at layer zero. The first FFN in each block mixes the bank with the attention output alone. Carrying the old prefix into the new block counts the snapshot twice. `DSpark` taps capture the un-mixed block prefix $p$ before any reset after layers `[76, 80, 84, 88, 92]`.
+> **Mix-Before-Snapshot Invariant:** At block boundaries `L in {12, 24, 36, 48, 60, 72, 84}` **pre-attention only**, compute $m_t$ using current `nvb` **first**, and **only afterwards** write the un-mixed running prefix into the bank ($B_{:, \text{nvb}, :} \leftarrow p$, $\text{nvb} \leftarrow \text{nvb} + 1$). Clear $p$ after every write, including at layer zero. The first FFN in each block mixes the bank with the attention output alone. Carrying the old prefix into the new block counts the snapshot twice. `DSpark` taps capture the un-mixed block prefix $p$ before any reset after layers `[75, 79, 83, 87, 91]`.
 
 ---
 
@@ -107,7 +107,7 @@ Dimensions: $H = 7168$, $N_h = 96$ heads (`6` local heads/GPU at `TP = 16`), $D 
    $$\tilde{w}_{t, e} = \frac{p_{t, e}}{\sum_{j \in \mathcal{E}_t} p_{t, j} + 10^{-20}} \quad (\text{gather UNBIASED } p_{t, e} \text{ before renormalizing!})$$
 2. **Latent `3584`-D Reduction BEFORE `routed_expert_norm`:**
    $$z_{\text{in}, t} = h_{\text{in}, t} W_{\text{down}}^\top \in \mathbb{R}^{3584}, \qquad z_{\text{routed}, t} = \sum_{e \in \mathcal{E}_t} \tilde{w}_{t, e}\left[\text{SiTU}(z_{\text{in}, t} W_{1, e}^\top,\; z_{\text{in}, t} W_{3, e}^\top) W_{2, e}^\top\right] \in \mathbb{R}^{3584}$$
-   All cross-GPU partial sums (`ep16_combine_latent_f32` or `pair_local_ar2`) **must complete in FP32 in canonical ascending `expert_id` order before** applying non-linear `RMSNorm(3584)`:
+   The GPU combines local contributions in ascending expert ID order. Ranks complete the [island-ordered FP32 reduction](k2k8-roce-collectives.md) before applying the nonlinear `RMSNorm(3584)`.
    $$y_{\text{ffn}, t} = \text{RMSNorm}_{3584}(z_{\text{routed}, t};\; w_{\text{routed\_norm}}) W_{\text{up}}^\top + \text{SiTU}(h_{\text{in}, t} W_{\text{sh\_gate}}^\top,\; h_{\text{in}, t} W_{\text{sh\_up}}^\top) W_{\text{sh\_down}}^\top$$
 3. **OCP MXFP4 (`E2M1x2` + `UE8M0` Block-32) & `SfAtom32x4`:**
    - Low nibble `b & 0xF` = column `2j`, high nibble `b >> 4` = column `2j + 1`; 16-entry signed LUT `{±0.0, ±0.5, ±1.0, ±1.5, ±2.0, ±3.0, ±4.0, ±6.0}` multiplied by $2^{\text{int}(s) - 127}$ (`0xFF` = NaN).
@@ -118,22 +118,36 @@ Dimensions: $H = 7168$, $N_h = 96$ heads (`6` local heads/GPU at `TP = 16`), $D 
 
 ### MoE tile selection on GB10
 
-The production W2 kernel uses 256 threads. Four warps each handle eight output
-columns and a second set of four handles the other half of K. Both paths add
-the halves in FP32 and round each weighted expert contribution once to BF16.
+EP1/TP16 gives each rank all 896 experts with 192 channels each. W13
+has six 32-channel tasks per expert. W2 stores six scales per row in
+K order and uses 28 tasks of 128 columns with 16, 32 or 64 rows per CTA.
+All six K32 blocks accumulate in FP32 in order before weighting and BF16
+conversion. The combine visits all 16 router slots in ascending order.
 
-For `M >= 64` with queued, full-K weights, the GPU chooses between a 32-row
-tile and the 64-row `ldmatrix` tile. It compares the local CSR pair count with
-`16 × active_experts` on each replay. At or above that threshold the wide tile
-can reuse the weights across more rows. Sparse batches use the smaller tile.
-The two launch pairs read the same CSR and only the selected pair consumes
-the work counters. This keeps the decision on the GPU.
+At EP2/TP8 each rank handles 384 intermediate channels per expert. Each
+W13 CTA computes a complete 32-channel SiTU quantization group, giving
+12 tasks per active expert. The aligned W2 kernels accumulate all 12 K32
+blocks in ascending order in FP32. They apply the routing weight once,
+then round to BF16 at the original token and top-k slot.
+
+The default policy chooses the W2 tile from the total batch size and
+the local CSR count for each expert. Task counts assume 3,584 output
+columns. A task processes successive row tiles of the same expert.
+
+| Batch rows | Rows routed to expert | W2 rows × columns per CTA | Tasks per expert |
+| --- | --- | --- | ---: |
+| 1–16 | 1–16 | 16 × 128 | 28 |
+| 17–63 | Any active expert | 32 × 64 | 56 |
+| 64 or more | 1–32 | 32 × 64 | 56 |
+| 64 or more | 33 or more | 64 × 128 | 28 |
 
 Set `S16_MOE_TILE_POLICY=auto` (default), `narrow` or `wide` in each rank's
 environment before startup to compare paths. The override applies only to
 eligible shapes. Run `build/test_direct_gpu_parity --moe-only` or
-`build/test_cuda_sm121_gpu_parity --moe-only` to check both EP layouts.
-The EP8/TP2 sweep reports 24 timed calls per policy with identical CSR and
+`build/test_cuda_sm121_gpu_parity --moe-only` to check all four EP layouts.
+Each K192 and K384 test compares every column with a CPU reference using two
+large cancelling terms and a small final term to detect reassociation.
+The EP8/TP2, split-range EP2/TP8 and EP1/TP16 sweeps report 24 timed calls per policy with identical CSR and
 work queues. Each call covers counter reset, W13, W2 and combine. CUDA
 events measure GPU time. Direct events time the interval between completed
 submissions on the host.

@@ -39,6 +39,16 @@ def main(root):
     kernels = manifest['kernels']
     require(any(k['name'] == 's16_copy_bytes' for k in kernels), 'missing copy kernel')
     require(any(k['module'] == 's16_gpu_model_runner' for k in kernels), 'missing model runner')
+    # Image packing already rejects any nonzero stack frame. Surface the
+    # assembled register counts for all wide and compact W2 shapes.
+    w2 = [f's16_moe_lpt_wide_kernel<false,{k384}>' for k384 in ('false', 'true')]
+    compact = [f's16_moe_lpt144_w2_k192_nosplit_kernel<{rows}u>' for rows in (16, 32, 64)]
+    for name in w2 + compact:
+        kernel = next((k for k in kernels if k['name'] == name), None)
+        require(kernel is not None, f'missing {name}')
+        if name in compact:
+            require(kernel['smem'] <= 48 * 1024, f'excess shared memory for {name}')
+        print(f"{name} regs/thread={kernel['regs']} shared_bytes={kernel['smem']}")
     for k in kernels:
         require(not k['name'].startswith('s16_gpu_doorbell_'), 'reference doorbell kernel in image')
         require(k['offset'] % 256 == 0 and k['offset'] + k['size'] <= len(data)

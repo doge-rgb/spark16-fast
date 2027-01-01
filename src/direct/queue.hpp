@@ -15,6 +15,7 @@ struct GraphNode {
     std::vector<unsigned char> args;
     std::vector<GraphNode *> parents;
     size_t ordinal, children = 0;
+    size_t record_bytes() const { return round_up(512 + 0x380 + launch.kernel->arg_size, 256); }
 };
 struct Marker {
     size_t position;  // number of preceding QMDs
@@ -24,9 +25,14 @@ struct Marker {
     bool acquire;
 };
 struct Graph {
+    static constexpr size_t pb_bytes = 256u;
     std::vector<Marker> markers;
     std::deque<GraphNode> nodes;
     std::vector<GraphNode *> tails;
+    size_t segments() const {
+        return 1u + std::count_if(markers.begin(), markers.end(), [](const Marker &m) { return m.acquire; });
+    }
+    size_t control_bytes() const { return 256u + pb_bytes * segments(); }
     void append(Launch l, const void *p) {
         auto bytes = static_cast<const unsigned char *>(p);
         auto &n = nodes.emplace_back(GraphNode{l, {bytes, bytes + l.kernel->arg_size}, tails, nodes.size()});
@@ -43,13 +49,14 @@ struct GraphExec {
     // Pinned, low-VA QMDs and pushbuffers. Only payload words change at
     // replay, after the preceding ticket has retired all hardware references.
     struct Patch {
-        u32 *word;
-        u32 offset;
+        u32 *word, *acquire;
         u64 *ready, *done;
+        u32 offset;
         bool overlap;
     };
     const u64 *sequence_base = nullptr;
     unsigned replays = 0;
+    bool presubmit = false;
     std::vector<Patch> patches;
     std::vector<u64> entries;
     u64 base = 0, control = 0, last = 0;
@@ -69,6 +76,9 @@ struct Queue : Device {
     static constexpr unsigned stride = 2560;
     static constexpr unsigned max_batch = 256;
     static constexpr unsigned pb_slots = 64, batches = 4;
+    // A and B may each publish a producer signal followed by an independent
+    // shared-expert chain before the host consumes the first ready word.
+    static_assert(batches >= 4 && pb_slots >= batches);
     static constexpr u64 metadata = endVA + 16 * MiB;
     static constexpr size_t stage_bytes = 256 * 1024;
     static_assert(scratch + batches * stride * max_batch <= metadata);
@@ -78,14 +88,17 @@ struct Queue : Device {
     std::array<u64, batches> retired{};
     unsigned batch = 0;
     unsigned outstanding_entries = 0;
-    // Only one graph can own the unpublished part of the physical FIFO.
-    // cursor always follows the last published entry, even on early abort.
-    GraphExec *stepped = nullptr;
+    // Keep the physical queue exclusive until the host has serviced the
+    // graph's acknowledgements. cursor always follows the published prefix.
+    GraphExec *active_graph = nullptr;
     size_t published = 0;
     u64 replay_base = 0;
     Clock::time_point submitted{};
     const bool full_invalidate = enabled("S16_DIRECT_FULL_INVALIDATE");
-    const bool retain_data = !full_invalidate && enabled("S16_DIRECT_RETAIN_L1");
+    const bool retain_data = !full_invalidate && [] {
+        const char *v = getenv("S16_DIRECT_RETAIN_L1");
+        return !v || strcmp(v, "0") != 0;
+    }();
     u64 image = 0, ticket = 0;
     unsigned pending = 0;
     bool poisoned = false;
@@ -146,12 +159,12 @@ struct Queue : Device {
     void wait(u64 target) {
         // A synchronous wait holding the queue mutex would prevent the
         // collective thread from advancing or aborting the active graph.
-        if (target > ticket || (stepped && target == ticket))
+        if (target > ticket || (active_graph && target == ticket))
             throw cudaErrorIllegalState;
         wait_for(seq, target);
     }
     void reserve_entries(size_t count) {
-        if (stepped) throw cudaErrorIllegalState;
+        if (active_graph) throw cudaErrorIllegalState;
         if (poisoned || count >= slots) throw cudaErrorLaunchFailure;
         if (outstanding_entries + count >= slots) {
             wait(ticket);
@@ -215,7 +228,7 @@ struct Queue : Device {
     // Copy short-lived vectors before returning to the caller, then let the
     // same ordered submission consume all metadata for a batched pass.
     void *stage_metadata(const void *src, size_t bytes) {
-        if (stepped) throw cudaErrorIllegalState;
+        if (active_graph) throw cudaErrorIllegalState;
         if (bytes > stage_bytes) throw cudaErrorInvalidValue;
         if (stage_used + bytes > stage_bytes) kick();
         if (!pending) wait(retired[batch]);
@@ -238,7 +251,7 @@ struct Queue : Device {
             }
             return;
         }
-        if (stepped) throw cudaErrorIllegalState;
+        if (active_graph) throw cudaErrorIllegalState;
         if (!pending)
             wait(retired[batch]);
         u64 va = bank() + pending * stride;
@@ -259,7 +272,7 @@ struct Queue : Device {
             st.capture->markers.push_back({st.capture->nodes.size(), word, base, offset, acquire});
             return;
         }
-        if (acquire || stepped) throw cudaErrorIllegalState;
+        if (acquire || active_graph) throw cudaErrorIllegalState;
         // Publish the outstanding eager chain and its signal with one MMIO
         // write. Wait on a private sequence, since the host can immediately
         // rebase its ready word after consuming a final or eager signal.
@@ -285,7 +298,7 @@ struct Queue : Device {
         pb.release(next);
         submit_async(pb, n, n ? first : "eager signal");
     }
-    void build(GraphExec &out, Graph &g) {
+    void build(GraphExec &out, Graph &g, bool whole_pass) {
         const auto n = g.nodes.size();
         if ((!n && g.markers.empty()) || n > 1000000 || g.markers.size() > 2048)
             throw cudaErrorInvalidValue;
@@ -299,18 +312,18 @@ struct Queue : Device {
         size_t total = 0;
         for (auto &node : g.nodes) {
             offsets.push_back(total);
-            total += round_up(512 + 0x380 + node.launch.kernel->arg_size, 256);
+            total += node.record_bytes();
         }
         out.base = allocate(std::max<size_t>(4096, total), Kind::Pin).va;
         try {
-            // At most one PB per acquire, plus the final completion. A
-            // segment requires no more than five methods (32 dwords).
-            constexpr size_t pb_bytes = 256;
-            const size_t segments = 1 + std::count_if(g.markers.begin(), g.markers.end(),
-                    [](const Marker &m) { return m.acquire; });
+            // The ack and independent-tail acquires fit in the original
+            // 256-byte PB, including the final ready and ticket releases.
+            constexpr size_t pb_bytes = Graph::pb_bytes;
+            const size_t segments = g.segments();
+            out.presubmit = whole_pass && segments > 1 && !enabled("S16_DIRECT_STEPPED");
             out.entries.reserve(segments);
             out.patches.reserve(segments);
-            out.control = allocate(256 + pb_bytes * segments, Kind::Pin).va;
+            out.control = allocate(g.control_bytes(), Kind::Pin).va;
             auto addr = [&](size_t i) { return out.base + offsets.at(i); };
             auto desc = [&](size_t i) -> Qmd & { return *reinterpret_cast<Qmd *>(addr(i)); };
             u32 latch = 0x40;
@@ -322,14 +335,27 @@ struct Queue : Device {
                     throw cudaErrorInvalidValue;
                 PB pb{reinterpret_cast<u32 *>(out.control + 256 + pb_bytes * out.entries.size())};
                 if (out.entries.empty()) out.wait_ticket = pb.acquire(arenaVA, 0);
+                else if (out.presubmit) {
+                    auto &previous = out.patches.back();
+                    previous.acquire = pb.acquire(u64(previous.done), 0, /*geq=*/true);
+                }
                 if (preceding_tail) pb.acquire(out.control, std::exchange(preceding_tail, 0u));
+                // One doorbell, monotonically increasing offsets, and a
+                // final unpaired signal. This makes the low-word waits and
+                // prefix-drain index unambiguous even for empty segments.
+                if (out.presubmit && (!signal || signal->word == signal->base ||
+                    signal->offset != out.entries.size() + 1 ||
+                    (ack && (ack->word == signal->word || ack->word == ack->base)) ||
+                    (!out.patches.empty() && (signal->word != out.patches.front().ready ||
+                        (ack && ack->word != out.patches.front().done)))))
+                    throw cudaErrorInvalidValue;
                 const bool final_signal = signal && !ack;
                 if (final_signal && signal->position != end) throw cudaErrorInvalidValue;
                 auto patch = [&](u32 *payload) {
                     if (out.sequence_base && out.sequence_base != signal->base) throw cudaErrorInvalidValue;
                     out.sequence_base = signal->base;
-                    out.patches.push_back({payload, signal->offset, signal->word,
-                                           ack ? ack->word : nullptr, signal->position < end});
+                    out.patches.push_back({payload, nullptr, signal->word, ack ? ack->word : nullptr,
+                                           signal->offset, signal->position < end});
                 };
                 if (signal && !final_signal && signal->position == start)
                     patch(pb.release(0, u64(signal->word)));
@@ -338,20 +364,21 @@ struct Queue : Device {
                     auto &q = desc(i);
                     grid(q, addr(i) + 512, (void *)(addr(i) + 512), image, node.launch, node.args.data());
                     if (i && !full_invalidate) immutable_constants(q);
-                    if (i > start && retain_data) retain_segment_data(q);
                     if (i + 1 < end) chain(q, addr(i + 1));
                     if (signal && !final_signal && i + 1 == signal->position)
                         patch(release64(q, u64(signal->word)));
                     if (i == start || (signal && i == signal->position)) continue;
                     auto &prev = g.nodes[i - 1];
                     if (!disable_pdl && latch <= 0x83e && node.launch.pdl && prev.launch.pdl &&
-                        node.parents.size() == 1 && node.parents.front() == &prev && prev.children == 1)
+                        node.parents.size() == 1 && node.parents.front() == &prev && prev.children == 1) {
                         arrive_wait(desc(i - 1), q, latch++);
+                        if (retain_data) retain_segment_data(q);
+                    }
                 }
                 if (end != start) {
                     start_grid(pb, addr(start));
-                    // The host observes the producer release before advancing
-                    // GPPut. Only an independent tail can still be executing.
+                    // The host observes the producer release before each
+                    // ack. Only an independent tail can still be executing.
                     if (!ack || signal->position < end) {
                         const u64 id = out.entries.size() + 1;
                         memcpy(release64(desc(end - 1), out.control), &id, sizeof(id));
@@ -377,8 +404,8 @@ struct Queue : Device {
             }
             segment(n, nullptr);
             if (trace)
-                fprintf(stderr, "[direct] graph nodes=%zu segments=%zu pdl=%u retain_l1=%u first=%s\n",
-                        n, out.entries.size(), latch - 0x40, unsigned(retain_data), out.first);
+                fprintf(stderr, "[direct] graph nodes=%zu segments=%zu presubmit=%u pdl=%u retain_l1=%u first=%s\n",
+                        n, out.entries.size(), unsigned(out.presubmit), latch - 0x40, unsigned(retain_data), out.first);
         } catch (...) {
             if (out.control) release(out.control);
             release(out.base);
@@ -386,19 +413,27 @@ struct Queue : Device {
         }
     }
     void replay(GraphExec &x) {
-        if (stepped) throw cudaErrorIllegalState;
+        if (active_graph) throw cudaErrorIllegalState;
         const bool sample = profile && (x.replays++ % 128u == 0);
         const auto start = sample ? Clock::now() : Clock::time_point{};
         kick();
         wait(x.last);
+        replay_base = x.sequence_base ? __atomic_load_n(x.sequence_base, __ATOMIC_ACQUIRE) : 0;
+        if (x.presubmit && u32(replay_base) > UINT32_MAX - x.patches.back().offset)
+            throw cudaErrorInvalidValue;
         reserve_entries(x.entries.size());
         const auto retired_at = sample ? Clock::now() : Clock::time_point{};
         *reinterpret_cast<u64 *>(x.control) = 0;
         *x.wait_ticket = u32(ticket);
-        replay_base = x.sequence_base ? __atomic_load_n(x.sequence_base, __ATOMIC_ACQUIRE) : 0;
+        if (x.presubmit) {
+            // Rebase before publication. The previous low word must never
+            // unlock a pass just after the host wraps its sequence range.
+            __atomic_store_n(x.patches.front().done, replay_base, __ATOMIC_RELEASE);
+        }
         for (auto &p : x.patches) {
             const u64 value = replay_base + p.offset;
             memcpy(p.word, &value, sizeof(value));
+            if (p.acquire) *p.acquire = u32(value);
         }
         x.last = ++ticket;
         memcpy(x.signal_ticket, &x.last, sizeof(u64));
@@ -408,9 +443,9 @@ struct Queue : Device {
             ring[dst] = entry;
             dst = (dst + 1) & (slots - 1);
         }
-        if (x.entries.size() > 1) stepped = &x;
-        published = 1;
-        cursor = (cursor + 1) & (slots - 1);
+        if (x.entries.size() > 1) active_graph = &x;
+        published = x.presubmit ? x.entries.size() : 1;
+        cursor = x.presubmit ? dst : (cursor + 1) & (slots - 1);
         // Never synchronously wait for this launch: the calling thread
         // services the collective acknowledgements after we return.
         publish();
@@ -428,20 +463,52 @@ struct Queue : Device {
     }
     void advance_segment(u64 *done, u64 target) {
         if (poisoned) throw cudaErrorLaunchFailure;
-        if (!stepped) throw cudaErrorIllegalState;
-        const auto &step = stepped->patches[published - 1];
+        if (!active_graph || active_graph->presubmit) throw cudaErrorIllegalState;
+        const auto &step = active_graph->patches[published - 1];
         if (step.done != done || replay_base + step.offset != target ||
             __atomic_load_n(step.ready, __ATOMIC_ACQUIRE) != target)
             throw cudaErrorIllegalState;
         __atomic_store_n(done, target, __ATOMIC_RELEASE);
-        if (++published == stepped->entries.size()) stepped = nullptr;
+        if (++published == active_graph->entries.size()) active_graph = nullptr;
         cursor = (cursor + 1) & (slots - 1);
         publish();
     }
+    void finish_segments(u64 *done) {
+        if (!active_graph || !active_graph->presubmit) throw cudaErrorIllegalState;
+        const auto &patches = active_graph->patches;
+        if (done != patches.front().done ||
+            __atomic_load_n(done, __ATOMIC_ACQUIRE) != replay_base + patches.size() - 1 ||
+            __atomic_load_n(patches.back().ready, __ATOMIC_ACQUIRE) != replay_base + patches.size())
+            throw cudaErrorIllegalState;
+        active_graph = nullptr;
+    }
     void abort_segments(u64 *done) {
-        if (!stepped) return; // Eager signal or final entry already submitted.
+        if (!active_graph) return; // Eager signal or final entry already submitted.
+        auto &x = *active_graph;
+        if (x.presubmit) {
+            if (done != x.patches.front().done) throw cudaErrorIllegalState;
+            const u64 accepted = __atomic_load_n(done, __ATOMIC_ACQUIRE) - replay_base;
+            // A prefetched suffix cannot safely be revoked or rewritten.
+            // Drain the issued prefix if possible and disable scheduling.
+            // Keep every mapping until RM tears down the channel. Never
+            // publish an ack for failed RDMA.
+            if (!poisoned && accepted < x.patches.size()) {
+                const auto &step = x.patches[accepted];
+                try {
+                    if (step.overlap) wait_for(reinterpret_cast<u64 *>(x.control), accepted + 1);
+                    else wait_for(step.ready, replay_base + step.offset);
+                } catch (cudaError_t) {
+                    // A timeout or channel error still requires descheduling.
+                }
+            }
+            poisoned = true;
+            active_graph = nullptr;
+            NVA06C_CTRL_GPFIFO_SCHEDULE_PARAMS stop{};
+            control(tsg, NVA06C_CTRL_CMD_GPFIFO_SCHEDULE, stop);
+            scheduled = false;
+            throw cudaErrorLaunchFailure;
+        }
         if (poisoned) throw cudaErrorLaunchFailure;
-        auto &x = *stepped;
         const auto &step = x.patches[published - 1];
         if (step.done != done) throw cudaErrorIllegalState;
         // Abort can race even the first signal. Drain the current producer
@@ -454,7 +521,7 @@ struct Queue : Device {
         ring[cursor] = u64(pb.base) | (u64(pb.n) << 42);
         cursor = (cursor + 1) & (slots - 1);
         outstanding_entries -= x.entries.size() - published - 1;
-        stepped = nullptr;
+        active_graph = nullptr;
         publish();
     }
 };

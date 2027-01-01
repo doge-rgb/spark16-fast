@@ -87,7 +87,7 @@ Measured directly on `spark-00..spark-15` (Ubuntu 24.04 ARM64 `7.0.0-1027-nvidia
 
 ### 3.1 Memory per node
 
-The allocator checks Linux `MemAvailable` against the requested bytes and an 8 GiB reserve. The rows below are estimates for capacity planning. Only the sampled minima in the live table measure available memory. The arithmetic partition of a checkpoint omits replicated tensors, transient workspaces, alignment and the runtime.
+The allocator checks Linux `MemAvailable` against the requested bytes and a 10 GiB reserve. The rows below are estimates for capacity planning. Only the sampled minima in the live table measure available memory. The arithmetic partition of a checkpoint omits replicated tensors, transient workspaces, alignment and the runtime.
 
 | Allocation | GiB per node | Basis |
 | --- | ---: | --- |

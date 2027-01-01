@@ -14,26 +14,33 @@ namespace s16 {
  * 1. 64-Byte Fail-Closed Cluster StartupAgreement + Worst-Rank UMA Voter
  * ============================================================================ */
 
-inline constexpr uint16_t kStartupProtocolRev = 7u; // Token-count Radix PARK and DSpark proposal offsets
+inline constexpr uint16_t kStartupProtocolRev = 10u; // TP16 shuffle and target head precision
 
 enum StartupFlags : uint16_t {
     kStartupFlagOwnerCache8   = (1u << 0), /* 8-way intra-switch MLA OwnerCache */
-    kStartupFlagDsparkEnabled = (1u << 1), /* Companion DSpark drafter loaded */
+    kStartupFlagDsparkEnabled = (1u << 1), /* Companion DSpark drafter requested */
     kStartupFlagTreeSpec      = (1u << 2), /* Multi-branch W<=32 tree verification */
     kStartupFlagVisionEnabled = (1u << 3), /* MoonViT3d + PatchMergerMLPV2 active */
     kStartupFlagMxfp8Dense    = (1u << 4), /* Opt-in lossy --dense-mxfp8 (default OFF = lossless BF16) */
     kStartupFlagVrmPacing     = (1u << 5), /* Closed-loop acpitz <= 81.5 C prefill guard */
     kStartupFlagRadixKdaSnap  = (1u << 6), /* Co-snapshotted MLA/DSA + KDA Radix cache */
     kStartupFlagStrictNope    = (1u << 7), /* Strict NoPE verified in MLA & DSA */
-    kStartupFlagDeltaLogKda   = (1u << 8)  /* Delta-Log Replay KDA tree commit */
+    kStartupFlagDeltaLogKda   = (1u << 8), /* Delta-Log Replay KDA tree commit */
+    kStartupFlagMoeEp2Tp8     = (1u << 9), /* Bind EP8/TP2 disk shards as EP2/TP8 */
+    kStartupFlagParityProbes  = (1u << 10),
+    kStartupFlagDsparkLoaded  = (1u << 11),
+    kStartupFlagMarkovW1Repl  = (1u << 12),
+    kStartupFlagPackFailed    = (1u << 13),
+    kStartupFlagMoeEp1Tp16    = (1u << 14),
+    kStartupFlagMxfp8Head     = (1u << 15)
 };
 
 struct StartupAgreement {
     uint16_t protocol_rev;        /*  0..2  : kStartupProtocolRev */
     uint8_t  abi_version;         /*  2..3  : S16_ABI_VERSION (1) */
     uint8_t  world_size;          /*  3..4  : 1..64 (16 on Spark16) */
-    uint8_t  ep_size;             /*  4..5  : 8 or 16 */
-    uint8_t  moe_tp_size;         /*  5..6  : 2 or 1 */
+    uint8_t  ep_size;             /*  4..5  : 2, 8 or 16 */
+    uint8_t  moe_tp_size;         /*  5..6  : 8, 2 or 1 */
     uint8_t  active_ibv_mtu;      /*  6..7  : S16IbvMtu (3 = IBV_MTU_1024) */
     uint8_t  gid_index;           /*  7..8  : 3 */
     uint16_t flags;               /*  8..10 : StartupFlags bitmask */
@@ -65,6 +72,7 @@ inline bool verify_startup_agreement(
         return false;
     };
     if (rank0.protocol_rev       != peer.protocol_rev)       return fail("protocol_rev");
+    if ((rank0.flags | peer.flags) & kStartupFlagPackFailed) return fail("pack_load");
     if (rank0.abi_version        != peer.abi_version)        return fail("abi_version");
     if (rank0.world_size         != peer.world_size)         return fail("world_size");
     if (rank0.ep_size            != peer.ep_size)            return fail("ep_size");
@@ -209,8 +217,13 @@ struct WireDsparkDraft {
     int32_t anchor_token;
     uint32_t depth;
     uint32_t proposal_offset = 0u; // Prior rows in the uncommitted draft suffix.
+    float temperature = 0.0f; // Driver sets zero to disable proposal coupling.
+    float top_p = 1.0f;
+    uint32_t reserved_zero = 0u;
+    uint64_t philox_seed = 0u;
+    uint64_t philox_step = 0u;
 };
-static_assert(sizeof(WireDsparkDraft) == 20);
+static_assert(sizeof(WireDsparkDraft) == 48 && offsetof(WireDsparkDraft, philox_seed) == 32);
 
 inline constexpr uint32_t kMaxWireTreeNodes = 32u;
 
@@ -299,6 +312,7 @@ static_assert(sizeof(CoalescedTruncateItem) == 24, "CoalescedTruncateItem must b
 // A full Radix resume sends 4 MiB of token IDs plus slot metadata and
 // optional accepted paths. Keep the entire burst inside the 48-credit window.
 inline constexpr uint8_t kMaxPrefillBurstFrames = 16u;
+inline constexpr size_t kMaxCtrlPayloadBytes = kMaxPrefillBurstFrames * 327560u;
 
 struct CompactPrefillBurstHeader {
     uint32_t magic;              /*  0..4  : kBurstCmdMagic ("S16B") */
@@ -324,6 +338,7 @@ enum class ThermalThrottleLevel : uint8_t {
 struct ThermalPaceState {
     static constexpr uint32_t kDecodeInterval = 16u;
     static constexpr uint32_t kCooldownPollUs = 100000u;
+    static constexpr uint32_t kMaxPaceUs = 40000u;
     static constexpr uint32_t kCooldownTimeoutSeconds = 60u;
 
     float    max_vrm_acpitz_c;  /*  0..4  : cluster worst-rank motherboard VRM acpitz (C) */
@@ -376,7 +391,7 @@ struct ThermalPaceState {
                 (hold_c - S16_GB10_VRM_PACE_WARN_C);
             s.throttle_level   = static_cast<uint8_t>(ThermalThrottleLevel::kProportionalPace);
             s.in_cooldown_hold = 0u;
-            s.pace_sleep_us    = static_cast<uint32_t>(10000.0f + frac * 30000.0f); /* 10..40 ms */
+            s.pace_sleep_us    = static_cast<uint32_t>(10000.0f + frac * (kMaxPaceUs - 10000u));
             s.chunk_max_tokens = (frac > 0.5f) ? 1024u : 2048u;
             return s;
         }

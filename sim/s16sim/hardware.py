@@ -254,9 +254,9 @@ class K2K8FabricSpec:
     nccl_ring16_small_us: float = 320.0
 
     # Thresholds matching include/s16_topo.hpp
-    max_blueflame_inline_bytes: int = 256
+    max_blueflame_inline_bytes: int = 512
     single_rail_threshold_bytes: int = 16_384
-    ar16_two_hop_max_bytes: int = 65_536
+    ar16_two_hop_max_bytes: int = 7_168
     xor_pacing_threshold_bytes: int = 524_288
     k8_xor_phases: int = 7
     owner_cache_ways: int = 8
@@ -491,7 +491,7 @@ class KimiK31ModelSpec:
     mxfp4_group_size: int = 32
 
     # Companion DSpark drafter
-    dspark_tap_layers: Tuple[int, ...] = (76, 80, 84, 88, 92)
+    dspark_tap_layers: Tuple[int, ...] = (75, 79, 83, 87, 91)
     dspark_num_layers: int = 5
     dspark_num_kv_heads: int = 16
     dspark_head_dim: int = 64

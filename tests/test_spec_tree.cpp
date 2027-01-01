@@ -47,16 +47,43 @@ void test_canonical_buckets_and_tree_cost_v2() {
     S16_CHECK(select_canonical_graph_bucket(130u) == 160u);
 
     TreeCostV2 tc;
-    S16_CHECK(tc.predicted_step_ms(1u) == 50.0f);
-    S16_CHECK(std::fabs(tc.predicted_step_ms(8u) - 92.0f) < 1e-4f);
-    S16_CHECK(std::fabs(tc.marginal_node_cost_ms(6u) - 6.0f) < 1e-4f);
-    S16_CHECK(std::fabs(tc.marginal_node_cost_ms(4u, 4u) - 2.6f) < 1e-4f);
-    for (const uint32_t rows : {1u, 4u, 8u, 24u, 128u}) {
-        tc.observe_step(rows, rows, tc.predicted_step_ms(rows));
-        S16_CHECK(std::fabs(tc.predicted_step_ms(1u) - 50.0f) < 1e-4f);
-        const float hurdle = tc.admission_survival_hurdle(5u, 1u);
-        S16_CHECK(hurdle >= 0.24f && hurdle <= 0.26f);
+    constexpr uint32_t widths[] = {1u, 4u, 8u, 10u, 12u, 16u, 24u, 32u, 64u, 128u};
+    constexpr float latency[] = {44.0f, 60.0f, 82.0f, 91.0f, 99.0f, 114.0f, 146.0f, 175.0f, 255.0f, 350.0f};
+    for (size_t i = 0u; i < std::size(widths); ++i) {
+        S16_CHECK(std::fabs(tc.predicted_step_ms(widths[i]) - latency[i]) < 1e-4f);
+        tc.observe_step(widths[i], widths[i], latency[i], widths[i]);
     }
+    S16_CHECK(std::fabs(tc.predicted_step_ms(14u) - 106.5f) < 1e-4f);
+    S16_CHECK(std::fabs(tc.predicted_step_ms(256u) - 540.0f) < 1e-4f);
+    S16_CHECK(std::fabs(tc.marginal_node_cost_ms(6u) - 5.5f) < 1e-4f);
+    S16_CHECK(std::fabs(tc.marginal_node_cost_ms(4u, 4u) - 4.0f) < 1e-4f);
+    S16_CHECK(std::fabs(tc.marginal_node_cost_ms(6u, 4u) - 3.625f) < 1e-4f);
+    S16_CHECK(std::fabs(tc.marginal_node_cost_ms(4u, 8u) - 2.5f) < 1e-4f);
+
+    // Hurdles price one additional physical row using the current tree's
+    // expected yield. Neither a fixed survival floor nor a ceiling applies.
+    const float hurdle = tc.admission_survival_hurdle(10u, 1u, 8.0f);
+    S16_CHECK(std::fabs(hurdle - 4.0f * 8.0f / 91.0f) < 1e-5f);
+    S16_CHECK(tc.admission_survival_hurdle(10u, 1u, 2.0f) < 0.12f);
+    S16_CHECK(!tc.should_admit_candidate(hurdle, 10u, 24u, 1u, 8.0f));
+    S16_CHECK(tc.should_admit_candidate(hurdle + 0.001f, 10u, 24u, 1u, 8.0f));
+    S16_CHECK(tc.batch_survival_hurdle(10u, 8.0f) == tc.admission_survival_hurdle(5u, 2u, 4.0f));
+    S16_CHECK(tc.admission_survival_hurdle(10u, 1u) < 0.12f); // per-slot EWMA after a wide batch
+
+    tc.reset_defaults();
+    tc.observe_step(0u, 1u, 10.0f);
+    tc.observe_step(1u, 0u, 10.0f);
+    tc.observe_step(1u, 1u, -1.0f);
+    tc.observe_step(1u, 1u, std::numeric_limits<float>::infinity());
+    S16_CHECK(tc.observations() == 0u);
+    tc.observe_step(1u, 1u, 1e6f); // capture spikes are clipped
+    S16_CHECK(std::fabs(tc.predicted_step_ms(1u) - 44.0f * 1.15f) < 1e-4f);
+    S16_CHECK(std::fabs(tc.marginal_node_cost_ms(10u) - 4.0f) < 1e-4f);
+    const float old_wide = tc.predicted_step_ms(128u);
+    tc.observe_step(128u, 60u, old_wide + 40.0f, 32u);
+    S16_CHECK(std::fabs(tc.predicted_step_ms(128u) - (old_wide + 6.0f)) < 1e-4f);
+    S16_CHECK(tc.marginal_node_cost_ms(10u) > 4.0f);
+
     tc.reset_defaults(38.2f, 1.35f);
     for (int i = 0; i < 16; ++i) {
         tc.observe_step(16u, 5u, 58.0f);
@@ -155,8 +182,8 @@ void test_dspark_ragged_batches() {
                     prev = use_second ? p.second : p.first;
                     S16_CHECK(b.tokens[j] == prev);
                     S16_CHECK(b.probs[j] == (use_second ? p.p1 : p.p0));
-                    const float scale = fork == 1u ? 0.65f : (fork == 2u && j == 1u ? 0.7f : 1.0f);
-                    S16_CHECK(b.confidences[j] == p.confidence * scale);
+                    S16_CHECK((b.runner_up_idx == j) == use_second);
+                    S16_CHECK(b.confidences[j] == p.confidence);
                 }
             }
         }
@@ -167,7 +194,7 @@ void test_dspark_ragged_batches() {
     }
 }
 
-void test_multiorder_suffix_and_single_stream_reservation() {
+void test_multiorder_suffix_and_single_stream_admission() {
     using namespace s16;
     PromptLookup4Gram index;
     std::vector<int32_t> hist;
@@ -177,15 +204,20 @@ void test_multiorder_suffix_and_single_stream_reservation() {
     index.ingest_tokens(hist.data(), hist.size());
     int32_t tokens[24]{};
     float conf[24]{};
-    S16_CHECK(index.propose_suffix(hist.data(), 12u, 24u, tokens, conf) == 24u);
+    bool strong_exact = false;
+    S16_CHECK(index.propose_suffix(hist.data(), 12u, 24u, tokens, conf, &strong_exact) == 24u);
+    S16_CHECK(strong_exact);
     S16_CHECK(tokens[0] == 312 && tokens[23] == 335 && conf[0] >= 0.93f);
-    S16_CHECK(index.propose_suffix(hist.data() + 6u, 6u, 24u, tokens, conf) == 24u);
-    S16_CHECK(tokens[0] == 312);
+    S16_CHECK(index.propose_suffix(hist.data() + 7u, 5u, 24u, tokens, conf, &strong_exact) > 0u);
+    S16_CHECK(!strong_exact && conf[0] < 0.92f);
+    S16_CHECK(index.propose_suffix(hist.data() + 6u, 6u, 24u, tokens, conf, &strong_exact) == 24u);
+    S16_CHECK(strong_exact && conf[0] >= 0.92f && tokens[0] == 312);
     index.reset();
     const int32_t prefix[] = {4, 5, 6, 200, 8, 9, 10, 200, 21};
     const int32_t edited[] = {4, 5, 6, 420, 8, 9, 10};
     index.ingest_tokens(prefix, std::size(prefix));
-    S16_CHECK(index.propose_suffix(edited, std::size(edited), 24u, tokens, conf) == 2u);
+    S16_CHECK(index.propose_suffix(edited, std::size(edited), 24u, tokens, conf, &strong_exact) == 2u);
+    S16_CHECK(!strong_exact);
     S16_CHECK(tokens[0] == 420 && tokens[1] == 21 && conf[0] < 0.93f);
     S16_CHECK(index.propose_suffix(prefix, 7u, 24u, tokens, conf) == 2u && tokens[0] == 200);
 
@@ -200,15 +232,15 @@ void test_multiorder_suffix_and_single_stream_reservation() {
     neural.confidences = neural.probs;
     copy.probs.assign(23u, 0.94f);
     copy.confidences = copy.probs;
-    for (uint32_t w : {1u, 8u, 16u, 24u}) {
+    for (uint32_t w : {1u, 8u, 9u, 11u, 13u, 15u, 16u, 24u}) {
         const auto tree = DSparkTreePlanner::assemble_speculative_tree(
             0, 80, 19, w, 1u, SpecVerifyMode::kGreedy, 0.0f, 1.0f, 42u, 1u, false,
             TreeCostV2{}, {neural, copy});
         S16_CHECK(tree.validate_topology() && tree.num_nodes == w);
         S16_CHECK(tree.nodes[w - 1u].depth == w - 1u);
     }
-    // A full primary block ends exactly on a capture boundary, so the
-    // optional bucket fill cannot obscure the admission decision.
+    // A nearly certain primary block has high expected yield. Adding a
+    // fork must improve that rate regardless of the proposal source.
     auto with_fork = [&](float prob, DraftCandidateBranch::Source source) {
         DraftCandidateBranch alt;
         alt.source = source;
@@ -218,9 +250,157 @@ void test_multiorder_suffix_and_single_stream_reservation() {
             0, 80, 19, 24u, 1u, SpecVerifyMode::kGreedy, 0.0f, 1.0f, 42u, 1u, false,
             TreeCostV2{}, {neural, alt});
     };
+    S16_CHECK(with_fork(0.20f, DraftCandidateBranch::Source::kDSpark).num_nodes == 8u);
     S16_CHECK(with_fork(0.23f, DraftCandidateBranch::Source::kDSpark).num_nodes == 8u);
-    S16_CHECK(with_fork(0.27f, DraftCandidateBranch::Source::kDSpark).num_nodes == 9u);
-    S16_CHECK(with_fork(0.23f, DraftCandidateBranch::Source::kPromptLookup).num_nodes == 9u);
+    S16_CHECK(with_fork(0.45f, DraftCandidateBranch::Source::kDSpark).num_nodes == 9u);
+    S16_CHECK(with_fork(0.20f, DraftCandidateBranch::Source::kPromptLookup).num_nodes == 8u);
+    S16_CHECK(with_fork(0.45f, DraftCandidateBranch::Source::kPromptLookup).num_nodes == 9u);
+}
+
+void test_no_backfill_and_ranked_proposals() {
+    using namespace s16;
+    DraftCandidateBranch primary, fork;
+    primary.source = fork.source = DraftCandidateBranch::Source::kDSpark;
+    primary.tokens = {21, 22};
+    primary.probs = primary.confidences = {0.90f, 0.90f};
+    fork.tokens = {31};
+    fork.probs = fork.confidences = {0.04f};
+    const auto assemble = [&](uint32_t slots, uint32_t cap, float* survival = nullptr) {
+        return DSparkTreePlanner::assemble_speculative_tree(
+            0, 2047, 20, cap, slots, SpecVerifyMode::kGreedy, 0.0f, 1.0f, 7u, 1u, false,
+            TreeCostV2{}, {primary, primary, fork}, survival);
+    };
+    // The former even-width padding admitted this rejected edge as row 4.
+    const auto odd = assemble(1u, 24u);
+    S16_CHECK(odd.validate_topology() && odd.num_nodes == 3u);
+    S16_CHECK(odd.nodes[2].token_id == 22 && odd.nodes[2].parent_idx == 1);
+    S16_CHECK(assemble(1u, 2u).num_nodes == 2u);
+    // The scheduler needs all candidates in descending survival order to
+    // price each against the aggregate budget. Duplicates earn only one row.
+    float survival[kMaxWireTreeNodes]{};
+    const auto packed = assemble(4u, 8u, survival);
+    S16_CHECK(packed.validate_topology() && packed.num_nodes == 4u);
+    S16_CHECK(survival[0] == 1.0f && std::fabs(survival[1] - 0.9f) < 1e-5f);
+    S16_CHECK(survival[1] > survival[2] && survival[2] > survival[3]);
+    S16_CHECK(packed.nodes[3].token_id == 31 && packed.nodes[3].parent_idx == 0);
+    fork.probs = fork.confidences = {0.40f};
+    S16_CHECK(assemble(1u, 24u).num_nodes == 4u);
+
+    // Crossing 15% absolute survival earns no special admission at C=1.
+    primary.tokens = {21, 22, 23, 24, 25, 26, 27};
+    primary.probs.assign(7u, 0.9f);
+    primary.confidences.assign(7u, 0.9f);
+    primary.probs.back() = 0.15f;
+    primary.confidences.back() = 0.45f;
+    fork.tokens.clear();
+    S16_CHECK(assemble(1u, 8u).num_nodes == 7u);
+    primary.probs.back() = 0.149f;
+    S16_CHECK(assemble(1u, 8u).num_nodes == 7u);
+
+    // Equal survival and depth use token order even if the lower token is
+    // seen second. A cold, low-value primary has no guaranteed reservation.
+    primary.tokens = {23};
+    primary.probs = primary.confidences = {0.04f};
+    fork.tokens = {22};
+    fork.probs = fork.confidences = {0.04f};
+    S16_CHECK(assemble(1u, 24u).num_nodes == 1u);
+    primary.source = fork.source = DraftCandidateBranch::Source::kSam;
+    primary.probs = primary.confidences = fork.probs = fork.confidences = {0.42f};
+    const auto tied = assemble(1u, 2u);
+    S16_CHECK(tied.num_nodes == 2u && tied.nodes[1].token_id == 22);
+}
+
+void test_dspark_trie_renewal_optimum() {
+    using namespace s16;
+    using Branch = DraftCandidateBranch;
+    auto branch = [](std::vector<int32_t> tokens, std::vector<float> scores) {
+        Branch b;
+        b.source = Branch::Source::kDSpark;
+        b.tokens = std::move(tokens);
+        b.probs = b.confidences = std::move(scores);
+        return b;
+    };
+    TreeCostV2 cost;
+    auto assemble = [&](const std::vector<Branch>& paths, uint32_t cap, uint32_t slots,
+                        float* gains, float draft = 0.0f) {
+        return DSparkTreePlanner::assemble_speculative_tree(
+            0, 12, 9, cap, slots, SpecVerifyMode::kGreedy, 0.f, 1.f, 7u, 1u, false,
+            cost, paths, gains, draft);
+    };
+    // M=8 loses to M=7, but the lower slope to M=10 makes it worth crossing.
+    auto chain = branch(std::vector<int32_t>(9, 11), std::vector<float>(9, 0.84f));
+    chain.probs[7] = chain.probs[8] = chain.confidences[7] = chain.confidences[8] = 0.99f;
+    S16_CHECK(assemble({chain}, 8, 1, nullptr).num_nodes == 7u);
+    S16_CHECK(assemble({chain}, 10, 1, nullptr).num_nodes == 10u);
+    // A shallower gain wins an exact tie, even against a lower token ID.
+    const auto tied = assemble({branch({20, 11}, {.5f, .5f}), branch({30}, {.25f})}, 3, 1, nullptr);
+    S16_CHECK(tied.num_nodes == 3u && tied.nodes[2].token_id == 30);
+    // With a power-of-two root latency the break-even probability is exact.
+    cost.reset_defaults(64.f);
+    auto marginal = branch({42}, {(cost.predicted_step_ms(2) - 64.f) / 64.f});
+    marginal.runner_up_idx = 0u;
+    S16_CHECK(assemble({marginal}, 2, 1, nullptr).num_nodes == 1u);
+    cost.reset_defaults();
+
+    // Deliberately overbook three forks. A duplicate path earns no mass
+    // and the copies at 12,13 have independent starting score and decay.
+    auto a = branch({10, 11, 12, 13}, {0.8f, 0.9f, 0.9f, 0.81f});
+    a.lexical_start_idx = 2u;
+    auto b = branch({10, 21, 22}, {0.4f, 0.6f, 0.5f});
+    auto c = branch({31, 32}, {0.4f, 0.6f});
+    c.source = Branch::Source::kSam;
+    auto d = branch({10, 11, 42}, {0.5f, 0.8f, 0.6f});
+    d.source = Branch::Source::kPromptLookup;
+    const std::vector<Branch> paths{b, c, d, a, a};
+    float gains[kMaxWireTreeNodes]{};
+    const auto all = assemble(paths, 24, 2, gains);
+    S16_CHECK(all.validate_topology() && all.num_nodes == 10u);
+    constexpr int32_t tokens[] = {9, 10, 11, 31, 21, 12, 13, 32, 42, 22};
+    constexpr float expected[] = {1.f, 2.f/3, .4f, 1.f/3, 4.f/15, .24f, .216f, .2f, .16f, 2.f/15};
+    for (uint32_t u = 0; u < all.num_nodes; ++u) {
+        S16_CHECK(all.nodes[u].token_id == tokens[u]);
+        S16_CHECK(std::fabs(gains[u] - expected[u]) < 1e-6f);
+        double mass = 0, q = 0;
+        for (uint32_t v = u + 1; v < all.num_nodes; ++v) {
+            if (all.nodes[v].parent_idx != static_cast<int16_t>(u)) continue;
+            mass += gains[v];
+            q += all.nodes[v].draft_prob;
+        }
+        S16_CHECK(mass <= gains[u] && q <= 1.0);
+    }
+    // Independent exhaustive oracle for all prefix-closed subsets.
+    for (float draft : {-5.f, 0.f, 24.f, 125.f}) {
+        for (uint32_t cap = 1; cap <= all.num_nodes; ++cap) {
+            double best = 0;
+            uint32_t best_mask = 0;
+            for (uint32_t mask = 1; mask < (1u << all.num_nodes); mask += 2u) {
+                uint32_t n = 1;
+                double yield = 1;
+                bool closed = true;
+                for (uint32_t u = 1; u < all.num_nodes; ++u) {
+                    if (!(mask & (1u << u))) continue;
+                    if (!(mask & (1u << all.nodes[u].parent_idx))) closed = false;
+                    yield += expected[u];
+                    ++n;
+                }
+                if (!closed || n > cap) continue;
+                const double rate = yield / (cost.predicted_step_ms(n) + std::max(0.f, draft));
+                if (rate > best) {
+                    best = rate;
+                    best_mask = mask;
+                }
+            }
+            const auto tree = assemble(paths, cap, 1, gains, draft);
+            S16_CHECK(tree.validate_topology() && tree.num_nodes <= cap);
+            uint32_t selected = 0;
+            for (uint32_t i = 0; i < tree.num_nodes; ++i) {
+                S16_CHECK(tree.nodes[i].token_id == tokens[i]);
+                S16_CHECK(std::fabs(gains[i] - expected[i]) < 1e-6f);
+                selected |= 1u << i;
+            }
+            S16_CHECK(selected == best_mask);
+        }
+    }
 }
 
 void test_w24_matches_absolute_position_samples() {
@@ -256,13 +436,76 @@ void test_w24_matches_absolute_position_samples() {
     }
 }
 
+void test_dspark_gumbel_coupling() {
+    using namespace s16;
+    constexpr uint32_t W = 24, V = 47;
+    WireDsparkDraft draft{4, 16381, 8, 7u, 0u, 0.75f, 1.0f, 0u, 0x100000003ULL, 1u};
+    std::array<float, V * W> logits{};
+    for (uint32_t i = 0; i < W * V; ++i) logits[i] = -float((127u * i + i / V) % 71u) / 20.0f;
+    // Even with stochastic proposals, only the independently sampled target
+    // token can advance the prefix. Test full acceptance and an early miss.
+    for (const bool coupled : {true, false}) {
+        WireTreeCmd tree{};
+        tree.slot = draft.slot;
+        tree.base_pos = draft.anchor_pos;
+        tree.num_nodes = W;
+        tree.temperature = draft.temperature;
+        tree.top_p = draft.top_p;
+        tree.verify_mode = static_cast<uint8_t>(SpecVerifyMode::kSharedGumbel);
+        tree.philox_seed = draft.philox_seed;
+        tree.philox_step = draft.philox_step;
+        tree.nodes[0] = {draft.anchor_token, -1, 0, 1.f, 1.f};
+        auto proposal = draft;
+        if (!coupled) proposal.temperature = 0.0f;
+        for (uint16_t u = 1; u < W; ++u) {
+            const auto* row = logits.data() + V * (u - 1u);
+            const float mx = *std::max_element(row, row + V);
+            float best = -INFINITY;
+            int32_t id = -1;
+            for (uint32_t v = 0; v < V; ++v) {
+                const float score = dspark_rank_logit(proposal, tree.base_pos + u - 1u, v, row[v], mx);
+                if (score > best) { best = score; id = int32_t(v); }
+            }
+            tree.nodes[u] = {id, int16_t(u - 1), u, 0.5f, 0.9f};
+        }
+        const auto result = cpu_ref::verify_speculative_tree_ref(tree, logits.data(), V);
+        if (coupled) S16_CHECK(result.committed_count == W);
+        else S16_CHECK(result.committed_count < W);
+        for (uint32_t u = 0; u < result.committed_count; ++u) {
+            auto single = tree;
+            single.num_nodes = 1;
+            single.base_pos += u;
+            single.nodes[0].token_id = tree.nodes[u].token_id;
+            const auto token = cpu_ref::verify_speculative_tree_ref(single, logits.data() + u * V, V);
+            S16_CHECK(token.bonus_token_id == (u == result.accepted_leaf_idx ?
+                      result.bonus_token_id : tree.nodes[u + 1].token_id));
+        }
+    }
+    draft.top_p = 0.95f;
+    S16_CHECK(dspark_rank_logit(draft, 42, 8, -4.51f, 0.f) == -INFINITY);
+    S16_CHECK(std::isfinite(dspark_rank_logit(draft, 42, 8, -4.5f, 0.f)));
+    draft.temperature = 1e-6f;
+    S16_CHECK(dspark_rank_logit(draft, 42, 8, -8.f, 0.f) == -8.f);
+
+    // The noise reverses token order. Both probabilities still use the raw
+    // logits, even when neither selected token is the global maximum.
+    DsparkInlineTop2Pkt packets[] = {{3, 1, 4.f, 1.f, -1.f, 0.f, 0.f, 1.f + std::exp(-1.f), 0.8f},
+                                      {7, 9, 5.f, 2.f, -2.f, -3.f, -2.f, 1.f + std::exp(-1.f), 0.8f}};
+    DsparkCandidates out{};
+    S16_CHECK(dspark_merge_markov(packets, 1, 0, 2, out));
+    const float z = 1.f + std::exp(-1.f) + std::exp(-2.f) + std::exp(-3.f);
+    S16_CHECK(out.first == 7 && out.second == 3 && out.confidence == 0.8f);
+    S16_CHECK(std::fabs(out.p0 - std::exp(-2.f) / z) < 1e-6f);
+    S16_CHECK(std::fabs(out.p1 - std::exp(-1.f) / z) < 1e-6f);
+}
+
 void test_dspark_proposal_continuation() {
     using namespace s16;
-    static_assert(gb10_tree_cap(1u) == 24u && gb10_tree_cap(2u) == 6u && gb10_tree_cap(4u) == 6u);
-    static_assert(gb10_tree_cap(5u) == 4u && gb10_tree_cap(8u) == 4u &&
-                  gb10_tree_cap(16u) == 4u && gb10_tree_cap(32u) == 4u);
+    static_assert(gb10_tree_cap(1u) == 24u && gb10_tree_cap(2u) == 12u && gb10_tree_cap(4u) == 8u);
+    static_assert(gb10_tree_cap(5u) == 8u && gb10_tree_cap(8u) == 8u &&
+                  gb10_tree_cap(16u) == 8u && gb10_tree_cap(32u) == 8u);
     constexpr uint32_t B = S16_DSPARK_BLOCK_SIZE, V = 64u;
-    const WireDsparkDraft first{3u, 2046, 10, B};
+    const WireDsparkDraft first{3u, 2046, 10, B, 0u, 0.7f, 0.9f, 0u, 999u, 17u};
     WireDsparkDraft next{};
     auto rollout = [](const WireDsparkDraft& draft, std::vector<DraftCandidateBranch>& paths) {
         uint32_t step = 0u;
@@ -283,13 +526,22 @@ void test_dspark_proposal_continuation() {
     std::vector<DraftCandidateBranch> a, b;
     S16_CHECK(rollout(first, a) && a.size() >= 4u && a.front().tokens.size() == B);
     const auto fork = a[1].tokens;
-    S16_CHECK(!plan_dspark_continuation(first, a.front(), 15u, next));
+    S16_CHECK(!plan_dspark_continuation(first, a.front(), 14u, next));
+    S16_CHECK(!plan_dspark_continuation(first, a.front(), 15u, next, 2u));
+    S16_CHECK(!plan_dspark_continuation(first, a.front(), 15u, next, 1u, 1u));
+    S16_CHECK(plan_dspark_continuation(first, a.front(), 15u, next));
+    S16_CHECK(next.temperature == first.temperature && next.top_p == first.top_p &&
+              next.philox_seed == first.philox_seed && next.philox_step == first.philox_step);
+    TreeCostV2 expensive;
+    for (uint32_t i = 0; i < 24; ++i) expensive.observe_continuation(125.0f);
+    S16_CHECK(!plan_dspark_continuation(first, a.front(), 15u, next, 1u, 2u, expensive));
     auto weak = a.front();
-    weak.confidences.back() = 0.31f;
-    S16_CHECK(!plan_dspark_continuation(first, weak, 24u, next));
+    weak.probs[1] = weak.probs[2] = 0.05f;
+    S16_CHECK(!plan_dspark_continuation(first, weak, 24u, next)); // strong last token, poor prefix
     weak = a.front();
-    weak.probs.back() = 0.44f;
+    weak.confidences[1] = std::numeric_limits<float>::quiet_NaN();
     S16_CHECK(!plan_dspark_continuation(first, weak, 24u, next));
+    a.front().lexical_start_idx = B;
     for (uint32_t i = 1u; i <= 6u; ++i) {
         auto& p = a.front();
         p.tokens.push_back(42);
@@ -306,9 +558,13 @@ void test_dspark_proposal_continuation() {
     S16_CHECK(rollout(next, b) && b.size() == 1u);
     S16_CHECK(b.front().tokens == full.front().tokens && b.front().probs == full.front().probs &&
               b.front().confidences == full.front().confidences);
+    S16_CHECK(!join_dspark_continuation(a.front(), b.front())); // keep six or more lexical tokens
+    a.front().tokens.pop_back();
+    a.front().probs.pop_back();
+    a.front().confidences.pop_back();
     S16_CHECK(join_dspark_continuation(a.front(), b.front()));
     S16_CHECK(a[1].tokens == fork && a.front().tokens.size() == 2u * B &&
-              a.front().confidences[B] == 0.97f * 0.97f);
+              a.front().confidences[B] == 0.97f);
     S16_CHECK(!plan_dspark_continuation(next, a.front(), 24u, next));
     const auto tree = DSparkTreePlanner::assemble_speculative_tree(
         first.slot, first.anchor_pos, first.anchor_token, 24u, 1u, SpecVerifyMode::kGreedy,
@@ -325,20 +581,139 @@ void test_dspark_proposal_continuation() {
     result = cpu_ref::verify_speculative_tree_ref(tree, logits.data(), V);
     S16_CHECK(tree.nodes[result.accepted_leaf_idx].depth == B && result.bonus_token_id == 55);
 
-    // Each block passes the primary reservation hurdle on its own. The joint
-    // probability falls below it in block two, yet 16 rows can hold both.
+    // A valuable continuation can still be pruned by its observed scores.
     auto primary = full.front();
-    primary.probs.assign(B, 0.75f);
-    primary.confidences.assign(B, 0.75f);
-    S16_CHECK(plan_dspark_continuation(first, primary, 16u, next));
+    primary.probs.assign(B, 0.87f);
+    primary.confidences.assign(B, 0.93f);
+    S16_CHECK(plan_dspark_continuation(first, primary, 16u, next, 1u, 2u, TreeCostV2{}, 4.0f));
     auto second = primary;
     for (auto& token : second.tokens) token += B;
     S16_CHECK(join_dspark_continuation(primary, second));
     const auto narrow = DSparkTreePlanner::assemble_speculative_tree(
         first.slot, first.anchor_pos, first.anchor_token, 16u, 1u, SpecVerifyMode::kSharedGumbel,
         0.8f, 0.95f, 7u, 1u, true, TreeCostV2{}, {primary});
-    S16_CHECK(narrow.validate_topology() && narrow.num_nodes == 2u * B + 1u);
-    S16_CHECK(narrow.nodes[2u * B].depth == 2u * B);
+    S16_CHECK(narrow.validate_topology() && narrow.num_nodes == 13u);
+    S16_CHECK(narrow.nodes[12].depth == 12u);
+    primary.probs[B] = primary.confidences[B] = 0.01f;
+    const auto weak_second = DSparkTreePlanner::assemble_speculative_tree(
+        first.slot, first.anchor_pos, first.anchor_token, 16u, 1u, SpecVerifyMode::kSharedGumbel,
+        0.8f, 0.95f, 7u, 1u, true, TreeCostV2{}, {primary});
+    S16_CHECK(weak_second.num_nodes == B + 1u);
+}
+
+void test_dspark_conditional_confidence() {
+    using namespace s16;
+    constexpr uint32_t B = S16_DSPARK_BLOCK_SIZE;
+    const WireDsparkDraft first{0u, 12, 10, B};
+    WireDsparkDraft next{};
+    constexpr auto key = "S16_DSPARK_CONF_MODE";
+    const char* saved = std::getenv(key);
+    const std::string old = saved ? saved : "";
+    auto step = [&](const char* value) {
+        S16_CHECK((value ? ::setenv(key, value, 1) : ::unsetenv(key)) == 0);
+        return dspark_primary_step(0.6f, 0.4f, 0.5f, false);
+    };
+    S16_CHECK(std::fabs(step(nullptr) - 0.49f) < 1e-6f);
+    S16_CHECK(step("raw_q") == 0.6f);
+    S16_CHECK(step("raw_conf") == 0.4f);
+    S16_CHECK(std::fabs(step("legacy_cum") - 0.71f) < 1e-6f);
+    S16_CHECK(std::fabs(step("cond") - 0.49f) < 1e-6f);
+    S16_CHECK(dspark_primary_step(0.6f, 0.4f, 1.0f, true) == dspark_primary_step(0.6f, 0.4f, 0.2f, false));
+
+    DraftCandidateBranch p;
+    p.source = DraftCandidateBranch::Source::kDSpark;
+    p.tokens.assign(B, 11);
+    p.probs.assign(B, 0.9f);
+    p.confidences = p.probs;
+    // At .9 per step the extra rollout breaks even after 4.86 ms of drafting.
+    TreeCostV2 cost;
+    S16_CHECK(!plan_dspark_continuation(first, p, 24u, next));
+    S16_CHECK(plan_dspark_continuation(first, p, 24u, next, 1u, 2u, cost, 6.0f));
+    cost.observe_continuation(12.0f);
+    S16_CHECK(!plan_dspark_continuation(first, p, 24u, next, 1u, 2u, cost, 6.0f));
+
+    TreeCostV2 cheap;
+    cheap.reset_defaults(100.0f, 0.0f);
+    for (const uint32_t depth : {B, 2u * B}) {
+        p.probs.assign(depth, 0.98f);
+        p.confidences.assign(depth, 0.97f);
+        S16_CHECK(plan_dspark_continuation(first, p, 24u, next) && next.proposal_offset == depth);
+        const auto strong = p;
+        auto eligible = [&](float prob, float conf) {
+            p.probs.back() = prob;
+            p.confidences.back() = conf;
+            return plan_dspark_continuation(first, p, 24u, next, 1u, 3u, cheap);
+        };
+        S16_CHECK(eligible(0.45f, 0.50f));
+        S16_CHECK(!eligible(0.449f, 0.50f));
+        S16_CHECK(!eligible(0.45f, 0.499f));
+        p.probs.assign(depth, 0.8f);
+        p.confidences.assign(depth, 0.8f);
+        S16_CHECK(!eligible(0.8f, 0.8f)); // prefix survival below .25, even at zero marginal cost
+        p = strong;
+        if (depth == B) {
+            auto second = strong;
+            second.confidences[0] = 0.88f;
+            S16_CHECK(join_dspark_continuation(p, second));
+            S16_CHECK(std::equal(p.confidences.begin() + B, p.confidences.end(), second.confidences.begin()));
+        }
+    }
+    S16_CHECK((saved ? ::setenv(key, old.c_str(), 1) : ::unsetenv(key)) == 0);
+}
+
+void test_dspark_third_block_parity() {
+    using namespace s16;
+    constexpr uint32_t B = S16_DSPARK_BLOCK_SIZE, V = 47u, width = 3u * B + 1u;
+    constexpr int32_t base = 2046;
+    const WireDsparkDraft first{0u, base, 3, B};
+    std::array<float, V * width> logits{};
+    std::array<int32_t, width> serial{};
+    for (const auto mode : {SpecVerifyMode::kGreedy, SpecVerifyMode::kSharedGumbel}) {
+        auto assemble = [&](int32_t pos, int32_t anchor, uint32_t cap,
+                            const std::vector<DraftCandidateBranch>& paths) {
+            return DSparkTreePlanner::assemble_speculative_tree(0, pos, anchor, cap, 1u,
+                mode, mode == SpecVerifyMode::kGreedy ? 0.0f : 1.0f, 0.95f, 211u, 1u, false, TreeCostV2{}, paths);
+        };
+        for (uint32_t i = 0u; i < width; ++i) {
+            auto* row = logits.data() + i * V;
+            for (uint32_t v = 0; v < V; ++v) row[v] = float((v * 13u + i * 5u) % V) / 5.0f;
+            const auto one = assemble(base + i, i ? serial[i - 1u] : first.anchor_token, 1u, {});
+            serial[i] = cpu_ref::verify_speculative_tree_ref(one, row, V).bonus_token_id;
+        }
+        auto block = [&](uint32_t offset) {
+            DraftCandidateBranch b;
+            b.source = DraftCandidateBranch::Source::kDSpark;
+            b.tokens.assign(serial.begin() + offset, serial.begin() + offset + B);
+            b.confidences.assign(B, 0.995f);
+            b.probs = b.confidences;
+            return b;
+        };
+        auto primary = block(0u);
+        WireDsparkDraft next{};
+        S16_CHECK(plan_dspark_continuation(first, primary, 15u, next));
+        S16_CHECK(join_dspark_continuation(primary, block(B)));
+        S16_CHECK(!plan_dspark_continuation(first, primary, width, next, 1u, 2u));
+        S16_CHECK(!plan_dspark_continuation(first, primary, width - 1u, next, 1u, 3u));
+        S16_CHECK(plan_dspark_continuation(first, primary, width, next)); // three by default
+        S16_CHECK(next.proposal_offset == 2u * B && next.anchor_pos == base + 2 * int32_t(B) &&
+                  next.anchor_token == serial[2u * B - 1u]);
+        S16_CHECK(join_dspark_continuation(primary, block(2u * B)));
+        S16_CHECK(!join_dspark_continuation(primary, block(2u * B)));
+        S16_CHECK(!plan_dspark_continuation(first, primary, 32u, next, 1u, 3u));
+        const auto tree = assemble(base, first.anchor_token, 24u, {primary});
+        S16_CHECK(tree.validate_topology() && tree.num_nodes == width);
+        const auto outcome = cpu_ref::verify_speculative_tree_ref(tree, logits.data(), V);
+        S16_CHECK(outcome.accepted_leaf_idx == width - 1u && outcome.bonus_token_id == serial.back());
+        for (uint32_t i = 1u; i < width; ++i) S16_CHECK(tree.nodes[i].token_id == serial[i - 1u]);
+        // A rejected block cannot commit its draft or change the target sample.
+        for (const auto depth : {B, 2u * B}) {
+            auto rejected = primary;
+            rejected.tokens[depth] = (serial[depth] + 1) % int32_t(V);
+            const auto proposal = assemble(base, first.anchor_token, 24u, {rejected});
+            const auto r = cpu_ref::verify_speculative_tree_ref(proposal, logits.data(), V);
+            S16_CHECK(r.accepted_leaf_idx == depth && r.bonus_token_id == serial[depth]);
+        }
+    }
 }
 
 void test_uniform_markov_lane_replay() {
@@ -508,6 +883,7 @@ void test_dspark_1rank_vs_16rank_rollout_and_tree_verify() {
 
     /* Assemble multi-branch WireTreeCmd & verify lossless Greedy / SharedGumbel / BlockVerify */
     DraftCandidateBranch sam_branch{};
+    sam_branch.source = DraftCandidateBranch::Source::kSam;
     sam_branch.tokens      = {branches_16[0][0].tokens[0], 42, 43, 44};
     sam_branch.probs       = {0.85f, 0.88f, 0.80f, 0.72f};
     sam_branch.confidences = {0.85f, 0.88f, 0.80f, 0.72f};
@@ -1241,8 +1617,13 @@ int main() {
     S16_RUN_TEST(test_dspark_ragged_batches);
     S16_RUN_TEST(test_uniform_markov_lane_replay);
     S16_RUN_TEST(test_dspark_proposal_continuation);
-    S16_RUN_TEST(test_multiorder_suffix_and_single_stream_reservation);
+    S16_RUN_TEST(test_dspark_conditional_confidence);
+    S16_RUN_TEST(test_dspark_third_block_parity);
+    S16_RUN_TEST(test_multiorder_suffix_and_single_stream_admission);
+    S16_RUN_TEST(test_no_backfill_and_ranked_proposals);
+    S16_RUN_TEST(test_dspark_trie_renewal_optimum);
     S16_RUN_TEST(test_w24_matches_absolute_position_samples);
+    S16_RUN_TEST(test_dspark_gumbel_coupling);
     S16_RUN_TEST(test_dspark_1rank_vs_16rank_rollout_and_tree_verify);
     S16_RUN_TEST(test_stochastic_penalties_topk_topp_tree_vs_w1_chi2);
     S16_RUN_TEST(test_per_node_deferred_json_schema_spec_tree_and_fail_closed);

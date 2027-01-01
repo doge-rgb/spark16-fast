@@ -50,8 +50,16 @@ cudaError_t map_slab(std::uint64_t va, size_t bytes);
 cudaError_t unmap_slab(std::uint64_t va, size_t bytes);
 cudaError_t free_va(std::uint64_t base, size_t bytes);
 // Capture a collective boundary. A signal may precede independent work.
-// After observing ready and completing the collective, the host publishes
-// the next segment. Abort retires only the already-published prefix.
+// Generic graphs use advance_segment() and support recoverable prefix abort.
+// Whole passes opt into channel shutdown on abort. When presubmitted, the
+// host acknowledges by release-storing the target into done and calls
+// finish_segments() once, after consuming the final unpaired signal.
+inline constexpr unsigned long long graphWholePass = 1ULL;
+bool graph_presubmitted(cudaGraphExec_t) noexcept;
+bool queue_poisoned() noexcept;
+// Exact pinned allocation spans for an executable, before instantiation.
+size_t graph_pinned_bytes(cudaGraph_t) noexcept;
+cudaError_t finish_segments(std::uint64_t* done);
 cudaError_t signal(cudaStream_t, std::uint64_t* ready, const std::uint64_t* base, unsigned offset);
 cudaError_t acquire(cudaStream_t, std::uint64_t* done, const std::uint64_t* base, unsigned offset);
 cudaError_t advance_segment(std::uint64_t* done, std::uint64_t target);

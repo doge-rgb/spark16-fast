@@ -1,4 +1,5 @@
 #include "s16_kernels.cuh"
+#include "s16_sampling.hpp"
 
 #if S16_CUDA_DEVICE_COMPILATION
 
@@ -360,9 +361,100 @@ __global__ void s16_lmhead_cert_seed_filter_and_exact_bf16_kernel(
  *    VanillaMarkov(512) + [1, 7680] confidence_head
  * ============================================================================ */
 
+__global__ void s16_dspark_add_rmsnorm_kernel(
+    bf16_t* residual, const bf16_t* delta_bf16, const float* delta_f32,
+    const bf16_t* weight, bf16_t* out_bf16, fp8_e4m3_t* out_fp8, ue8m0_t* out_sc,
+    uint32_t dim, float eps)
+{
+    S16_EXTERN_SHARED_BYTES(dspark_norm_smem);
+    auto* x = reinterpret_cast<bf16_t*>(dspark_norm_smem);
+    const uint32_t row = blockIdx.x;
+    const size_t base = static_cast<size_t>(row) * dim;
+    const uint32_t tid = threadIdx.x;
+    // Stage the rounded residual once. The two projection collectives
+    // supply either reduced BF16 or FP32, and the seed has no delta.
+    for (uint32_t c = tid; c < dim; c += blockDim.x) {
+        const size_t i = base + c;
+        bf16_t value = residual[i];
+        if (delta_bf16 || delta_f32) {
+            const float delta = delta_bf16 ? delta_bf16[i].to_float() : delta_f32[i];
+            value = bf16_t::from_float(value.to_float() + delta);
+            if (out_bf16 != residual) residual[i] = value;
+        }
+        x[c] = value;
+    }
+    __syncthreads();
+
+    // Match the runner's s16_rmsnorm_to_slice thread-to-column assignment,
+    // including the order of the eight products for aligned BF16 vectors.
+    const uintptr_t ptrs = reinterpret_cast<uintptr_t>(residual) |
+        reinterpret_cast<uintptr_t>(weight) | reinterpret_cast<uintptr_t>(out_bf16);
+    float sq = 0.f;
+    if (!(ptrs & 15u) && !(dim & 7u)) {
+        for (uint32_t i = tid; i < dim / 8u; i += blockDim.x) {
+            const uint4 v = reinterpret_cast<const uint4*>(x)[i];
+            const auto add_pair = [&](uint32_t packed) {
+                const float a = bits_to_f32_hd(packed << 16u);
+                const float b = bits_to_f32_hd(packed & 0xffff0000u);
+                sq += a * a;
+                sq += b * b;
+            };
+            add_pair(v.x);
+            add_pair(v.y);
+            add_pair(v.z);
+            add_pair(v.w);
+        }
+    } else {
+        for (uint32_t c = tid; c < dim; c += blockDim.x) {
+            const float v = x[c].to_float();
+            sq += v * v;
+        }
+    }
+    const float inv = sm121::inv_rms_256(sq, dim, eps);
+    for (uint32_t c = tid; c < dim; c += blockDim.x) {
+        const auto value = bf16_t::from_float(x[c].to_float() * inv * weight[c].to_float());
+        if (out_bf16) out_bf16[base + c] = value;
+        if (out_fp8) sm121::warp_store_bf16_mxfp8_rm(value, out_fp8, out_sc, row, c, dim);
+    }
+}
+
+cudaError_t launch_dspark_add_rmsnorm(
+    bf16_t* residual, const bf16_t* delta_bf16, const float* delta_f32,
+    const bf16_t* weight, bf16_t* out_bf16, fp8_e4m3_t* out_fp8, ue8m0_t* out_sc,
+    uint32_t rows, uint32_t dim, float eps, cudaStream_t stream)
+{
+    if (!rows) return cudaSuccess;
+    // Stay below the default shared memory limit including the aligned
+    // eight-warp reduction scratch. DSpark's 7168-wide row uses 14 KiB.
+    const size_t smem = dim * sizeof(bf16_t);
+    if (!residual || !weight || !dim || smem + 128u > 48u * 1024u ||
+        (delta_bf16 && delta_f32) || (!out_bf16 && !out_fp8) ||
+        (!!out_fp8 != !!out_sc) || (out_fp8 && (dim & 31u))) return cudaErrorInvalidValue;
+    S16_LAUNCH_KERNEL(s16_dspark_add_rmsnorm_kernel, rows, 256u, smem, stream,
+                      residual, delta_bf16, delta_f32, weight, out_bf16, out_fp8, out_sc, dim, eps);
+    return cudaGetLastError();
+}
+
+__global__ void s16_dspark_ring_frequencies_kernel(float* freqs, uint32_t half, float theta)
+{
+    const uint32_t lane = threadIdx.x;
+    if (lane >= half) return;
+    const float exponent = -static_cast<float>(lane) / half;
+    freqs[lane] = powf(theta, exponent);
+}
+
+cudaError_t launch_dspark_ring_frequencies(
+    float* freqs, uint32_t dim, float theta, cudaStream_t stream)
+{
+    if (!freqs || !dim || dim > 64u || (dim & 1u)) return cudaErrorInvalidValue;
+    S16_LAUNCH_KERNEL(s16_dspark_ring_frequencies_kernel, 1u, 32u, 0u, stream, freqs, dim / 2u, theta);
+    return cudaGetLastError();
+}
+
 /* A warp owns a complete GQA head. Each lane holds a NeoX pair. */
 __device__ __forceinline__ float2 dspark_rotate_pair(
-    const bf16_t* x, const bf16_t* weight, const DsparkRingView& ring, uint32_t pos)
+    const bf16_t* x, const bf16_t* weight, const DsparkRingView& ring,
+    uint32_t pos, uint32_t row, bool query)
 {
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t half = ring.head_dim / 2u;
@@ -372,9 +464,20 @@ __device__ __forceinline__ float2 dspark_rotate_pair(
     if (lane >= half) return make_float2(0.0f, 0.0f);
     const float x0 = a * inv * weight[lane].to_float();
     const float x1 = b * inv * weight[lane + half].to_float();
-    const float freq = powf(ring.theta, -static_cast<float>(lane) / half);
     float sn, cs;
-    sm121::sincosf_nostack_hd(static_cast<float>(pos) * freq, sn, cs);
+    const size_t idx = size_t(row) * ring.head_dim + lane;
+    if (query && ring.draft_rope) {
+        sn = ring.draft_rope[idx];
+        cs = ring.draft_rope[idx + half];
+    } else {
+        const float freq = ring.inv_freq ? ring.inv_freq[lane]
+                                          : powf(ring.theta, -static_cast<float>(lane) / half);
+        sm121::sincosf_nostack_hd(static_cast<float>(pos) * freq, sn, cs);
+        if (ring.draft_rope && !blockIdx.y && !blockIdx.z) {
+            ring.draft_rope[idx] = sn;
+            ring.draft_rope[idx + half] = cs;
+        }
+    }
     return make_float2(bf16_t::from_float(x0 * cs - x1 * sn).to_float(),
                        bf16_t::from_float(x0 * sn + x1 * cs).to_float());
 }
@@ -395,14 +498,32 @@ __global__ void s16_dspark_ring_store_kernel(
     const size_t src = static_cast<size_t>(row) * row_stride + col;
     const size_t layer_col = static_cast<size_t>(blockIdx.z) * 2u * ring.kv_heads * ring.head_dim;
     k_norm += blockIdx.z * ring.head_dim;
-    const float2 pair = dspark_rotate_pair(k_raw + layer_col + src, k_norm, ring, pos);
-    if (lane >= half) return;
     const uint32_t width = ring.head_dim * ring.kv_heads;
-    bf16_t* dst = ring.kv + blockIdx.z * ring.layer_stride + meta.slot * ring.slot_stride + static_cast<size_t>(slot) * 2u * width + col + lane;
-    dst[0] = bf16_t::from_float(pair.x);
-    dst[half] = bf16_t::from_float(pair.y);
-    dst[width] = v_raw[layer_col + src + lane];
-    dst[width + half] = v_raw[layer_col + src + lane + half];
+    auto* dst = ring.kv + blockIdx.z * ring.layer_stride + meta.slot * ring.slot_stride +
+                static_cast<size_t>(slot) * 2u * width + col;
+    const auto* key = k_raw + layer_col + src;
+    const auto* val = v_raw + layer_col + src;
+    const bool vector = half == 32u && ring.inv_freq &&
+        !((reinterpret_cast<uintptr_t>(key) | reinterpret_cast<uintptr_t>(val) |
+           reinterpret_cast<uintptr_t>(dst)) & 15u);
+    __shared__ uint4 keys[4][8];
+    if (vector) {
+        auto* tile = keys[threadIdx.x >> 5u];
+        if (lane < 8u) {
+            tile[lane] = __ldg(reinterpret_cast<const uint4*>(key) + lane);
+            reinterpret_cast<uint4*>(dst + width)[lane] = __ldg(reinterpret_cast<const uint4*>(val) + lane);
+        }
+        __syncwarp();
+        key = reinterpret_cast<const bf16_t*>(tile);
+    }
+    const float2 pair = dspark_rotate_pair(key, k_norm, ring, pos, row, false);
+    if (lane >= half) return;
+    dst[lane] = bf16_t::from_float(pair.x);
+    dst[lane + half] = bf16_t::from_float(pair.y);
+    if (!vector) {
+        dst[width + lane] = val[lane];
+        dst[width + lane + half] = val[lane + half];
+    }
 }
 
 __global__ void s16_dspark_ring_attention_kernel(
@@ -424,13 +545,19 @@ __global__ void s16_dspark_ring_attention_kernel(
     anchor = pos - meta.local_row;
     const uint32_t first = max(meta.valid_from, (pos + 1u > ring.window) ? pos + 1u - ring.window : 0u);
     const size_t base = (static_cast<size_t>(blockIdx.y) * q_heads + blockIdx.x) * ring.head_dim;
-    const float2 query = dspark_rotate_pair(q_raw + base, q_norm, ring, pos);
+    __shared__ float2 rotated[32];
+    if (!warp) rotated[lane] = dspark_rotate_pair(q_raw + base, q_norm, ring, pos, row, true);
+    __syncthreads();
+    const float2 query = rotated[lane];
     const float scale = rsqrtf(static_cast<float>(ring.head_dim));
     float m = -INFINITY, sum = 0.0f;
     float2 acc = make_float2(0.0f, 0.0f);
-    for (uint32_t k = first + warp; k <= pos; k += 8u) {
+    const auto* kv = ring.kv + meta.slot * ring.slot_stride + kh * ring.head_dim;
+    const auto key_at = [&](uint32_t k) {
         const uint32_t slot = k < anchor ? k % ring.window : ring.window + k - anchor;
-        const bf16_t* key = ring.kv + meta.slot * ring.slot_stride + static_cast<size_t>(slot) * 2u * width + kh * ring.head_dim;
+        return kv + static_cast<size_t>(slot) * 2u * width;
+    };
+    const auto consume = [&](const bf16_t* key, const bf16_t* val) {
         const float dot = lane < half ? query.x * key[lane].to_float() +
                                        query.y * key[lane + half].to_float() : 0.0f;
         const float logit = sm121::warp_sum_f32(dot) * scale;
@@ -439,10 +566,32 @@ __global__ void s16_dspark_ring_attention_kernel(
         const float p = expf(logit - next_m);
         sum = sum * rescale + p;
         if (lane < half) {
-            acc.x = acc.x * rescale + key[width + lane].to_float() * p;
-            acc.y = acc.y * rescale + key[width + lane + half].to_float() * p;
+            acc.x = acc.x * rescale + val[lane].to_float() * p;
+            acc.y = acc.y * rescale + val[lane + half].to_float() * p;
         }
         m = next_m;
+    };
+    uint32_t k = first + warp;
+    if (half == 32u && ring.inv_freq && !(reinterpret_cast<uintptr_t>(kv) & 15u)) {
+        // Four independent cache lines per warp load. Preserve the lane
+        // pairs, XOR tree and online softmax order k, k+8, k+16, k+24.
+        __shared__ uint4 lines[8][2][32];
+        auto& tile = lines[warp];
+        for (; k + 24u <= pos; k += 32u) {
+            const auto* src = key_at(k + (lane / 8u) * 8u);
+            tile[0][lane] = __ldg(reinterpret_cast<const uint4*>(src) + lane % 8u);
+            tile[1][lane] = __ldg(reinterpret_cast<const uint4*>(src + width) + lane % 8u);
+            __syncwarp();
+            #pragma unroll
+            for (uint32_t j = 0; j < 4u; ++j)
+                consume(reinterpret_cast<const bf16_t*>(tile[0] + j * 8u),
+                        reinterpret_cast<const bf16_t*>(tile[1] + j * 8u));
+            __syncwarp();
+        }
+    }
+    for (; k <= pos; k += 8u) {
+        const auto* key = key_at(k);
+        consume(key, key + width);
     }
     if (lane == 0u) {
         maxima[warp] = m;
@@ -1015,66 +1164,15 @@ __global__ void s16_patch_merger_2x2_tpool_kernel(
  *
  *   Eliminates the 2.68 GB/step full-vocab PAIR_AG16 host bottleneck at T > 0:
  *     1. Fast Path (`top_p >= 1.0 && top_k <= 0`):
- *        `s16_gpu_sharded_penalty_grammar_gumbel_max_kernel` transforms each rank's
- *        local `[M, V_local=10240]` logits with root->node ancestor frequency &
- *        presence penalties + per-node grammar bitmask (fail-closed to EOS if 0
- *        bits allowed) + `logit / T - ln(-ln(U_philox(step_seed, pos+depth, global_v)))`
- *        with ZERO `exp()` / softmax, outputting `8 B/row` `ShardedGumbelWinner`
- *        for `16 x 8 B` `PAIR_AG16` reduction!
+ *        After applying penalties and grammar, gather the eligible maxima
+ *        (4 B/row per rank). Score (logit - global_max) / T - ln(-ln(U))
+ *        and gather one 8 B winner per row per rank.
  *     2. Nucleus / Top-K Path (`0 < top_p < 1 || top_k > 0`):
  *        Radix selection resolves the exact candidate and tie cutoff over all
  *        shards. The GPU then runs `kSharedGumbel` or Point-Mass Sequential
  *        Residual Telescoping (`kBlockVerify` / `kOtFork`) on GPU, emitting only
  *        `32 B/slot` `GpuTreeVerifyOutcome`!
  * ============================================================================ */
-
-__device__ __forceinline__ uint64_t dev_splitmix64_mix(uint64_t x) {
-    x += 0x9E3779B97F4A7C15ULL;
-    x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ULL;
-    x = (x ^ (x >> 27u)) * 0x94D049BB133111EBULL;
-    return x ^ (x >> 31u);
-}
-
-__device__ __forceinline__ uint64_t dev_derive_philox_step_seed(
-    uint64_t philox_seed,
-    uint64_t philox_step)
-{
-    return dev_splitmix64_mix(philox_seed) ^
-           dev_splitmix64_mix(philox_step ^ 0xD1B54A32D192ED03ULL);
-}
-
-__device__ __forceinline__ double dev_philox4x32_uniform_f64(
-    uint64_t seed,
-    uint64_t pos,
-    uint32_t id,
-    uint32_t domain)
-{
-    uint32_t k0 = static_cast<uint32_t>(seed);
-    uint32_t k1 = static_cast<uint32_t>(seed >> 32u);
-    uint32_t c0 = id;
-    uint32_t c1 = static_cast<uint32_t>(pos);
-    uint32_t c2 = static_cast<uint32_t>(pos >> 32u);
-    uint32_t c3 = domain;
-
-    #pragma unroll
-    for (int r = 0; r < 10; ++r) {
-        const uint64_t p0  = static_cast<uint64_t>(0xD2511F53u) * c0;
-        const uint64_t p1  = static_cast<uint64_t>(0xCD9E8D57u) * c2;
-        const uint32_t hi0 = static_cast<uint32_t>(p0 >> 32u);
-        const uint32_t lo0 = static_cast<uint32_t>(p0);
-        const uint32_t hi1 = static_cast<uint32_t>(p1 >> 32u);
-        const uint32_t lo1 = static_cast<uint32_t>(p1);
-        c0 = hi1 ^ c1 ^ k0;
-        c1 = lo1;
-        c2 = hi0 ^ c3 ^ k1;
-        c3 = lo0;
-        k0 += 0x9E3779B9u;
-        k1 += 0xBB67AE85u;
-    }
-    const uint64_t bits52 =
-        ((static_cast<uint64_t>(c0) << 20u) ^ (c1 & 0xFFFFFu)) & ((1ULL << 52u) - 1ULL);
-    return (static_cast<double>(bits52) + 0.5) * (1.0 / 4503599627370496.0);
-}
 
 __global__ void s16_gpu_sharded_penalty_grammar_gumbel_max_kernel(
     const float* __restrict__ local_logits,
@@ -1089,6 +1187,7 @@ __global__ void s16_gpu_sharded_penalty_grammar_gumbel_max_kernel(
     const uint64_t* __restrict__ row_philox_steps,
     const uint64_t* __restrict__ row_seq_positions,
     const float* __restrict__ row_temperatures,
+    const float* __restrict__ row_maxima,
     const float* __restrict__ row_freq_penalties,
     const float* __restrict__ row_pres_penalties,
     ShardedGumbelWinner* __restrict__ out_winners,
@@ -1157,7 +1256,7 @@ __global__ void s16_gpu_sharded_penalty_grammar_gumbel_max_kernel(
             ? (slot_gen_counts_loc + static_cast<size_t>(slot_id) * V_local)
             : nullptr;
 
-    const float temp     = (row_temperatures != nullptr && row_temperatures[m] > 1e-7f)
+    const float temp     = (row_temperatures != nullptr && row_temperatures[m] > 0.0f)
                                ? row_temperatures[m]
                                : 1.0f;
     const double inv_t   = 1.0 / static_cast<double>(temp);
@@ -1207,7 +1306,8 @@ __global__ void s16_gpu_sharded_penalty_grammar_gumbel_max_kernel(
 
         /* Unnormalized Philox4x32-10 Gumbel-Max: ZERO exp() / softmax! */
         const double u = dev_philox4x32_uniform_f64(step_seed, seq_pos, global_v, kDomainGumbel);
-        const float g_score = static_cast<float>(static_cast<double>(lv) * inv_t - log(-log(u)));
+        // A common offset keeps equal maxima distinguishable even at tiny T.
+        const float g_score = centered_gumbel_score(lv, row_maxima[m], inv_t, -log(-log(u)));
 
         if (g_score > best_val ||
             (g_score == best_val && (best_tok < 0 || gid_i32 < best_tok))) {
@@ -1275,7 +1375,8 @@ __device__ __forceinline__ uint32_t dev_extract_root_to_leaf_path(
 __global__ void s16_gpu_sharded_nucleus_radix_kernel(
     float* __restrict__ scores, const float* __restrict__ row_max, float temperature,
     const NucleusRadixRow* __restrict__ state, NucleusRadixBins* __restrict__ local,
-    uint32_t vocab_local, uint32_t vocab_offset, uint32_t id_bits, uint32_t shift, bool mass)
+    uint32_t vocab_local, uint32_t vocab_offset, uint32_t id_bits, uint32_t shift, bool mass,
+    const NucleusSampling* __restrict__ params)
 {
     __shared__ double hist[8][kNucleusBins];
     static_assert(sizeof(hist) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
@@ -1286,7 +1387,7 @@ __global__ void s16_gpu_sharded_nucleus_radix_kernel(
     __syncwarp();
     const uint64_t prefix = state[u].prefix;
     const uint64_t limit = state[u].limit;
-    const double inv_t = 1.0 / static_cast<double>(temperature);
+    const double inv_t = 1.0 / static_cast<double>(params ? params[u].temperature : temperature);
     float* row = scores + static_cast<size_t>(u) * vocab_local;
     for (uint32_t v = tid; v < vocab_local; v += blockDim.x) {
         float z = row[v];
@@ -1586,7 +1687,7 @@ __global__ void s16_gpu_sharded_nucleus_tree_verify_kernel(
     __syncthreads();
 
     const bool   dead_grammar = g_armed && (smem.any_allowed == 0u);
-    const float  inv_temp     = (tree.temperature > 1e-7f) ? (1.0f / tree.temperature) : 1.0f;
+    const float  inv_temp     = (tree.temperature > 0.0f) ? (1.0f / tree.temperature) : 1.0f;
     const float* row_l        = local_logits + static_cast<size_t>(u) * V_local;
 
     auto eval_transformed = [&](uint32_t v_loc, float& out_z) -> bool {
@@ -1951,6 +2052,7 @@ cudaError_t launch_gpu_sharded_penalty_grammar_gumbel_max(
     const uint64_t* d_row_philox_steps,
     const uint64_t* d_row_seq_positions,
     const float* d_row_temperatures,
+    const float* d_row_maxima,
     const float* d_row_freq_penalties,
     const float* d_row_pres_penalties,
     ShardedGumbelWinner* d_out_winners,
@@ -1961,14 +2063,15 @@ cudaError_t launch_gpu_sharded_penalty_grammar_gumbel_max(
     int32_t eos_token_id,
     cudaStream_t stream)
 {
-    if (M == 0u || V_local == 0u) return cudaSuccess;
+    if (!M || !V_local || !d_local_logits || !d_row_philox_seeds || !d_row_philox_steps ||
+        !d_row_seq_positions || !d_row_maxima || !d_out_winners) return cudaErrorInvalidValue;
     S16_LAUNCH_KERNEL(
         s16_gpu_sharded_penalty_grammar_gumbel_max_kernel, M, 256u, 0u, stream,
         d_local_logits, d_slot_gen_counts_loc, d_row_slot_ids,
         d_row_ancestor_tokens, d_row_ancestor_lens,
         d_grammar_allowed_bits, d_row_grammar_armed, d_row_grammar_any_glob,
         d_row_philox_seeds, d_row_philox_steps, d_row_seq_positions,
-        d_row_temperatures, d_row_freq_penalties, d_row_pres_penalties,
+        d_row_temperatures, d_row_maxima, d_row_freq_penalties, d_row_pres_penalties,
         d_out_winners, M, V_local, vocab_offset, grammar_words_per_row, eos_token_id);
     return cudaGetLastError();
 }
@@ -1976,14 +2079,15 @@ cudaError_t launch_gpu_sharded_penalty_grammar_gumbel_max(
 cudaError_t launch_gpu_sharded_nucleus_radix(
     float* d_scores, const float* d_max, float temperature, const NucleusRadixRow* d_state,
     NucleusRadixBins* d_local, uint32_t rows, uint32_t vocab_local, uint32_t vocab_offset,
-    uint32_t id_bits, uint32_t shift, bool mass, cudaStream_t stream)
+    uint32_t id_bits, uint32_t shift, bool mass, cudaStream_t stream,
+    const NucleusSampling* d_params)
 {
     if (!rows || !vocab_local || !d_scores || !d_state || !(temperature > 0.0f) ||
         id_bits > 31u || shift + kNucleusDigitBits >= 64u) return cudaErrorInvalidValue;
     S16_LAUNCH_KERNEL(
         s16_gpu_sharded_nucleus_radix_kernel, rows, 256u, 0u, stream,
         d_scores, d_max, temperature, d_state, d_local,
-        vocab_local, vocab_offset, id_bits, shift, mass);
+        vocab_local, vocab_offset, id_bits, shift, mass, d_params);
     return cudaGetLastError();
 }
 
@@ -2017,7 +2121,9 @@ cudaError_t launch_gpu_sharded_nucleus_tree_verify(
     uint32_t phase,
     cudaStream_t stream)
 {
-    if (d_tree_cmd == nullptr || num_nodes == 0u) return cudaSuccess;
+    if (!d_tree_cmd || !num_nodes || num_nodes > kMaxWireTreeNodes || phase > 1u ||
+        (!phase && (!d_local_logits || !V_local)) || (phase && !d_out_outcome_32b))
+        return cudaErrorInvalidValue;
     const uint32_t grid_ctas = (phase == 1u) ? 1u : num_nodes;
     const uint32_t block_ths = (phase == 1u) ? 32u : 256u;
     S16_LAUNCH_KERNEL(

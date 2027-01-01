@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <queue>
 
 #include "s16_cpu_ref.hpp"
 #include "s16_rdma.hpp"
@@ -127,8 +126,9 @@ inline void update_top2(Top2Pair& t, int32_t id, float val) noexcept {
 
 uint32_t PromptLookup4Gram::propose_suffix(
     const int32_t* context, size_t len, uint32_t max_draft,
-    int32_t* tokens, float* confidence) const noexcept
+    int32_t* tokens, float* confidence, bool* strong_exact) const noexcept
 {
+    if (strong_exact) *strong_exact = false;
     if (!context || !tokens || !confidence || !max_draft || len < 3u) return 0u;
     const int32_t* tail = context + len;
     size_t best = 0u, score = 0u;
@@ -164,6 +164,7 @@ uint32_t PromptLookup4Gram::propose_suffix(
     if (!best) return 0u;
     const bool edited = replace >= 0;
     const bool strong = !edited && score >= 6u;
+    if (strong_exact) *strong_exact = strong;
     float conf = edited ? 0.82f : (score >= 12u ? 0.97f : (strong ? 0.94f : 0.76f));
     const size_t n = std::min<size_t>({max_draft, history_.size() - best, strong ? 31u : 8u});
     for (size_t i = 0; i < n; ++i) {
@@ -476,7 +477,8 @@ void DSparkTreePlanner::run_dspark_sharded_rollout(
     int32_t anchor_pos,
     const bf16_t* tap_prefixes_5xH,
     uint32_t max_depth,
-    std::vector<DraftCandidateBranch>& out_branches)
+    std::vector<DraftCandidateBranch>& out_branches,
+    uint32_t proposal_offset, const WireDsparkDraft* sampling)
 {
     out_branches.clear();
     if (!cfg.has_dspark || max_depth == 0u || !tap_prefixes_5xH || !embed_vocab_shard ||
@@ -637,15 +639,15 @@ void DSparkTreePlanner::run_dspark_sharded_rollout(
     }
 
     // Share the GPU rollout plan. Pack all active transitions at a depth
-    // into one W1 reduction, one top-2 gather and one softmax reduction.
-    static_assert(sizeof(Top2Pair) == 16);
+    // into one W1 reduction and one top-2 gather with softmax statistics.
+    const WireDsparkDraft draft = sampling ? *sampling :
+        WireDsparkDraft{0u, anchor_pos, anchor_token_id, B, proposal_offset};
     const bool distributed = fabric && W > 1u;
     const uint32_t ranks = distributed ? W : 1u;
     const uint32_t capacity = std::min(B, kDsparkMaxTransitionsPerSlot);
     std::vector<float> local_w1(capacity * MR), w1(capacity * MR);
     std::vector<float> logits(static_cast<size_t>(capacity) * V_loc);
-    std::vector<Top2Pair> local_top(capacity), all_top(capacity * ranks);
-    std::vector<float> local_sum(capacity), total_sum(capacity);
+    std::vector<DsparkInlineTop2Pkt> local_top(capacity), all_top(capacity * ranks);
     auto evaluate = [&](const DsparkTransition* active, uint32_t n, DsparkCandidates* scores) {
         if (n > capacity) return false;
         std::fill_n(local_w1.data(), n * MR, 0.0f);
@@ -663,50 +665,89 @@ void DSparkTreePlanner::run_dspark_sharded_rollout(
             const float* base = base_logits.data() + static_cast<size_t>(active[t].row) * V_loc;
             float* row = logits.data() + static_cast<size_t>(t) * V_loc;
             matvec_bf16_f32(shard.markov_w2_vocab.data(), mvec, row, V_loc, MR);
-            local_top[t] = Top2Pair{};
+            float mx = -INFINITY;
             for (uint32_t v = 0; v < V_loc; ++v) {
                 row[v] += base[v];
-                update_top2(local_top[t], static_cast<int32_t>(V_off + v), row[v]);
+                mx = std::max(mx, row[v]);
+            }
+            Top2Pair best{};
+            const auto pos = static_cast<uint64_t>(anchor_pos) + active[t].row;
+            double sum = 0.0;
+            for (uint32_t v = 0; v < V_loc; ++v) {
+                const float scored = dspark_rank_logit(draft, pos, V_off + v, row[v], mx);
+                update_top2(best, static_cast<int32_t>(V_off + v), scored);
+                sum += std::exp(static_cast<double>(row[v] - mx));
             }
 
             const float* h = h_block.data() + static_cast<size_t>(active[t].row) * H;
             float logit = shard.conf_proj_bias.to_float();
             for (uint32_t i = 0; i < H; ++i) logit += h[i] * shard.conf_proj_weight[i].to_float();
             for (uint32_t m = 0; m < MR; ++m) logit += mvec[m] * shard.conf_proj_weight[H + m].to_float();
-            scores[t].confidence = 1.0f / (1.0f + std::exp(-logit));
+            local_top[t] = {best.id0, best.id1, best.val0, best.val1,
+                std::isfinite(best.val0) ? row[best.id0 - V_off] : -INFINITY,
+                std::isfinite(best.val1) ? row[best.id1 - V_off] : -INFINITY,
+                mx, static_cast<float>(sum), 1.0f / (1.0f + std::exp(-logit))};
         }
         if (distributed && !fabric->pair_ag16(
-                inout_rdma_seq++, local_top.data(), n * sizeof(Top2Pair), all_top.data()))
+                inout_rdma_seq++, local_top.data(), n * sizeof(DsparkInlineTop2Pkt), all_top.data()))
             return false;
-
-        for (uint32_t t = 0; t < n; ++t) {
-            Top2Pair best{};
-            for (uint32_t r = 0; r < ranks; ++r) {
-                const auto& pair = distributed ? all_top[r * n + t] : local_top[t];
-                update_top2(best, pair.id0, pair.val0);
-                update_top2(best, pair.id1, pair.val1);
-            }
-            scores[t].first = best.id0;
-            scores[t].second = best.id1;
-            scores[t].p1 = std::exp(best.val1 - best.val0);
-            const float* row = logits.data() + static_cast<size_t>(t) * V_loc;
-            double sum = 0.0;
-            for (uint32_t v = 0; v < V_loc; ++v) sum += std::exp(static_cast<double>(row[v] - best.val0));
-            local_sum[t] = static_cast<float>(sum);
-        }
-        if (distributed && !fabric->ar16_f32(inout_rdma_seq++, local_sum.data(), total_sum.data(), n))
-            return false;
-        for (uint32_t t = 0; t < n; ++t) {
-            const float z = std::max(1.0f, distributed ? total_sum[t] : local_sum[t]);
-            scores[t].p0 = 1.0f / z;
-            scores[t].p1 /= z;
-        }
+        const auto* packets = distributed ? all_top.data() : local_top.data();
+        for (uint32_t t = 0; t < n; ++t)
+            if (!dspark_merge_markov(packets, n, t, ranks, scores[t])) return false;
         return true;
     };
-    const WireDsparkDraft draft{0u, anchor_pos, anchor_token_id, B};
     if (!dspark_batch_rollout(&draft, 1u, &out_branches, evaluate, true, cfg.vocab_size)) {
         out_branches.clear();
     }
+}
+
+bool plan_dspark_continuation(const WireDsparkDraft& first, const DraftCandidateBranch& primary,
+                              uint32_t tree_cap, WireDsparkDraft& next, uint32_t active_slots,
+                              uint32_t max_blocks, const TreeCostV2& cost, float draft_ms) noexcept {
+    constexpr uint32_t B = S16_DSPARK_BLOCK_SIZE;
+    const uint32_t depth = primary.chained ? 2u * B : B;
+    if (active_slots != 1u || max_blocks <= depth / B || tree_cap < 1u + depth + B ||
+        first.proposal_offset || first.depth != B || first.anchor_pos < 0 ||
+        static_cast<uint32_t>(first.anchor_pos) > INT32_MAX - depth - B ||
+        primary.source != DraftCandidateBranch::Source::kDSpark || primary.tokens.size() < depth ||
+        primary.lexical_start_idx < depth || primary.tokens.size() >= depth + 6u ||
+        primary.probs.size() != primary.tokens.size() ||
+        primary.confidences.size() != primary.tokens.size()) return false;
+
+    const float q_last = primary.probs[depth - 1u];
+    const float conf_last = primary.confidences[depth - 1u];
+    if (q_last < 0.45f || conf_last < 0.50f) return false;
+
+    // Forecast the next seven conditional survivals from the latest
+    // complete block. Credit them only after reaching its final token.
+    const auto mode = dspark_conf_mode();
+    double survival = 1.0, expected = 1.0, conditional = 1.0, next_yield = 0.0;
+    for (uint32_t d = 0u; d < depth; ++d) {
+        const float q = primary.probs[d], conf = primary.confidences[d];
+        if (!(q >= 0.0f && q <= 1.0f && conf >= 0.0f && conf <= 1.0f) || primary.tokens[d] < 0)
+            return false;
+        const float step = dspark_primary_step(q, conf, d ? primary.confidences[d - 1u] : 1.0f, !d, mode);
+        survival *= step;
+        expected += survival;
+        if (d >= depth - B) {
+            conditional *= step;
+            next_yield += conditional;
+        }
+    }
+    if (survival < 0.25) return false;
+    // Compare the marginal yield to the current rate. Charge a full
+    // rollout even when the added verification rows are cheap. Ties stop.
+    const double current_ms = cost.predicted_step_ms(1u + depth);
+    const double extra_ms = cost.predicted_step_ms(1u + depth + B) - current_ms
+                          + cost.predicted_continuation_ms();
+    if (!(survival * next_yield * (current_ms + std::max(0.0f, draft_ms)) > expected * extra_ms))
+        return false;
+
+    next = first;
+    next.anchor_pos += static_cast<int32_t>(depth);
+    next.anchor_token = primary.tokens[depth - 1u];
+    next.proposal_offset = depth;
+    return true;
 }
 
 WireTreeCmd DSparkTreePlanner::assemble_speculative_tree(
@@ -722,7 +763,8 @@ WireTreeCmd DSparkTreePlanner::assemble_speculative_tree(
     uint64_t philox_step,
     bool grammar_armed,
     const TreeCostV2& cost_model,
-    const std::vector<DraftCandidateBranch>& candidates)
+    const std::vector<DraftCandidateBranch>& candidates,
+    float* node_survival, float draft_ms)
 {
     WireTreeCmd cmd{};
     cmd.slot          = slot;
@@ -743,254 +785,150 @@ WireTreeCmd DSparkTreePlanner::assemble_speculative_tree(
     cmd.nodes[0].draft_prob = 1.0f;
     cmd.nodes[0].confidence = 1.0f;
 
+    if (node_survival) node_survival[0] = 1.0f;
     if (max_tree_nodes <= 1u || candidates.empty()) {
         return cmd;
     }
 
     using Source = DraftCandidateBranch::Source;
-    const auto is_lexical = [](const DraftCandidateBranch& br) {
-        if (br.source != Source::kUnspecified) return br.source != Source::kDSpark;
-        // Preserve the convention for callers supplying prebuilt, untagged branches.
-        return !br.confidences.empty() && br.probs == br.confidences &&
-               br.confidences.front() >= sam_initial_confidence(2u);
-    };
-    const auto& b0 = candidates.front();
-    const bool single = active_slots == 1u;
-    const bool has_dspark = !is_lexical(b0);
-    const bool tagged_dspark = b0.source == Source::kDSpark;
-    const bool adaptive = single && tagged_dspark;
+    const bool shared_budget = active_slots > 1u && node_survival;
     const uint32_t cap = std::min(max_tree_nodes, kMaxWireTreeNodes);
-    const size_t neural_depth = (b0.chained ? 2u : 1u) * S16_DSPARK_BLOCK_SIZE;
+    const auto mode = dspark_conf_mode();
 
-    const auto confidence_at = [](const DraftCandidateBranch& br, size_t d) {
-        return d < br.confidences.size() ? std::clamp(br.confidences[d], 0.05f, 1.0f) : 0.75f;
+    // Index zero doubles as the root and the end of each child list.
+    // Keep trie indices separate from wire indices until the winning width
+    // is known. In particular, branches beyond the cap still compete for mass.
+    struct Node {
+        WireTreeNode wire;
+        uint32_t parent, child = 0u, sibling = 0u;
+        double probability; // conditional on insertion, absolute after normalization
+        uint32_t next = 0u;
+        int16_t wire_index = 0;
+        float reported = 1.0f;
     };
-    const auto prev_confidence = [](const DraftCandidateBranch& br, size_t d) {
-        return d && d - 1u < br.confidences.size()
-            ? std::clamp(br.confidences[d - 1u], 0.12f, 1.0f) : 1.0f;
-    };
-    // The head predicts cumulative acceptance. Use the same conditional
-    // contribution for primary reservation and for every shared prefix.
-    const auto primary_step_survival = [&](const DraftCandidateBranch& br, size_t d, float q, float conf) {
-        const float cond_conf = d ? std::clamp(conf / prev_confidence(br, d), 0.10f, 0.98f) : conf;
-        return std::clamp(0.45f * q + 0.55f * cond_conf, 0.02f, 0.99f);
-    };
+    std::vector<Node> trie;
+    size_t capacity = 1u;
+    for (const auto& br : candidates) capacity += std::min<size_t>(br.tokens.size(), cap - 1u);
+    trie.reserve(capacity);
+    trie.push_back({cmd.nodes[0], 0u, 0u, 0u, 1.0});
+    for (const auto& br : candidates) {
+        const bool copy = br.source == Source::kSam || br.source == Source::kPromptLookup ||
+                          br.source == Source::kStructuralSam;
+        const size_t lexical = copy ? 0u : br.lexical_start_idx;
+        const bool strong = br.source != Source::kStructuralSam && lexical < br.confidences.size() &&
+                            br.confidences[lexical] >= 0.74f;
+        uint32_t parent = 0u;
+        for (size_t d = 0u; d < br.tokens.size() && d + 1u < cap; ++d) {
+            const int32_t token = br.tokens[d];
+            const float q = d < br.probs.size() ? br.probs[d] : 0.75f;
+            const float conf = d < br.confidences.size() ? br.confidences[d] : 0.75f;
+            if (token < 0 || !(q >= 0.0f && q <= 1.0f && conf >= 0.0f && conf <= 1.0f)) break;
 
-    // Reserve the primary DSpark prefix without inflating the survival of its forks.
-    size_t reserved_depth = 0u;
-    if (has_dspark) {
-        const size_t limit = std::min<size_t>({cap - 1u, b0.tokens.size(), b0.probs.size()});
-        const size_t block = std::min(neural_depth, limit);
-        if (adaptive) {
-            float b0_surv = 1.0f;
-            for (size_t d = 0u; d < block; ++d) {
-                // Only a fully reserved first block reaches this boundary.
-                // Price the continuation conditional on reaching its anchor.
-                // The heap still compares forks by absolute path survival.
-                if (b0.chained && d == S16_DSPARK_BLOCK_SIZE) b0_surv = 1.0f;
-                const float q = std::clamp(b0.probs[d], 0.01f, 1.0f);
-                b0_surv *= primary_step_survival(b0, d, q, confidence_at(b0, d));
-                if (!(d < 3u ? q >= 0.05f : q >= 0.18f && b0_surv >= 0.24f)) break;
-                ++reserved_depth;
-            }
-        } else if (tagged_dspark) {
-            const size_t prefix = active_slots >= 16u ? 2u : (active_slots >= 8u ? 3u : 4u);
-            while (reserved_depth < std::min(prefix, block) && b0.probs[reserved_depth] >= 0.25f)
-                ++reserved_depth;
-        } else {
-            while (reserved_depth < block && b0.probs[reserved_depth] >= 0.03f) ++reserved_depth;
-        }
-        if (reserved_depth == neural_depth) {
-            const size_t extended_limit = std::min<size_t>(cap - (adaptive ? 1u : 2u), limit);
-            while (reserved_depth < extended_limit && b0.probs[reserved_depth] >= 0.55f) ++reserved_depth;
-        }
-    }
-
-    // Reserve the strongest literal continuation even for a single
-    // stream. Shared DSpark edges only consume their wire row once.
-    size_t repeat_branch = candidates.size(), repeat_depth = 0u;
-    for (size_t i = 0u; i < candidates.size(); ++i) {
-        const auto& b = candidates[i];
-        if (!is_lexical(b) || b.source == Source::kStructuralSam ||
-            b.confidences.empty() || b.confidences.front() < 0.93f) continue;
-        const size_t limit = std::min<size_t>({cap - 1u, b.tokens.size(),
-                                               b.probs.size(), b.confidences.size()});
-        size_t depth = 0u;
-        while (depth < limit && b.probs[depth] >= 0.28f && b.confidences[depth] >= 0.30f) ++depth;
-        size_t shared = 0u;
-        while (shared < std::min(depth, reserved_depth) && b.tokens[shared] == b0.tokens[shared]) ++shared;
-        const size_t usable = std::min<size_t>(cap - 1u - reserved_depth + shared, depth);
-        if (depth >= 5u && usable > repeat_depth) {
-            repeat_branch = i;
-            repeat_depth = usable;
-        }
-    }
-
-    struct PendingEdge {
-        float    survival;
-        bool     reserved;
-        uint16_t parent_node_idx;
-        uint16_t depth;
-        int32_t  token_id;
-        float    draft_prob;
-        float    confidence;
-        size_t   branch_idx;
-        size_t   step_idx;
-
-        bool operator<(const PendingEdge& o) const noexcept {
-            if (reserved != o.reserved) return !reserved;
-            if (survival != o.survival) return survival < o.survival; /* max-heap */
-            if (depth != o.depth) return depth > o.depth;             /* shallower first */
-            return token_id > o.token_id;                             /* deterministic tie-break */
-        }
-    };
-
-    std::priority_queue<PendingEdge> pq, fallback;
-    auto push_step = [&](size_t b_idx, size_t s_idx, uint16_t parent_node, float parent_surv) {
-        const auto& br = candidates[b_idx];
-        if (s_idx >= br.tokens.size()) return;
-        const float q    = (s_idx < br.probs.size()) ? std::clamp(br.probs[s_idx], 0.01f, 1.0f) : 0.75f;
-        const float conf = confidence_at(br, s_idx);
-        if (!std::isfinite(q) || !std::isfinite(conf)) return;
-        float step_surv;
-        if (is_lexical(br)) {
-            step_surv = std::clamp(conf, 0.02f, 0.99f);
-            const bool strong = br.source != Source::kStructuralSam && !br.confidences.empty() &&
-                                br.confidences.front() >= 0.74f;
-            if (single && strong && s_idx && s_idx < br.confidences.size()) {
-                // Once a literal copy has started its tokens are correlated.
-                // Charge the decay once per step, bounded by initial confidence.
-                const float decay = conf / std::max(0.05f, br.confidences[s_idx - 1u]);
-                step_surv = std::min(br.confidences.front(), decay);
-            }
-        } else {
-            const bool primary_parent = b_idx == 0u ||
-                (s_idx < b0.tokens.size() &&
-                 std::equal(br.tokens.begin(), br.tokens.begin() + s_idx, b0.tokens.begin()));
-            if (primary_parent && br.tokens[s_idx] == b0.tokens[s_idx]) {
-                step_surv = primary_step_survival(br, s_idx, q, conf);
-            } else if (primary_parent && q <= 0.50f) {
-                // Only the first differing token is a runner-up. Rank it by
-                // its share of top-2 mass, limiting the lift on diffuse rows.
-                // Its parent already accounts for the full greedy prefix.
-                if (single && s_idx < b0.probs.size()) {
-                    step_surv = q / std::clamp(b0.probs[s_idx] + q, 0.67f, 1.0f);
-                } else {
-                    step_surv = q * (0.80f + 0.20f * conf);
-                }
+            float step;
+            if (d >= lexical) {
+                // Only compare adjacent copy scores within the same literal run.
+                step = strong && d > lexical && d < br.confidences.size()
+                     ? std::min(0.99f, conf / std::max(0.05f, br.confidences[d - 1u]))
+                     : std::clamp(conf, 0.02f, 0.99f);
+            } else if (d == br.runner_up_idx) {
+                // The head at this fork describes the primary token. The
+                // runner-up has its own softmax mass, then fresh head scores.
+                step = q;
             } else {
-                const float cond_conf = std::clamp(conf / prev_confidence(br, s_idx), 0.10f, 0.95f);
-                step_surv = std::clamp(0.50f * q + 0.50f * cond_conf, 0.02f, 0.99f);
+                const float prev = d && d <= br.confidences.size() ? br.confidences[d - 1u] : 1.0f;
+                step = dspark_primary_step(q, conf, prev, !d, mode);
             }
+
+            uint32_t u = trie[parent].child;
+            while (u && trie[u].wire.token_id != token) u = trie[u].sibling;
+            if (!u) {
+                u = static_cast<uint32_t>(trie.size());
+                trie.push_back({{token, -1, static_cast<uint16_t>(d + 1u), q, conf},
+                                parent, 0u, trie[parent].child, step});
+                trie[parent].child = u;
+            } else if (step > trie[u].probability ||
+                       (step == trie[u].probability && q > trie[u].wire.draft_prob)) {
+                // A duplicate edge is one event. Keep the strongest estimate
+                // and propagate it to ALL descendants of the merged prefix.
+                trie[u].probability = step;
+                trie[u].wire.draft_prob = q;
+                trie[u].wire.confidence = conf;
+            }
+            parent = u;
         }
-        PendingEdge e{};
-        e.survival        = parent_surv * step_surv;
-        e.reserved        = (b_idx == 0u && s_idx < reserved_depth) ||
-                            (b_idx == repeat_branch && s_idx < repeat_depth);
-        e.parent_node_idx = parent_node;
-        e.depth           = static_cast<uint16_t>(cmd.nodes[parent_node].depth + 1u);
-        e.token_id        = br.tokens[s_idx];
-        e.draft_prob      = q;
-        e.confidence      = conf;
-        e.branch_idx      = b_idx;
-        e.step_idx        = s_idx;
-        pq.push(e);
+    }
+
+    // Parents precede children. Normalize modeled acceptance and wire q
+    // independently over the complete set of distinct siblings, before pruning.
+    // Round down at the FP32 interface so rounding cannot create extra mass.
+    const auto bounded_float = [](double p) {
+        const float x = static_cast<float>(p);
+        return x > p ? std::nextafter(x, 0.0f) : x;
     };
-
-    for (size_t b = 0u; b < candidates.size(); ++b) {
-        push_step(b, 0u, 0u, 1.0f);
-    }
-
-    bool filling = false;
-    uint32_t goal = cap;
-    while (cmd.num_nodes < goal) {
-        if (pq.empty()) {
-            if (filling || fallback.empty() || cmd.num_nodes <= 1u) break;
-            // Freeze the next pre-warmed width before reconsidering rejected
-            // edges. Their children still go through the same prefix merge.
-            const uint32_t bucket = std::max(4u, (cmd.num_nodes + 1u) & ~1u);
-            goal = std::min(bucket, cap);
-            if (cmd.num_nodes >= goal) break;
-            pq.swap(fallback);
-            filling = true;
+    for (auto& parent : trie) {
+        double mass = 0.0, sum_q = 0.0;
+        for (uint32_t u = parent.child; u; u = trie[u].sibling) {
+            mass += trie[u].probability;
+            sum_q += trie[u].wire.draft_prob;
         }
-        const PendingEdge top = pq.top();
-        pq.pop();
-
-        /* Check if an identical child (parent_node_idx, token_id) was already admitted */
-        int32_t existing_idx = -1;
-        bool has_sibling = false;
-        for (uint16_t i = 1u; i < cmd.num_nodes; ++i) {
-            if (cmd.nodes[i].parent_idx != static_cast<int16_t>(top.parent_node_idx)) continue;
-            if (cmd.nodes[i].token_id == top.token_id) {
-                existing_idx = static_cast<int32_t>(i);
-                break;
-            }
-            has_sibling = true;
-        }
-        if (existing_idx >= 0) {
-            // Share the wire node but retain each proposal's own path estimate.
-            push_step(top.branch_idx, top.step_idx + 1u,
-                      static_cast<uint16_t>(existing_idx), top.survival);
-            continue;
-        }
-
-        // Charge the runner-up probability only at divergence. Once a fork
-        // has its own path, its cumulative survival prices each continuation.
-        if (!top.reserved) {
-            // A leaf copy beyond the reserved prefix can fill an unused
-            // bucket row, but must never displace a qualifying fork.
-            const bool leaf_copy = has_dspark && top.branch_idx == 0u && top.step_idx >= neural_depth;
-            if (filling) {
-                if (top.draft_prob < 0.03f) continue;
-            } else if (adaptive) {
-                const float hurdle = is_lexical(candidates[top.branch_idx])
-                    ? (has_sibling ? 0.20f : 0.22f)
-                    : cost_model.admission_survival_hurdle(cmd.num_nodes, active_slots);
-                const bool admit = (!has_sibling || top.draft_prob >= 0.14f) && top.survival >= hurdle;
-                if (!admit || leaf_copy) {
-                    if (top.draft_prob >= 0.03f) fallback.push(top);
-                    continue;
-                }
-            } else if (leaf_copy) {
-                continue;
-            } else if (single) {
-                if (has_sibling ? top.draft_prob < 0.10f : top.survival < 0.08f) continue;
-            } else if (!cost_model.should_admit_candidate(top.survival, cmd.num_nodes, cap, active_slots)) {
-                continue;
-            }
-        }
-
-        const uint16_t my_idx = cmd.num_nodes++;
-        cmd.nodes[my_idx].token_id   = top.token_id;
-        cmd.nodes[my_idx].parent_idx = static_cast<int16_t>(top.parent_node_idx);
-        cmd.nodes[my_idx].depth      = top.depth;
-        cmd.nodes[my_idx].draft_prob = top.draft_prob;
-        cmd.nodes[my_idx].confidence = top.confidence;
-
-        push_step(top.branch_idx, top.step_idx + 1u, my_idx, top.survival);
-    }
-
-    /* Normalize sibling draft_prob sums <= 1.0 at multi-branch fork parents for lossless OT/BlockVerify */
-    for (uint16_t p = 0u; p < cmd.num_nodes; ++p) {
-        double sum_q = 0.0;
-        uint32_t child_cnt = 0u;
-        for (uint16_t c = p + 1u; c < cmd.num_nodes; ++c) {
-            if (cmd.nodes[c].parent_idx == static_cast<int16_t>(p)) {
-                sum_q += cmd.nodes[c].draft_prob;
-                ++child_cnt;
-            }
-        }
-        if (child_cnt > 1u && sum_q > 1.0) {
-            const float inv = static_cast<float>(0.9999 / sum_q);
-            for (uint16_t c = p + 1u; c < cmd.num_nodes; ++c) {
-                if (cmd.nodes[c].parent_idx == static_cast<int16_t>(p)) {
-                    cmd.nodes[c].draft_prob *= inv;
-                }
-            }
+        const double scale = 1.0 / std::max(1.0, mass);
+        for (uint32_t u = parent.child; u; u = trie[u].sibling) {
+            auto& node = trie[u];
+            const double step = node.probability * scale;
+            node.probability = parent.probability * step;
+            if (node_survival) node.reported = bounded_float(parent.reported * step);
+            if (sum_q > 1.0) node.wire.draft_prob = bounded_float(node.wire.draft_prob / sum_q);
         }
     }
 
+    // Exact tree DP. F_u(k) is the best gain for k nodes rooted at u.
+    // F_u(1) = P(u). Since P(child) <= P(u), the remaining marginal gains
+    // are the sorted merge of the children's non-increasing gain lists.
+    // Thus every prefix realizes F_u(k), without a quadratic knapsack table.
+    // Merge bottom-up in place, using next to retain the maximizing nodes.
+    const auto better = [&](uint32_t a, uint32_t b) {
+        const auto& x = trie[a];
+        const auto& y = trie[b];
+        if (x.probability != y.probability) return x.probability > y.probability;
+        if (x.wire.depth != y.wire.depth) return x.wire.depth < y.wire.depth;
+        if (x.wire.token_id != y.wire.token_id) return x.wire.token_id < y.wire.token_id;
+        return a < b;
+    };
+    for (uint32_t u = static_cast<uint32_t>(trie.size()) - 1u; u; --u) {
+        auto* tail = &trie[trie[u].parent].next;
+        uint32_t a = *tail, b = u;
+        for (uint32_t k = 1u; k < cap && a && b; ++k) {
+            auto& winner = better(a, b) ? a : b;
+            *tail = winner;
+            tail = &trie[winner].next;
+            winner = *tail;
+        }
+        *tail = a && b ? 0u : (a ? a : b); // both nonempty only at the cap
+    }
+
+    uint32_t keep = cap;
+    if (!shared_budget) {
+        const double draft = std::max(0.0f, draft_ms);
+        double expected = 1.0;
+        double best = expected / (cost_model.predicted_step_ms(1u) + draft);
+        keep = 1u;
+        uint32_t size = 1u;
+        for (uint32_t u = trie[0].next; u && size < cap; u = trie[u].next) {
+            expected += trie[u].probability;
+            const double rate = expected / (cost_model.predicted_step_ms(++size) + draft);
+            if (rate > best) {
+                best = rate;
+                keep = size;
+            }
+        }
+    }
+    for (uint32_t u = trie[0].next; u && cmd.num_nodes < keep; u = trie[u].next) {
+        auto& node = trie[u];
+        node.wire_index = static_cast<int16_t>(cmd.num_nodes);
+        node.wire.parent_idx = trie[node.parent].wire_index;
+        if (node_survival) node_survival[cmd.num_nodes] = node.reported;
+        cmd.nodes[cmd.num_nodes++] = node.wire;
+    }
     return cmd;
 }
 

@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -23,8 +24,10 @@
 #endif
 
 #include "s16_cpu_ref.hpp"
+#include "s16_direct.hpp"
 #include "s16_fast.h"
 #include "s16_gpu_engine.cuh"
+#include "s16_gpu_startup.hpp"
 #include "s16_pack_loader.hpp"
 
 namespace s16::gpu_engine {
@@ -51,7 +54,7 @@ std::unordered_map<const s16_engine_s*, EngineGpuBinding>& gpu_binding_map() noe
 } // namespace
 
 void register_gpu_backend_vtable(const GpuBackendVtable* vtable) noexcept {
-    if (vtable && vtable->abi_magic == 0x53313647u) {
+    if (vtable && vtable->abi_magic == GpuBackendVtable::kAbiMagic) {
         g_gpu_vtable.store(vtable, std::memory_order_release);
     }
 }
@@ -67,7 +70,7 @@ const GpuBackendVtable* query_gpu_backend_vtable() noexcept {
         std::memcpy(&fn, &sym, sizeof(fn));
         if (fn) {
             vt = fn();
-            if (vt && vt->abi_magic == 0x53313647u) {
+            if (vt && vt->abi_magic == GpuBackendVtable::kAbiMagic) {
                 g_gpu_vtable.store(vt, std::memory_order_release);
                 return vt;
             }
@@ -111,11 +114,11 @@ void unbind_engine_gpu_runner(const s16_engine_s* eng) noexcept {
     gpu_binding_map().erase(eng);
 }
 
-uint64_t query_host_mem_available_bytes_c() noexcept {
+uint64_t query_host_mem_available_bytes_c(uint64_t* sample_ms) noexcept {
 #if defined(__linux__)
     static std::mutex              s_mu;
     static uint64_t                s_last_tick_ms = 0ULL;
-    static uint64_t                s_cached_bytes = (64ULL << 30);
+    static uint64_t                s_cached_bytes = 0u;
 
     const uint64_t now_ms = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -124,8 +127,10 @@ uint64_t query_host_mem_available_bytes_c() noexcept {
     {
         std::lock_guard<std::mutex> lk(s_mu);
         if (s_last_tick_ms != 0ULL && (now_ms - s_last_tick_ms) < 100ULL) {
+            if (sample_ms) *sample_ms = s_last_tick_ms;
             return s_cached_bytes;
         }
+        if (sample_ms) *sample_ms = now_ms;
         FILE* fp = std::fopen("/proc/meminfo", "r");
         if (fp) {
             char line[256]{};
@@ -141,19 +146,22 @@ uint64_t query_host_mem_available_bytes_c() noexcept {
             std::fclose(fp);
         }
         s_last_tick_ms = now_ms;
-        return s_cached_bytes;
+        s_cached_bytes = 0u;
+        return 0u;
     }
 #else
+    if (sample_ms) *sample_ms = 1;
     return (64ULL << 30);
 #endif
 }
 
-void poll_local_thermal_sensors_c(float& out_vrm_acpitz_c, float& out_gpu_temp_c) noexcept {
+bool poll_local_thermal_sensors_c(float& out_vrm_acpitz_c, float& out_gpu_temp_c) noexcept {
 #if defined(__linux__)
     static std::mutex s_mu;
     static uint64_t   s_last_ms = 0ULL;
     static float      s_vrm_c   = 55.0f;
     static float      s_gpu_c   = 52.0f;
+    static bool       s_valid   = false;
 
     const uint64_t now_ms = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -163,7 +171,7 @@ void poll_local_thermal_sensors_c(float& out_vrm_acpitz_c, float& out_gpu_temp_c
     if (s_last_ms != 0ULL && (now_ms - s_last_ms) < 100ULL) {
         out_vrm_acpitz_c = s_vrm_c;
         out_gpu_temp_c   = s_gpu_c;
-        return;
+        return s_valid;
     }
 
     static const bool s_is_founders_240w = []() noexcept {
@@ -242,11 +250,15 @@ void poll_local_thermal_sensors_c(float& out_vrm_acpitz_c, float& out_gpu_temp_c
     else if (max_any > 0.0f) s_gpu_c = max_any;
 
     s_last_ms        = now_ms;
+    // Fallback values remain available for pacing, but cannot qualify a run.
+    s_valid = best_board_vrm > 0.0f && best_gpu > 0.0f;
     out_vrm_acpitz_c = s_vrm_c;
     out_gpu_temp_c   = s_gpu_c;
+    return s_valid;
 #else
     out_vrm_acpitz_c = 55.0f;
     out_gpu_temp_c   = 52.0f;
+    return false;
 #endif
 }
 
@@ -348,10 +360,8 @@ s16_status_t init_single_rank_instance(
     }
 
     eng->is_worker = ((eng->init_cfg.init_flags & S16_INIT_FLAG_WORKER) != 0u) || (eng->init_cfg.rank > 0u);
-    eng->record_probes =
-        ((cfg->init_flags & (S16_INIT_FLAG_CPU_BACKEND | S16_INIT_FLAG_MICRO_16RANK |
-                             S16_INIT_FLAG_MINI_GOLDEN)) != 0u) ||
-        (std::getenv("S16_ENABLE_PARITY_PROBES") != nullptr);
+    eng->record_probes = s16::gpu_engine::parity_probes_enabled(
+        cfg->init_flags, std::getenv("S16_ENABLE_PARITY_PROBES"));
 
     if (!eng->is_worker) {
         std::string tok_hint;
@@ -376,12 +386,17 @@ s16_status_t init_single_rank_instance(
             ? s16::gpu_engine::query_gpu_backend_vtable()
             : nullptr;
 
+    if (gpu_vt && cfg->world_size == 16u) {
+        eng->init_cfg.uma_free_floor_bytes = std::max<uint64_t>(
+            eng->init_cfg.uma_free_floor_bytes, S16_GB10_UMA_SAFE_FLOOR_BYTES);
+    }
+
     // Bind and authenticate the source layout first. The GPU runner converts
     // the expert planes only after rank agreement and fabric initialization.
     const bool reshard = (eng->init_cfg.init_flags & S16_INIT_FLAG_REQUIRE_EP16) &&
                          eng->init_cfg.ep_size != 16u;
     if (reshard && (!gpu_vt || !gpu_vt->create_runner_and_load_weights ||
-                    !gpu_vt->bind_fabric_and_alloc_state || eng->record_probes ||
+                    !gpu_vt->bind_fabric_and_alloc_state ||
                     eng->init_cfg.ep_size != 8u || eng->init_cfg.moe_tp_size != 2u)) {
         return S16_ERR_INVALID_ARG;
     }
@@ -389,17 +404,20 @@ s16_status_t init_single_rank_instance(
     if (gpu_vt && gpu_vt->create_runner_and_load_weights && gpu_vt->bind_fabric_and_alloc_state) {
         /* 100% Native sm_121a GPU Execution Path (0 CPU weight duplicate, 0 mmap, full 24 MiB L2!) */
         s16::gpu_engine::GpuRunnerHandle* gpu_runner = nullptr;
+        uint16_t gpu_flags = 0u;
         const s16_status_t wst = gpu_vt->create_runner_and_load_weights(
-            eng->init_cfg, eng->model_cfg, &eng->weights.pack_digest, &gpu_runner, nullptr);
+            eng->init_cfg, eng->model_cfg, &eng->weights.pack_digest, gpu_flags, &gpu_runner, nullptr);
         if (wst != S16_OK || !gpu_runner) {
-            return (wst != S16_OK) ? wst : S16_ERR_INTERNAL;
+            if (eng->init_cfg.world_size == 1u) return wst != S16_OK ? wst : S16_ERR_INTERNAL;
+            gpu_flags |= s16::kStartupFlagPackFailed;
         }
         s16::gpu_engine::bind_engine_gpu_runner(eng.get(), gpu_runner, nullptr);
 
-        const s16_status_t hs = s16::engine::cluster_init_and_handshake(eng.get(), nullptr);
-        if (hs != S16_OK) {
+        const s16_status_t hs = s16::engine::cluster_init_and_handshake(eng.get(), nullptr, gpu_flags);
+        if (hs != S16_OK || (gpu_flags & s16::kStartupFlagPackFailed) || (reshard && eng->record_probes)) {
             s16::engine::cluster_shutdown(eng.get());
-            return hs;
+            if (hs == S16_OK && reshard && eng->record_probes) return S16_ERR_INVALID_ARG;
+            return wst != S16_OK ? wst : (hs != S16_OK ? hs : S16_ERR_INTERNAL);
         }
 
         s16::gpu_engine::init_kv_kda_metadata_only_for_gpu(
@@ -409,23 +427,29 @@ s16_status_t init_single_rank_instance(
 
         const s16_status_t bst = gpu_vt->bind_fabric_and_alloc_state(
             gpu_runner, eng->topo, eng->fabric.get(), eng->coherent_slab, eng->slab_layout,
-            eng->init_cfg.prefill_chunk_tokens, nullptr);
-        if (bst != S16_OK) {
+            eng->startup_agree.flags, eng->init_cfg, nullptr);
+        // /health publishes the effective layout only after a successful bind.
+        const bool tp16 = (eng->startup_agree.flags & s16::kStartupFlagMoeEp1Tp16) != 0u;
+        const bool ep2 = (eng->startup_agree.flags & s16::kStartupFlagMoeEp2Tp8) != 0u;
+        const uint32_t expected_ep = tp16 ? 1u : 2u;
+        if (bst != S16_OK || ((tp16 || ep2) &&
+            (eng->init_cfg.ep_size != expected_ep || eng->init_cfg.moe_tp_size != 16u / expected_ep))) {
             s16::engine::cluster_shutdown(eng.get());
-            return bst;
-        }
-        if (reshard) {
-            eng->init_cfg.ep_size = 16u;
-            eng->init_cfg.moe_tp_size = 1u;
+            return bst != S16_OK ? bst : S16_ERR_STARTUP_DISAGREE;
         }
     } else {
+        uint16_t weight_flags = 0u;
         if (cfg->pack_path && cfg->pack_path[0] != '\0') {
             if (!eng->weights.load_from_s16p_file(
                     cfg->pack_path, eng->model_cfg,
                     eng->init_cfg.rank, eng->init_cfg.world_size,
                     eng->init_cfg.ep_size, eng->init_cfg.moe_tp_size,
                     nullptr, cfg->dspark_pack_path)) {
-                return S16_ERR_PACK_CORRUPT;
+                // A bad companion must veto startup on every peer, even
+                // when only one rank received the wrong local shard.
+                if (eng->init_cfg.world_size == 1u || !cfg->dspark_pack_path || !*cfg->dspark_pack_path)
+                    return S16_ERR_PACK_CORRUPT;
+                weight_flags |= s16::kStartupFlagPackFailed;
             }
         } else {
             eng->weights.init_from_seed(
@@ -435,10 +459,11 @@ s16_status_t init_single_rank_instance(
                 42ULL);
         }
 
-        const s16_status_t hs = s16::engine::cluster_init_and_handshake(eng.get(), nullptr);
-        if (hs != S16_OK) {
+        if (!eng->weights.dspark.fc_col_shard.empty()) weight_flags |= s16::kStartupFlagDsparkLoaded;
+        const s16_status_t hs = s16::engine::cluster_init_and_handshake(eng.get(), nullptr, weight_flags);
+        if (hs != S16_OK || (weight_flags & s16::kStartupFlagPackFailed)) {
             s16::engine::cluster_shutdown(eng.get());
-            return hs;
+            return weight_flags & s16::kStartupFlagPackFailed ? S16_ERR_PACK_CORRUPT : hs;
         }
 
         eng->kv_kda.init(
@@ -638,9 +663,7 @@ s16_status_t s16_engine_submit(
     uint32_t num_tokens,
     const s16_submit_opts_t* opts)
 {
-    if (!engine) return S16_ERR_INVALID_ARG;
-    std::lock_guard<std::mutex> lk(engine->api_mu);
-    return s16::engine::scheduler_submit_request(engine, token_ids, num_tokens, nullptr, 0u, opts);
+    return s16_engine_submit_multimodal(engine, token_ids, num_tokens, nullptr, 0u, opts);
 }
 
 s16_status_t s16_engine_submit_multimodal(
@@ -653,7 +676,16 @@ s16_status_t s16_engine_submit_multimodal(
 {
     if (!engine) return S16_ERR_INVALID_ARG;
     std::lock_guard<std::mutex> lk(engine->api_mu);
-    return s16::engine::scheduler_submit_request(engine, token_ids, num_tokens, images, num_images, opts);
+    if (engine->fatal_status != S16_OK) return engine->fatal_status;
+    const auto seq = engine->ctrl_seq;
+    try {
+        return s16::engine::scheduler_submit_request(engine, token_ids, num_tokens, images, num_images, opts);
+    } catch (const std::exception&) {
+        // Local staging has no published state. Once a command starts,
+        // the driver cannot know how many ranks have committed it.
+        if (engine->ctrl_seq != seq) return engine->fatal_status = S16_ERR_RDMA_FAULT;
+        return S16_ERR_INTERNAL;
+    }
 }
 
 s16_status_t s16_engine_step(
@@ -664,19 +696,34 @@ s16_status_t s16_engine_step(
 {
     if (!engine) return S16_ERR_INVALID_ARG;
     std::lock_guard<std::mutex> lk(engine->api_mu);
-    return s16::engine::scheduler_driver_step(engine, out_tokens, max_out_tokens, out_num_tokens);
+    if (out_num_tokens) *out_num_tokens = 0u;
+    if (engine->fatal_status != S16_OK) return engine->fatal_status;
+    const auto st = s16::engine::scheduler_driver_step(engine, out_tokens, max_out_tokens, out_num_tokens);
+    // Invalid caller buffers and normal worker shutdown leave the engine usable.
+    if (st != S16_OK && st != S16_ERR_INVALID_ARG && st != S16_ERR_NOT_FOUND)
+        engine->fatal_status = st;
+    return st;
 }
 
 s16_status_t s16_engine_idle_tick(s16_engine_t* engine, uint32_t budget_us) {
     if (!engine) return S16_ERR_INVALID_ARG;
     std::lock_guard<std::mutex> lk(engine->api_mu);
-    return s16::engine::scheduler_idle_tick(engine, budget_us);
+    if (engine->fatal_status != S16_OK) return engine->fatal_status;
+    engine->fatal_status = s16::engine::scheduler_idle_tick(engine, budget_us);
+    return engine->fatal_status;
 }
 
 s16_status_t s16_engine_cancel(s16_engine_t* engine, uint64_t request_id) {
     if (!engine) return S16_ERR_INVALID_ARG;
     std::lock_guard<std::mutex> lk(engine->api_mu);
-    return s16::engine::scheduler_cancel_request(engine, request_id);
+    if (engine->fatal_status != S16_OK) return engine->fatal_status;
+    try {
+        const auto status = s16::engine::scheduler_cancel_request(engine, request_id);
+        if (status == S16_ERR_RDMA_FAULT) engine->fatal_status = status;
+        return status;
+    } catch (const std::exception&) {
+        return engine->fatal_status = S16_ERR_RDMA_FAULT;
+    }
 }
 
 s16_status_t s16_engine_metrics(const s16_engine_t* engine, s16_metrics_t* out_metrics) {
@@ -684,6 +731,18 @@ s16_status_t s16_engine_metrics(const s16_engine_t* engine, s16_metrics_t* out_m
     std::lock_guard<std::mutex> lk(engine->api_mu);
     *out_metrics = engine->metrics;
     return S16_OK;
+}
+
+s16_status_t s16_engine_health(const s16_engine_t* engine, uint64_t* out_sensor_monotonic_ms) {
+    if (!engine || !out_sensor_monotonic_ms) return S16_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lk(engine->api_mu);
+    *out_sensor_monotonic_ms = engine->sensor_monotonic_ms;
+    if (engine->fatal_status != S16_OK) return engine->fatal_status;
+#ifdef S16_DIRECT
+    if (s16::gpu_engine::lookup_engine_gpu_runner(engine) && s16::direct::queue_poisoned())
+        return S16_ERR_INTERNAL;
+#endif
+    return engine->thermal_status;
 }
 
 s16_status_t s16_engine_set_pace_deadline_us(s16_engine_t* engine, uint64_t earliest_deadline_us) {

@@ -1,5 +1,71 @@
 # Direct backend qualification on 16 GB10 nodes
 
+## Wave 9B (`opt20270101`) qualification on 2027-01-01
+
+**All four default `max`-effort quality gates (`4/4`), all four matched `high`-effort quality gates (`4/4`), all `6/6` `W=1 == W=24` SHA-256 parity checks (greedy and seeded stochastic), all `4/4` 3-needle context retrieval checks (`8K` and `32K`), all `10/10` native engine/gateway/CLI tool checks, and both pre-run and post-run `16/16` Zero-CUDA `/proc/<pid>/maps` audits passed on the exact same 16 PIDs with zero restarts or forbidden library mappings.**
+
+Compared against Phase 3c (`2026-12-30`), single-stream `W=1` rose `+40%` (`15.78 -> 22.07 tok/s` E2E / `22.27` Decode), `W=24` 1,024-token greedy mean jumped `+50%` (`28.20 -> 42.28 tok/s` E2E / `43.05` Decode, peaking at `52.01 E2E / 53.17 Decode` on `deep_math_proof`), `python_codegen` reached **`58.45 tok/s` E2E** at default `max` effort and **`64.74 tok/s` E2E (`65.71` Decode)** at matched `high` effort (`1.74×` vs SGLang `37.31 tok/s`), `W=24` seeded stochastic mean jumped `+56%` (`24.22 -> 37.76 tok/s` E2E), `C=32` reached **`153.60 tok/s`** (`3.08×` SGLang's `C=8` OOM ceiling), `32K` cold prefill accelerated `+29%` (`49,619 -> 38,467 ms`, `851.9 tok/s`), and minimum host `MemAvailable` improved `+1.10 GiB` to **`10.52 – 10.57 GiB`**.
+
+### Configuration & Build Audit (`opt20270101`)
+
+- **Model checkpoints**: `Blackfrost-Research/Kimi-K3.1-Pro-DERISKED-v2@85018f0b8b8724ae033e283a58e4562b7b6e2584` (`896` routed `MXFP4` experts, `top_k = 16`, `93` layers = `69` KDA + `24` Sparse-MLA) + `Inferact/Kimi-K3.1-Pro-DSpark@50f5a10c9385fb9a225c534dda8f7a1f5ae87110` (`5` layers, `block_size = 7`, `markov_rank = 512`), read-only (`O_RDONLY`).
+- **Locked defaults**: `BACKEND=direct`, `--dense-mxfp8` (in-memory block-32 `MXFP8` non-head shared projections, lossless `BF16` target LM-head via `S16_LMHEAD_BF16=1`), online intra-island `EP=2 / MoE-TP=8` (`448` experts/island, `I_loc = 384`, `S16_MOE_EP1_TP16=0`), sharded MLA `Q-A` (`S16_MLA_QA_SHARD=1`), `SP=16` prefill (`>= 64` rows) + hybrid dual-microbatch (`S16_PREFILL_DUAL_MB=1`), DSpark taps `{75, 79, 83, 87, 91}` with conditional confidence + exact prefix-closed renewal-rate trie DP + calibrated `TreeCostV2::kCurve`, `2,200 MHz` transient GPC cap, `81.5 °C` VRM pacing, `S16_PROFILE` unset (clean production timing).
+- **Offline `sm_121a` build & zero-spill audit** (CUDA `13.0.88`, `-Xptxas=-v,--warn-on-spills,--warning-as-error`):
+  - `327` packaged `sm_121a` entries (`329` compiled device functions: `0` bytes stack frame, `0` spill stores, `0` spill loads, `0` compiler warnings).
+  - `build/libs16_fast.so`: `6,317,640` bytes (`6.02 MiB`), SHA-256 `65f33c5f6b456bf2cfc31e1e68f83126695e343fdc5e4a5aa0e103ba3e883f4d`.
+  - `build/s16-serve`: `11,628,464` bytes, SHA-256 `ba7fe5a925f020f6671462534ec2184ab3cabe5d23d169aa459be9c80828f956`.
+  - `build/test_direct`: SHA-256 `4bdc25d3bee95629e2106fff3db50aa5fe06656ee789a9c75c531fc293b3b184` (PASS); `build/test_collectives_16` (PASS); `build/test_direct_gpu_parity` (100% PASS on GB10 silicon).
+  - Cold startup to `/health` 200 across all 16 ranks (including intra-island `EP=2 / MoE-TP=8` shuffle): **`44.6 s`** (`ep_size=2, moe_tp_size=8, backend=direct`).
+  - Pre-run (`direct-maps-opt20270101-pre.json`) & post-run (`direct-maps-opt20270101-post.json`) `/proc/<pid>/maps` audit: **`16/16` PASS**, `0` forbidden CUDA/NVIDIA library mappings, single `libs16_fast.so` SHA-256 across all 16 nodes, **identical `16/16` PIDs** pre vs post.
+
+### Quality Gates (`4/4` Default `max` & `4/4` Matched `high`)
+
+| Gate or Turn | Default `max` Tokens (`reas/vis`) | Default `max` TTFT ms | Default `max` E2E (Dec) tok/s | Matched `high` Tokens | Matched `high` TTFT ms | Matched `high` E2E (Dec) tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `math_reasoning` | `2,956` (`2,470/486`, `stop`) | `483.2` | **`52.89`** (`53.41`) | `2,057` (`stop`) | `492.0` | **`52.95`** (`53.73`) |
+| `python_codegen` | `5,055` (`3,359/1,696`, `stop`) | `525.1` | **`58.45`** (`58.87`) | `2,712` (`stop`) | `524.1` | **`64.74`** (`65.71`) |
+| `chinese_qa` | `8,192` (`7,754/438`, `299` chars) | `379.0` | **`29.45`** (`29.48`) | `6,474` (`stop`) | `378.5` | **`29.72`** (`29.77`) |
+| `multi_turn_tools` Round 1 | `214` (`79/135`, 2 calls) | `659.4` | **`44.75`** (`52.91`) | `214` | `672.3` | **`44.43`** (`52.64`) |
+| `multi_turn_tools` Final Turn | `118` (`24/94`, `781/826` cached) | **`264.8`** | **`41.80`** (`45.73`) | `171` (`776/821` cached) | `277.4` | **`40.66`** (`43.28`) |
+
+- Peak telemetry: `max_vrm = 77.2 °C` (`max`) / `78.9 °C` (`high`), `min_avail = 10.54 GiB` (`max`) / `10.52 GiB` (`high`).
+
+### Single-Stream 1,024-Token Decode & `W=1 == W=24` Parity (`6/6` Bit-Exact)
+
+| Mode (`1,024` tok/case) | Mean TTFT ms | Mean E2E tok/s | Max E2E tok/s | Mean Decode tok/s | Max Decode tok/s | Emitted/step (`acc_rate`) | `W=1 == W=24` SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `W=1` greedy (`T=0`) | `446.6` | `22.07` | `22.11` | `22.27` | `22.30` | `1.000` (`—`) | baseline |
+| `W=24` greedy (`T=0`) | **`439.7`** | **`42.28`** | **`52.01`** | **`43.05`** | **`53.17`** | **`3.551`** (`39.9%`) | **`3/3` bit-exact** |
+| `W=1` seeded (`T=1.0, p=0.95`) | `506.2` | `21.91` | `21.92` | `22.12` | `22.16` | `1.000` (`—`) | baseline |
+| `W=24` seeded (`T=1.0, p=0.95`) | `462.6` | **`37.76`** | **`45.64`** | **`38.39`** | **`46.53`** | **`3.131`** (`35.4%`) | **`3/3` bit-exact** |
+
+- Per-case `W=24` greedy (`1,024` tok): `long_code_1k = 37.06 E2E / 37.62 Dec (435.2 ms TTFT)`, `deep_math_proof = 52.01 E2E / 53.17 Dec (448.5 ms TTFT)`, `structured_json_spec = 37.78 E2E / 38.36 Dec (435.4 ms TTFT)`.
+- Peak telemetry: `max_vrm = 77.0 °C`, `min_avail = 10.54 GiB`.
+
+### Multi-Stream Concurrency (`512` tok/stream, 61 Streams) & Long-Context 3-Needle Retrieval (`4/4`)
+
+| Concurrency (`512` tok/stream) | Total Tokens | Batch E2E tok/s | Median TTFT ms | `p95` E2E s | Max VRM °C | Min Avail GiB | ConnectX Share |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `C=1` | `512` | **`35.40`** | `439.1` | `14.46` | `76.3` | `10.57` | `99.99983%` |
+| `C=4` | `2,048` | **`65.86`** | **`801.4`** | `31.09` | `77.1` | `10.55` | `99.99989%` |
+| `C=8` | `4,096` | **`84.30`** | **`1,299.8`** | `48.59` | `79.1` | `10.54` | `99.99993%` |
+| `C=16` | `8,192` | **`119.41`** | **`2,468.8`** | `68.19` | `79.5` | `10.55` | `99.99995%` |
+| `C=32` | `16,384` | **`153.60`** | **`4,362.9`** | `105.42` | `80.2` | `10.55` | `99.99996%` |
+
+| Context Tier (`1,024`-tok cap) | Cold TTFT ms (prefill tok/s) | Warm TTFT ms (speedup) | Warm Cached | Warm E2E (Dec) tok/s | 3-Needle Verdicts | Max VRM / Min Avail |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `8K` (`8,192` tok) | **`10,442.0`** (`784.5`) | **`389.7`** (`26.79×`) | `8,112 / 8,192` | **`56.61`** (`59.63`) | **2/2 PASS** | `78.9 °C` / `10.56 GiB` |
+| `32K` (`32,768` tok) | **`38,466.5`** (`851.9`) | **`373.7`** (`102.93×`) | `32,688 / 32,768` | **`51.66`** (`54.21`) | **2/2 PASS** | `76.2 °C` / `10.55 GiB` |
+
+### Agent Tools Suite Boundary (`bench-tools-opt20270101.json`)
+
+- **Native engine, loopback gateway, and Claude Code CLI checks (`10/10` PASS)**: `chat_auto`, `chat_required_45_sse` (45 tools + reasoning), `chat_parallel_sse`, `chat_deferred_schema` (JSON Schema grammar), `chat_none`, `chat_named_nested`, `responses_stream_and_replay`, `messages_chain_and_count` (6-round chain + error recovery + `/v1/messages/count_tokens`), `gateway_chain_and_count`, and `claude_code_read`.
+- **External desktop GUI & upstream search checks (`0/5` — external environment)**: `apps_before` / `apps_after` failed solely because the macOS Claude Desktop GUI app was not open during the headless qualification run (`pgrep -x Claude`), and the three live web-search checks (`claude_code_web`, `orca_sdk_web`, `claude_desktop_stdio_web`) failed solely because the external Bing RSS search endpoint returned unrelated `weak_match` links containing zero `python.org` URLs at test time (`desktop_web.py` confirmed zero gateway errors).
+
+### `opt20270101` Receipts
+
+Recorded in the private ops results directory (`bench-quality-opt20270101.json`, `bench-quality-opt20270101-high.json`, `bench-decode-opt20270101.json`, `bench-concurrency-opt20270101.json`, `bench-context-opt20270101.json`, `bench-tools-opt20270101.json`, `direct-maps-opt20270101-pre.json`, `direct-maps-opt20270101-post.json`). Matched `BF16`-dense mode (`--bf16-dense`) and full-depth `1,048,576`-token cold retrieval were `not measured` on this build.
+
 ## Phase 3c qualification on 2026-12-30
 
 **Restoring the wide MoE threshold to 33 pairs per active local expert

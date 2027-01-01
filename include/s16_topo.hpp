@@ -72,11 +72,14 @@ enum class S16HcaRole : uint8_t {
  *   Cortex-X925 (P-core @ 3.9 GHz): logical CPUs 5..9, 15..19 */
 struct Gb10CpuAffinity {
     static constexpr uint32_t kDefaultA725ThermalProxyCpu = 4u;
-    static constexpr uint32_t kDefaultX925SwitchProxyCpu  = 5u;
+    static constexpr uint32_t kDefaultX925SwitchProxyCpu  = 8u;
     static constexpr uint32_t kDefaultX925CtrlWorkerCpu   = 6u;
     static constexpr uint32_t kDefaultX925IoUringCpu0     = 7u;
     static constexpr uint32_t kDefaultX925IoUringCpu1     = 8u;
     static constexpr uint32_t kDefaultX925DirectProxyCpu  = 15u;
+    // Engine and fabric proxy use CPUs 9 and 8. Reserve CPU 5 by default.
+    static constexpr int32_t kGb10PcoreHelpers[8] = {19, 18, 17, 16, 15, 7, 6, 5};
+    static constexpr size_t kDefaultReductionHelpers = 7u;
 
     static constexpr bool is_x925_pcore(uint32_t cpu_id) noexcept {
         return (cpu_id >= 5u && cpu_id <= 9u) || (cpu_id >= 15u && cpu_id <= 19u);
@@ -221,10 +224,12 @@ struct S16ClusterTopology {
     static constexpr uint8_t  kDefaultQpTimeout         = 10u; /* ~4.19 ms fast RoCE recovery */
     static constexpr uint8_t  kDefaultRetryCnt          = 7u;
     static constexpr uint8_t  kDefaultRnrRetry          = 7u;
-    static constexpr size_t   kMaxBlueFlameInlineBytes  = 256u;
+    // ConnectX-7 RDMA_WRITE needs a 16-byte remote address/rkey segment
+    // beyond the SEND layout. Cap both the probe and actual inline writes.
+    static constexpr size_t   kMaxBlueFlameInlineBytes  = 512u;
     static constexpr size_t   kSingleRailThresholdBytes = 16384u;  /* <= 16 KiB: Rail 0 only */
     static constexpr size_t   kXorPacingThresholdBytes  = 524288u; /* > 512 KiB/peer: 7-phase K8 XOR */
-    static constexpr size_t   kAr16TwoHopMaxBytes       = 65536u;  /* <= 64 KiB: 2-hop AR16; >64 KiB: 3-hop */
+    static constexpr size_t   kAr16TwoHopMaxBytes       = 7168u;   /* One 3584-element BF16 latent */
     static constexpr uint32_t kK8XorPhases              = 7u;      /* phases 1..7 */
     static constexpr uint32_t kOwnerCacheWays           = 8u;      /* mla_ordinal % 8 inside switch island */
 

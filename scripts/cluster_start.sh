@@ -30,8 +30,8 @@ HTTP_BIND="127.0.0.1"
 HTTP_PORT="8199"
 MAX_SLOTS="64"
 MAX_TREE_NODES="24"
-EP_SIZE="16"
-MOE_TP_SIZE="1"
+EP_SIZE="8"
+MOE_TP_SIZE="2"
 KV_POOL_TOKENS="1049600"
 VRM_PACE_C="81.5"
 GPC_CLOCK_MHZ="2200"
@@ -53,7 +53,7 @@ Options:
   --tokenizer <path>       Path to tiktoken.model
   --max-slots <1..256>     Concurrent sequence slots C (default: 64, scales to 256)
   --max-tree-nodes <1..32> Tree-DSpark verify node budget W (default: 24)
-  --ep-size <8|16>         MoE expert parallelism (default: 16; 8 selects MoE-TP=2)
+  --ep-size <8|16>         Source layout (default 8 for EP8/TP2 packs)
   --bf16-dense             Use lossless BF16 dense projections (default)
   --dense-mxfp8            Opt in to lossy MXFP8 block-32 E4M3+UE8M0 dense projections
   --allow-remote-bind      Bind Rank 0 HTTP to 0.0.0.0 instead of 127.0.0.1
@@ -62,6 +62,17 @@ Options:
   -h, --help               Show this help text
 
 Set S16_DENSE_PRECISION to bf16 or mxfp8. The last precision flag overrides the environment.
+EP8/TP2 inputs default to EP2/TP8. Set S16_MOE_EP1_TP16=1 for experimental EP1/TP16
+or S16_MOE_EP2_TP8=0 to retain EP8/TP2. The target head stays BF16 with
+--dense-mxfp8 unless S16_LMHEAD_BF16=0.
+The following overrides also reach all ranks:
+  S16_PREFILL_DUAL_MB (0, 1, 2), S16_PREFILL_RS_SLICES (0, 1, 2, 4)
+  S16_SP16_MIN_ROWS (1–256), S16_MOE_TILE_POLICY (auto, narrow, wide)
+  S16_DSPARK_CONF_MODE (cond, raw_conf, raw_q, legacy_cum), S16_DSPARK_MAX_BLOCKS (1–3)
+  S16_DSPARK_GUMBEL_DRAFT (0, 1), S16_ENABLE_PARITY_PROBES (0 disables)
+  S16_AR16_TWOHOP_MAX_BYTES (unsigned bytes), S16_REDUCE_POOL_THREADS (0–8)
+  S16_MLA_QA_SHARD (0 replicates, 1 gathers sharded Q-A by default)
+  S16_REDUCE_POOL_MIN_ELEMS, S16_REDUCE_SUBTREE8_MIN_ELEMS, S16_REDUCE_FINAL2_MIN_ELEMS
 EOF
 }
 
@@ -113,6 +124,76 @@ else
     echo "ERROR: --ep-size must be 8 or 16 (got ${EP_SIZE})" >&2
     exit 2
 fi
+
+# Make the consensus defaults explicit on every SSH command line.
+: "${S16_MOE_EP1_TP16=0}" "${S16_MLA_QA_SHARD=1}" "${S16_LMHEAD_BF16=1}"
+# Forward only validated values, leaving other defaults to the engine.
+RANK_ENV=""
+for name in S16_MOE_EP2_TP8 S16_MOE_EP1_TP16 S16_LMHEAD_BF16 S16_PREFILL_DUAL_MB S16_SP16_MIN_ROWS S16_PREFILL_RS_SLICES \
+            S16_MOE_TILE_POLICY S16_DSPARK_CONF_MODE S16_DSPARK_MAX_BLOCKS S16_DSPARK_GUMBEL_DRAFT S16_ENABLE_PARITY_PROBES \
+            S16_AR16_TWOHOP_MAX_BYTES S16_REDUCE_POOL_THREADS S16_MLA_QA_SHARD \
+            S16_REDUCE_POOL_MIN_ELEMS S16_REDUCE_SUBTREE8_MIN_ELEMS S16_REDUCE_FINAL2_MIN_ELEMS; do
+    value="${!name:-}"
+    if [[ -z "$value" ]]; then
+        case "$name" in
+            S16_DSPARK_CONF_MODE|S16_DSPARK_MAX_BLOCKS)
+                if [[ -n "${!name+x}" ]]; then
+                    echo "ERROR: $name must not be empty" >&2
+                    exit 2
+                fi
+                continue ;;
+            S16_MOE_EP1_TP16|S16_LMHEAD_BF16|S16_MLA_QA_SHARD)
+                echo "ERROR: $name must be 0 or 1" >&2
+                exit 2 ;;
+            *) continue ;;
+        esac
+    fi
+    case "$name" in
+        S16_MOE_EP2_TP8|S16_MOE_EP1_TP16|S16_LMHEAD_BF16|S16_DSPARK_GUMBEL_DRAFT|S16_MLA_QA_SHARD) limit=1; minimum=0 ;;
+        S16_ENABLE_PARITY_PROBES)
+            # Match the runner's nonempty, nonzero boolean without passing
+            # arbitrary environment text through the remote shell.
+            [[ "$value" == 0 ]] || value=1
+            limit=1; minimum=0 ;;
+        S16_REDUCE_POOL_THREADS) limit=8; minimum=0 ;;
+        S16_AR16_TWOHOP_MAX_BYTES|S16_REDUCE_*_MIN_ELEMS)
+            if [[ ! "$value" =~ ^[0-9]+$ ]]; then
+                echo "ERROR: $name must be an unsigned decimal count" >&2
+                exit 2
+            fi
+            RANK_ENV+=" $name=$value"
+            continue ;;
+        S16_PREFILL_DUAL_MB) limit=2; minimum=0 ;;
+        S16_SP16_MIN_ROWS)   limit=256; minimum=1 ;;
+        S16_PREFILL_RS_SLICES)
+            if [[ ! "$value" =~ ^[0124]$ ]]; then
+                echo "ERROR: $name must be 0, 1, 2 or 4" >&2
+                exit 2
+            fi
+            RANK_ENV+=" $name=$value"
+            continue ;;
+        S16_DSPARK_MAX_BLOCKS) limit=3; minimum=1 ;;
+        S16_DSPARK_CONF_MODE)
+            if [[ ! "$value" =~ ^(cond|raw_conf|raw_q|legacy_cum)$ ]]; then
+                echo "ERROR: $name must be cond, raw_conf, raw_q or legacy_cum" >&2
+                exit 2
+            fi
+            RANK_ENV+=" $name=$value"
+            continue ;;
+        S16_MOE_TILE_POLICY)
+            if [[ ! "$value" =~ ^(auto|narrow|wide)$ ]]; then
+                echo "ERROR: $name must be auto, narrow or wide" >&2
+                exit 2
+            fi
+            RANK_ENV+=" $name=$value"
+            continue ;;
+    esac
+    if [[ ! "$value" =~ ^(0|[1-9][0-9]{0,2})$ ]] || ((value < minimum || value > limit)); then
+        echo "ERROR: $name must be in $minimum..$limit" >&2
+        exit 2
+    fi
+    RANK_ENV+=" $name=$value"
+done
 
 # Read key=value overrides from cluster16.conf when present
 CONF_PORT="$(awk -F= '/^[[:space:]]*http_port[[:space:]]*=/ {gsub(/[[:space:]]/, "", $2); print $2}' "${CONFIG_PATH}" | tail -n1)"
@@ -182,7 +263,7 @@ for row in "${RANK_ROWS[@]}"; do
         continue
     fi
 
-    worker_cmd="ulimit -l unlimited && mkdir -p '${LOG_DIR}' && nohup '${SERVE_BIN}' --worker --lib '${ENGINE_LIB}' --cluster-conf '${CONFIG_PATH}' --rank ${rank} --world-size 16 --ep-size ${EP_SIZE} --moe-tp-size ${MOE_TP_SIZE} --pack '${rank_pack}' --dspark-pack '${dspark_pack}' --tokenizer '${TOKENIZER_PATH}' --max-slots ${MAX_SLOTS} --max-tree-nodes ${MAX_TREE_NODES} --kv-pool-tokens ${KV_POOL_TOKENS} ${EXTRA_FLAGS} >'${LOG_DIR}/rank${rank_pad}.log' 2>&1 & echo \$! >'${LOG_DIR}/rank${rank_pad}.pid'"
+    worker_cmd="ulimit -l unlimited || exit 1; mkdir -p '${LOG_DIR}' || exit 1; nohup env${RANK_ENV} '${SERVE_BIN}' --worker --lib '${ENGINE_LIB}' --cluster-conf '${CONFIG_PATH}' --rank ${rank} --world-size 16 --ep-size ${EP_SIZE} --moe-tp-size ${MOE_TP_SIZE} --pack '${rank_pack}' --dspark-pack '${dspark_pack}' --tokenizer '${TOKENIZER_PATH}' --max-slots ${MAX_SLOTS} --max-tree-nodes ${MAX_TREE_NODES} --kv-pool-tokens ${KV_POOL_TOKENS} ${EXTRA_FLAGS} >'${LOG_DIR}/rank${rank_pad}.log' 2>&1 </dev/null & echo \$! >'${LOG_DIR}/rank${rank_pad}.pid'"
 
     if [[ "${DRY_RUN}" == "1" ]]; then
         echo "[dry-run] Worker Rank ${rank_pad} (${node}, group=${grp}, pos=${pos}, sw=${sw_p}, dr=${dr_p}, http=NONE):"
@@ -199,14 +280,12 @@ fi
 
 read -r _ r0 node0 grp0 pos0 sw0 dr0 _ <<< "${RANK0_ROW}"
 HTTP_THREADS=$((MAX_SLOTS + 2))
-if ((HTTP_THREADS < 8)); then HTTP_THREADS=8; fi
-if ((HTTP_THREADS > 64)); then HTTP_THREADS=64; fi
 BIND_FLAG="--host ${HTTP_BIND} --port ${HTTP_PORT} --http-threads ${HTTP_THREADS}"
 if [[ "${ALLOW_REMOTE_BIND}" == "1" ]]; then
     BIND_FLAG="${BIND_FLAG} --allow-remote-bind"
 fi
 
-rank0_cmd="ulimit -l unlimited && mkdir -p '${LOG_DIR}' && nohup '${SERVE_BIN}' --lib '${ENGINE_LIB}' --cluster-conf '${CONFIG_PATH}' --rank 0 --world-size 16 --ep-size ${EP_SIZE} --moe-tp-size ${MOE_TP_SIZE} --pack '${PACK_DIR}/rank00.s16p' --dspark-pack '${PACK_DIR}/dspark_rank00.s16p' --tokenizer '${TOKENIZER_PATH}' --max-slots ${MAX_SLOTS} --max-tree-nodes ${MAX_TREE_NODES} --kv-pool-tokens ${KV_POOL_TOKENS} ${BIND_FLAG} ${EXTRA_FLAGS} >'${LOG_DIR}/rank00.log' 2>&1 & echo \$! >'${LOG_DIR}/rank00.pid'"
+rank0_cmd="ulimit -l unlimited || exit 1; mkdir -p '${LOG_DIR}' || exit 1; nohup env${RANK_ENV} '${SERVE_BIN}' --lib '${ENGINE_LIB}' --cluster-conf '${CONFIG_PATH}' --rank 0 --world-size 16 --ep-size ${EP_SIZE} --moe-tp-size ${MOE_TP_SIZE} --pack '${PACK_DIR}/rank00.s16p' --dspark-pack '${PACK_DIR}/dspark_rank00.s16p' --tokenizer '${TOKENIZER_PATH}' --max-slots ${MAX_SLOTS} --max-tree-nodes ${MAX_TREE_NODES} --kv-pool-tokens ${KV_POOL_TOKENS} ${BIND_FLAG} ${EXTRA_FLAGS} >'${LOG_DIR}/rank00.log' 2>&1 </dev/null & echo \$! >'${LOG_DIR}/rank00.pid'"
 
 if [[ "${DRY_RUN}" == "1" ]]; then
     echo "[dry-run] Coordinator Rank 00 (${node0}, group=${grp0}, pos=${pos0}, sw=${sw0}, dr=${dr0}, http=${HTTP_BIND}:${HTTP_PORT}):"

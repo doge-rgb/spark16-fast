@@ -332,13 +332,16 @@ void test_kimi_k31_pro_and_test_configs() {
     S16_CHECK(k31.attn_res_read_count_pre_attn(92u) == 9u);
     S16_CHECK(k31.attn_res_read_count_final()       == 9u);
 
-    /* Verify DSpark taps [76, 80, 84, 88, 92] */
-    S16_CHECK(k31.dspark_tap_index(76u) == 0);
-    S16_CHECK(k31.dspark_tap_index(80u) == 1);
-    S16_CHECK(k31.dspark_tap_index(84u) == 2);
-    S16_CHECK(k31.dspark_tap_index(88u) == 3);
-    S16_CHECK(k31.dspark_tap_index(92u) == 4);
-    S16_CHECK(k31.dspark_tap_index(91u) == -1);
+    // Checkpoint hidden state k is produced by zero-based layer k - 1.
+    constexpr uint32_t outputs[] = {75u, 79u, 83u, 87u, 91u};
+    S16_CHECK(k31.dspark_num_taps == std::size(outputs));
+    for (uint32_t i = 0u; i < std::size(outputs); ++i) {
+        S16_CHECK(k31.is_mla_layer(outputs[i]));
+        S16_CHECK(k31.dspark_tap_index(outputs[i]) == static_cast<int32_t>(i));
+        S16_CHECK(k31.dspark_tap_index(outputs[i] + 1u) == -1);
+        S16_CHECK(k31.writes_attn_res_bank_pre_attn(outputs[i] + 1u) == (i == 2u));
+    }
+    S16_CHECK(k31.dspark_tap_index(k31.num_hidden_layers - 1u) == -1);
 
     /* Verify MoonViT3d expanded QKV width 1536 != 1024 */
     S16_CHECK(k31.vt_num_hidden_layers == 27u);
@@ -502,6 +505,9 @@ void test_cluster_thermal_pacing() {
     S16_CHECK(t_cool.pace_sleep_us == 0u && t_cool.chunk_max_tokens == 8192u);
     const auto t_warn = ThermalPaceState::compute(80.0f, 74.0f, 9u, false);
     S16_CHECK(t_warn.pace_sleep_us > 10000u && t_warn.in_cooldown_hold == 0u);
+    static_assert(ThermalPaceState::kMaxPaceUs == 40000u);
+    const auto hot = ThermalPaceState::compute(81.49f, 74.0f, 9u, false);
+    S16_CHECK(hot.pace_sleep_us > 39000u && hot.pace_sleep_us <= ThermalPaceState::kMaxPaceUs);
     const auto t_hold = ThermalPaceState::compute(81.6f, 77.0f, 9u, false);
     S16_CHECK(t_hold.in_cooldown_hold == 1u);
     const auto t_hyst = ThermalPaceState::compute(80.2f, 75.0f, 9u, true);

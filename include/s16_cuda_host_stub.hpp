@@ -167,7 +167,8 @@ inline T atomicAdd(T* address, T val) noexcept {
 /* CUDA Runtime API Stubs */
 enum cudaError_t : int {
     cudaSuccess            = 0,
-    cudaErrorInvalidValue  = 1
+    cudaErrorInvalidValue  = 1,
+    cudaErrorNotSupported  = 801
 };
 
 using cudaStream_t    = struct CUstream_st*;

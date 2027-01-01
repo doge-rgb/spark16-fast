@@ -84,7 +84,7 @@ inline uint64_t s16_steady_now_ns() noexcept {
 /* Parses proxy CPU core spec:
  *   - Integer core ID in [0..4095] (e.g. "5" = Cortex-X925, "15" = Cortex-X925, "4" = Cortex-A725)
  *   - "a725" / "A725" / "thermal" / "auto" -> Cortex-A725 core 4
- *   - "x925_sw" -> Cortex-X925 core 5
+ *   - "x925_sw" -> Cortex-X925 core 8
  *   - "x925_ctrl" -> Cortex-X925 core 6
  *   - "x925_dr" -> Cortex-X925 core 15
  *   - Empty / negative / invalid -> -1 (unpinned) */
@@ -292,35 +292,71 @@ inline std::string strip_ipv4_cidr_prefix(const char* ipv4_cidr) {
  *    `RoceHcaDomainT<Ops>`)
  *
  * Enforces:
- *   - Probed ConnectX-7 BlueFlame `max_inline_data` across {288, 256, 128, 64}.
+ *   - Probe ConnectX-7 `max_inline_data` and honor each QP's actual grant.
  *   - Single-owner `ibv_alloc_td` + `ibv_alloc_parent_domain` + `ibv_create_qp_ex`
  *     (`ibv_qp_to_qp_ex`), with automatic `EOPNOTSUPP` / `ENOSYS` fallback to
  *     legacy `ibv_create_qp` / `ibv_post_send`.
- *   - Single-doorbell chained `[RDMA_WRITE(payload), RDMA_WRITE(INLINE|SIGNALED 8B seq)]`.
+ *   - Single-doorbell chained `[RDMA_WRITE(payload), RDMA_WRITE(8B seq)]`.
  *   - Strict reverse-order teardown:
  *       `qp -> mr -> cq -> parent_pd -> td -> base_pd -> ctx`
  *     preventing `mlx5` `EBUSY` resource-leak errors.
  * ============================================================================ */
 
 inline constexpr std::array<uint32_t, 4> kBlueFlameInlineProbeOrder = {
-    288u, 256u, 128u, 64u
+    S16ClusterTopology::kMaxBlueFlameInlineBytes, 256u, 64u, 0u
 };
-inline constexpr uint32_t kRoceMinInlineBytes       = 64u;
+inline constexpr uint32_t kRoceMinInlineBytes       = 0u;
 inline constexpr uint32_t kRoceDefaultSendWrDepth   = 128u;
 inline constexpr uint32_t kRoceDefaultRecvWrDepth   = 4u;
 inline constexpr uint32_t kRoceDefaultCqEntries     = 256u;
 inline constexpr uint32_t kRoceDefaultEnomemRetries = 64u;
 
-inline constexpr bool roce_is_unsupported_errno(int err) noexcept {
-    return err == EOPNOTSUPP || err == ENOSYS
-#if defined(ENOTSUP) && (ENOTSUP != EOPNOTSUPP)
-           || err == ENOTSUP
-#endif
-        ;
+// Keep the first failed completion intact even when a CQ serves several QPs.
+struct RoceWcError {
+    uint32_t status = 0u;
+    uint32_t vendor_err = 0u;
+    uint64_t wr_id = 0u;
+    uint32_t qp_num = 0u;
+};
+
+template <typename Wc>
+inline int roce_check_wc_batch(const Wc* wcs, int n, RoceWcError& error) noexcept {
+    if (n < 0) {
+        error = {UINT32_MAX, 0xFFFFu, 0u, 0u}; // Poll failed without a WC.
+        return -1;
+    }
+    for (int i = 0; i < n; ++i) {
+        const auto& wc = wcs[i];
+        if (wc.status != 0) {
+            error = {static_cast<uint32_t>(wc.status), wc.vendor_err, wc.wr_id, wc.qp_num};
+            return -1;
+        }
+    }
+    return n;
 }
 
-inline constexpr bool roce_should_inline(size_t nbytes, uint32_t max_inline_bytes) noexcept {
-    return nbytes > 0u && nbytes <= static_cast<size_t>(max_inline_bytes);
+// Legacy post_send can accept the payload and reject just the flag. WRs
+// live on the stack, so retain the failed WR's position across CQ drains.
+struct RoceLegacyRetry {
+    bool flag_only = false;
+
+    template <typename Wr, typename Post>
+    int post(Wr* head, Wr* flag, const Post& issue) noexcept {
+        Wr* first = flag_only ? flag : head;
+        Wr* bad_wr = nullptr;
+        const int rc = issue(first, &bad_wr);
+        if (rc == ENOMEM) {
+            if (bad_wr != first && bad_wr != flag) return EIO;
+            flag_only = bad_wr == flag;
+        }
+        return rc;
+    }
+};
+
+inline constexpr bool roce_should_inline(size_t nbytes, uint32_t max_inline_data) noexcept {
+    // mlx5 may return a larger SEND grant than the requested inline size.
+    return nbytes > 0u && nbytes <= std::min<uint32_t>(
+        max_inline_data, S16ClusterTopology::kMaxBlueFlameInlineBytes);
 }
 
 enum class RoceTdFallbackReason : uint8_t {
@@ -334,9 +370,9 @@ enum class RoceTdFallbackReason : uint8_t {
 struct RoceQpInitConfig {
     uint32_t max_send_wr        = kRoceDefaultSendWrDepth;
     uint32_t max_recv_wr        = kRoceDefaultRecvWrDepth;
-    uint32_t max_send_sge       = 1u;
+    uint32_t max_send_sge       = 2u;
     uint32_t max_recv_sge       = 1u;
-    uint32_t preferred_inline   = 288u;
+    uint32_t preferred_inline   = kBlueFlameInlineProbeOrder.front();
     uint32_t min_inline         = kRoceMinInlineBytes;
     bool     sq_sig_all         = false;
     bool     enable_rdma_write  = true;
@@ -347,11 +383,17 @@ struct RoceQpInitConfig {
 
 struct RoceChainedWriteFlagReq {
     uint64_t local_data_addr  = 0ULL;
+    // If nonzero, the two addresses supply equal halves of data_bytes
+    // from the same registered slab. One data WR still precedes the flag.
+    uint64_t local_pair_addr  = 0ULL;
     uint32_t local_data_lkey  = 0u;
     uint64_t remote_data_addr = 0ULL;
     size_t   data_bytes       = 0u;
     uint64_t remote_flag_addr = 0ULL;
     uint64_t flag_seq_val     = 0ULL;
+    // On QPs without 8-byte inline support, use one registered source
+    // cell per locked rail and wait for its signaled send before reuse.
+    uint64_t* flag_source     = nullptr;
     uint32_t remote_rkey      = 0u;
     uint64_t wr_id            = 0ULL;
     bool     signal_flag      = true;
@@ -385,6 +427,7 @@ public:
         QpPtr    qp              = nullptr;
         QpExPtr  qp_ex           = nullptr;
         uint32_t max_inline_data = 0u;
+        uint32_t max_send_sge    = 0u;
         bool     uses_qp_ex      = false;
     };
 
@@ -470,8 +513,7 @@ public:
         return true;
     }
 
-    /* Creates an RC QP to `peer_rank`, probing BlueFlame inline {288, 256, 128, 64}
-     * and falling back automatically to legacy `ibv_create_qp` on `EOPNOTSUPP`. */
+    /* Probe descending inline sizes before falling back to legacy ibv_create_qp. */
     bool create_peer_qp(
         uint32_t peer_rank,
         const RoceQpInitConfig& qp_cfg,
@@ -505,7 +547,8 @@ public:
                         break;
                     }
                     ops_.destroy_qp(q);
-                } else if (roce_is_unsupported_errno(qp_err)) {
+                } else if (qp_err == ENOSYS) {
+                    // EOPNOTSUPP can refer to the inline size alone.
                     break;
                 }
             }
@@ -548,7 +591,7 @@ public:
             return false;
         }
 
-        if (stats_.probed_inline_bytes == 0u || granted_inline < stats_.probed_inline_bytes) {
+        if (qps_.empty() || granted_inline < stats_.probed_inline_bytes) {
             stats_.probed_inline_bytes = granted_inline;
         }
 
@@ -557,6 +600,7 @@ public:
         slot.qp              = created_qp;
         slot.qp_ex           = created_qp_ex;
         slot.max_inline_data = granted_inline;
+        slot.max_send_sge    = qp_cfg.max_send_sge;
         slot.uses_qp_ex      = used_ex;
 
         out_qp_slot_idx = static_cast<uint32_t>(qps_.size());
@@ -564,27 +608,44 @@ public:
         return true;
     }
 
-    /* Posts single-doorbell chained `[RDMA_WRITE(payload), RDMA_WRITE(INLINE 8B flag)]`
+    /* Posts single-doorbell chained `[RDMA_WRITE(payload), RDMA_WRITE(8B flag)]`
      * with bounded ENOMEM send-CQ drain retry and abort_flag support. */
     bool post_chained_write_with_flag(
         uint32_t qp_slot_idx,
         const RoceChainedWriteFlagReq& req,
         const std::atomic<bool>* abort_flag = nullptr,
-        uint32_t* out_wc_vendor_err = nullptr) noexcept
+        RoceWcError* out_error = nullptr) noexcept
     {
         if (qp_slot_idx >= qps_.size() || !qps_[qp_slot_idx].qp) {
             ++stats_.post_failures;
             return false;
         }
         // Short RX waits can finish before the periodic CQ poll runs.
-        if (pending_signaled_sends_ >= std::max<uint32_t>(32u, qp_cfg_.max_send_wr / 2u) &&
-            poll_send_cq(32u, out_wc_vendor_err) < 0) {
+        if (pending_signaled_sends() >= std::max<uint32_t>(32u, qp_cfg_.max_send_wr / 2u) &&
+            poll_send_cq(32u, out_error) < 0) {
             ++stats_.post_failures;
             return false;
         }
         const PeerQpSlot& slot = qps_[qp_slot_idx];
-        const bool inline_payload = roce_should_inline(req.data_bytes, slot.max_inline_data);
+        if (slot.max_inline_data < sizeof(uint64_t) && !req.flag_source) {
+            ++stats_.post_failures;
+            return false;
+        }
+        if (req.flag_source) {
+            if (!req.signal_flag) {
+                ++stats_.post_failures;
+                return false;
+            }
+            *req.flag_source = req.flag_seq_val;
+            s16_host_osh_barrier();
+        }
+        if (req.local_pair_addr && (slot.max_send_sge < 2u || !req.data_bytes || (req.data_bytes & 1u))) {
+            ++stats_.post_failures;
+            return false;
+        }
+        const bool inline_payload = !req.local_pair_addr && roce_should_inline(req.data_bytes, slot.max_inline_data);
         const uint32_t max_tries = qp_cfg_.max_enomem_retries + 1u;
+        RoceLegacyRetry retry{};
 
         for (uint32_t attempt = 0u; attempt < max_tries; ++attempt) {
             if (abort_flag && abort_flag->load(std::memory_order_acquire)) {
@@ -595,21 +656,36 @@ public:
             if (slot.uses_qp_ex && slot.qp_ex) {
                 rc = ops_.post_write_with_flag_ex(slot.qp_ex, req, inline_payload);
             } else {
-                rc = ops_.post_write_with_flag_legacy(slot.qp, req, inline_payload);
+                rc = ops_.post_write_with_flag_legacy(slot.qp, req, inline_payload, retry);
             }
             if (rc == 0) {
                 if (slot.uses_qp_ex) ++stats_.posts_td_ex;
                 else                 ++stats_.posts_legacy;
                 if (inline_payload)  ++stats_.inline_payloads;
-                if (req.signal_flag) ++pending_signaled_sends_;
+                if (req.signal_flag) {
+                    const auto pending = pending_signaled_sends_.load(std::memory_order_relaxed);
+                    pending_signaled_sends_.store(pending + 1u, std::memory_order_release);
+                }
+                if (req.flag_source) {
+                    // The CQ is shared by all QPs on this rail. Wait for
+                    // every outstanding signaled write, including this flag.
+                    const uint64_t start = s16_steady_now_ns();
+                    while (pending_signaled_sends()) {
+                        if ((abort_flag && abort_flag->load(std::memory_order_acquire)) ||
+                            s16_steady_now_ns() - start >= kDefaultRingTimeoutNs ||
+                            poll_send_cq(32u, out_error) < 0) {
+                            ++stats_.post_failures;
+                            return false;
+                        }
+                        s16_cpu_spin_pause();
+                    }
+                }
                 return true;
             }
             if (rc == ENOMEM && attempt + 1u < max_tries) {
                 ++stats_.enomem_retries;
-                uint32_t verr = 0u;
-                const int reaped = poll_send_cq(16u, &verr);
+                const int reaped = poll_send_cq(16u, out_error);
                 if (reaped < 0) {
-                    if (out_wc_vendor_err) *out_wc_vendor_err = verr;
                     ++stats_.post_failures;
                     return false;
                 }
@@ -626,18 +702,18 @@ public:
     }
 
     /* Polls up to `max_wcs` send completions; returns >=0 count or -1 on WC error */
-    int poll_send_cq(uint32_t max_wcs = 16u, uint32_t* out_vendor_err = nullptr) noexcept {
+    int poll_send_cq(uint32_t max_wcs = 16u, RoceWcError* out_error = nullptr) noexcept {
         if (!cq_) return 0;
-        uint32_t verr = 0u;
-        const int n = ops_.poll_cq_batch(cq_, max_wcs, verr);
+        RoceWcError error{};
+        const int n = ops_.poll_cq_batch(cq_, max_wcs, error);
         if (n < 0) {
-            if (out_vendor_err) *out_vendor_err = verr;
+            if (out_error) *out_error = error;
             return -1;
         }
         if (n > 0) {
             const uint32_t u = static_cast<uint32_t>(n);
-            pending_signaled_sends_ =
-                (pending_signaled_sends_ >= u) ? (pending_signaled_sends_ - u) : 0u;
+            const auto pending = pending_signaled_sends_.load(std::memory_order_relaxed);
+            pending_signaled_sends_.store(pending >= u ? pending - u : 0u, std::memory_order_release);
             stats_.cq_reaped += u;
         }
         return n;
@@ -708,7 +784,7 @@ public:
     uint32_t   rkey() const noexcept { return mr_ ? ops_.mr_rkey(mr_) : 0u; }
     size_t     num_qps() const noexcept { return qps_.size(); }
     const PeerQpSlot& qp_slot(size_t idx) const noexcept { return qps_[idx]; }
-    uint32_t   pending_signaled_sends() const noexcept { return pending_signaled_sends_; }
+    uint32_t   pending_signaled_sends() const noexcept { return pending_signaled_sends_.load(std::memory_order_acquire); }
     const RoceDomainStats& stats() const noexcept { return stats_; }
     Ops&       ops() noexcept { return ops_; }
     const Ops& ops() const noexcept { return ops_; }
@@ -723,7 +799,8 @@ private:
     CqPtr                    cq_                     = nullptr;
     MrPtr                    mr_                     = nullptr;
     std::vector<PeerQpSlot>  qps_{};
-    uint32_t                 pending_signaled_sends_ = 0u;
+    // Rail mutex serializes writers. A drain may check for zero without it.
+    std::atomic<uint32_t>    pending_signaled_sends_{0u};
     RoceDomainStats          stats_{};
 };
 
@@ -821,6 +898,15 @@ struct LibibverbsOps {
     uint32_t mr_lkey(MrPtr mr) const noexcept { return mr ? mr->lkey : 0u; }
     uint32_t mr_rkey(MrPtr mr) const noexcept { return mr ? mr->rkey : 0u; }
 
+    // Creation also returns the granted capabilities. Keep that result
+    // when the provider cannot query a QP while it is still in RESET.
+    static uint32_t query_inline_grant(ibv_qp* qp, uint32_t created) noexcept {
+        ibv_qp_attr actual{};
+        ibv_qp_init_attr init{};
+        return ibv_query_qp(qp, &actual, IBV_QP_CAP, &init) == 0
+            ? actual.cap.max_inline_data : created;
+    }
+
     QpPtr create_qp_ex(
         ContextPtr ctx,
         PdPtr parent_pd,
@@ -849,7 +935,7 @@ struct LibibverbsOps {
         errno = 0;
         ibv_qp* qp = ibv_create_qp_ex(ctx, &attr);
         err_out = qp ? 0 : (errno != 0 ? errno : EOPNOTSUPP);
-        if (qp) inout_inline = attr.cap.max_inline_data;
+        if (qp) inout_inline = query_inline_grant(qp, attr.cap.max_inline_data);
         return qp;
     }
 
@@ -875,7 +961,7 @@ struct LibibverbsOps {
         attr.cap.max_recv_sge    = cfg.max_recv_sge;
         attr.cap.max_inline_data = inout_inline;
         ibv_qp* qp = ibv_create_qp(base_pd, &attr);
-        if (qp) inout_inline = attr.cap.max_inline_data;
+        if (qp) inout_inline = query_inline_grant(qp, attr.cap.max_inline_data);
         return qp;
     }
 
@@ -893,7 +979,12 @@ struct LibibverbsOps {
             qp_ex->wr_id    = r.wr_id;
             qp_ex->wr_flags = inline_payload ? static_cast<unsigned int>(IBV_SEND_INLINE) : 0u;
             ibv_wr_rdma_write(qp_ex, r.remote_rkey, r.remote_data_addr);
-            if (inline_payload) {
+            if (r.local_pair_addr) {
+                const auto half = static_cast<uint32_t>(r.data_bytes / 2u);
+                ibv_sge pair[2]{{r.local_data_addr, half, r.local_data_lkey},
+                                {r.local_pair_addr, half, r.local_data_lkey}};
+                ibv_wr_set_sge_list(qp_ex, 2u, pair);
+            } else if (inline_payload) {
                 ibv_wr_set_inline_data(
                     qp_ex,
                     reinterpret_cast<void*>(static_cast<uintptr_t>(r.local_data_addr)),
@@ -908,23 +999,28 @@ struct LibibverbsOps {
         }
         uint64_t seq_copy = r.flag_seq_val;
         qp_ex->wr_id    = r.wr_id;
-        qp_ex->wr_flags = static_cast<unsigned int>(IBV_SEND_INLINE) |
+        qp_ex->wr_flags = (r.flag_source ? 0u : static_cast<unsigned int>(IBV_SEND_INLINE)) |
                           (r.signal_flag ? static_cast<unsigned int>(IBV_SEND_SIGNALED) : 0u);
         ibv_wr_rdma_write(qp_ex, r.remote_rkey, r.remote_flag_addr);
-        ibv_wr_set_inline_data(qp_ex, &seq_copy, sizeof(uint64_t));
+        if (r.flag_source) {
+            ibv_wr_set_sge(qp_ex, r.local_data_lkey, reinterpret_cast<uint64_t>(r.flag_source), sizeof(uint64_t));
+        } else {
+            ibv_wr_set_inline_data(qp_ex, &seq_copy, sizeof(uint64_t));
+        }
         return ibv_wr_complete(qp_ex);
     }
 
     int post_write_with_flag_legacy(
         QpPtr qp,
         const RoceChainedWriteFlagReq& r,
-        bool inline_payload) const noexcept
+        bool inline_payload,
+        RoceLegacyRetry& retry) const noexcept
     {
         uint64_t seq_copy = r.flag_seq_val;
         ibv_sge sge_flag{};
-        sge_flag.addr   = reinterpret_cast<uint64_t>(&seq_copy);
+        sge_flag.addr   = reinterpret_cast<uint64_t>(r.flag_source ? r.flag_source : &seq_copy);
         sge_flag.length = static_cast<uint32_t>(sizeof(uint64_t));
-        sge_flag.lkey   = 0u;
+        sge_flag.lkey   = r.flag_source ? r.local_data_lkey : 0u;
 
         ibv_send_wr wr_flag{};
         wr_flag.wr_id               = r.wr_id;
@@ -932,23 +1028,23 @@ struct LibibverbsOps {
         wr_flag.sg_list             = &sge_flag;
         wr_flag.num_sge             = 1;
         wr_flag.opcode              = IBV_WR_RDMA_WRITE;
-        wr_flag.send_flags          = static_cast<unsigned int>(IBV_SEND_INLINE) |
+        wr_flag.send_flags          = (r.flag_source ? 0u : static_cast<unsigned int>(IBV_SEND_INLINE)) |
                              (r.signal_flag ? static_cast<unsigned int>(IBV_SEND_SIGNALED) : 0u);
         wr_flag.wr.rdma.remote_addr = r.remote_flag_addr;
         wr_flag.wr.rdma.rkey        = r.remote_rkey;
 
         ibv_send_wr* head = &wr_flag;
-        ibv_sge sge_data{};
+        ibv_sge sge_data[2]{};
         ibv_send_wr wr_data{};
         if (r.data_bytes > 0u) {
-            sge_data.addr   = r.local_data_addr;
-            sge_data.length = static_cast<uint32_t>(r.data_bytes);
-            sge_data.lkey   = inline_payload ? 0u : r.local_data_lkey;
+            const auto length = static_cast<uint32_t>(r.local_pair_addr ? r.data_bytes / 2u : r.data_bytes);
+            sge_data[0] = {r.local_data_addr, length, inline_payload ? 0u : r.local_data_lkey};
+            if (r.local_pair_addr) sge_data[1] = {r.local_pair_addr, length, r.local_data_lkey};
 
             wr_data.wr_id               = r.wr_id;
             wr_data.next                = &wr_flag;
-            wr_data.sg_list             = &sge_data;
-            wr_data.num_sge             = 1;
+            wr_data.sg_list             = sge_data;
+            wr_data.num_sge             = r.local_pair_addr ? 2 : 1;
             wr_data.opcode              = IBV_WR_RDMA_WRITE;
             wr_data.send_flags          =
                 inline_payload ? static_cast<unsigned int>(IBV_SEND_INLINE) : 0u;
@@ -956,25 +1052,17 @@ struct LibibverbsOps {
             wr_data.wr.rdma.rkey        = r.remote_rkey;
             head = &wr_data;
         }
-        ibv_send_wr* bad = nullptr;
-        return ibv_post_send(qp, head, &bad);
+        return retry.post(head, &wr_flag, [qp](ibv_send_wr* first, ibv_send_wr** bad_wr) {
+            return ibv_post_send(qp, first, bad_wr);
+        });
     }
 
-    int poll_cq_batch(CqPtr cq, uint32_t max_wcs, uint32_t& out_vendor_err) const noexcept {
+    int poll_cq_batch(CqPtr cq, uint32_t max_wcs, RoceWcError& error) const noexcept {
         ibv_wc wcs[64];
         const int cap = static_cast<int>(std::min<uint32_t>(max_wcs, std::size(wcs)));
         const int n = ibv_poll_cq(cq, cap, wcs);
-        if (n < 0) {
-            out_vendor_err = 0xFFFFu;
-            return -1;
-        }
-        for (int i = 0; i < n; ++i) {
-            if (wcs[i].status != IBV_WC_SUCCESS) {
-                out_vendor_err = wcs[i].vendor_err;
-                return -1;
-            }
-        }
-        return n;
+        static_assert(IBV_WC_SUCCESS == 0);
+        return roce_check_wc_batch(wcs, n, error);
     }
 };
 
@@ -1095,6 +1183,11 @@ struct GpuProxyPeerOp {
     size_t     nbytes           = 0u;
 };
 
+struct RoceWriteOptions {
+    bool track_completion = false;
+    size_t pair_offset = 0u;  // Optional second SGE for the second half of a switch write.
+};
+
 class K2K8BaseFabric : public S16Fabric {
 public:
     K2K8BaseFabric() = default;
@@ -1102,6 +1195,7 @@ public:
 
     uint32_t rank() const noexcept override { return my_rank_; }
     uint32_t world_size() const noexcept override { return world_size_; }
+    size_t ar16_two_hop_max_bytes() const noexcept override { return ar16_two_hop_max_bytes_; }
     DirectSlabMrInfo local_mr_info() const noexcept override { return local_mr_info_; }
     GpuDirectRingControl* ring_control() noexcept override { return ring_ctrl_; }
 
@@ -1174,6 +1268,10 @@ public:
         std::string* out_err = nullptr) override;
 
     /* Data-Plane Collectives on K_2 □ K_8 (implemented in src/rdma/collectives_k2k8.cpp) */
+    bool exchange_peer_bytes(
+        uint64_t seq, uint32_t peer_rank, const void* src, void* dst, size_t bytes) override;
+
+    bool exchange_direct_bytes(uint64_t seq, const void* src, void* dst, size_t bytes) override;
     bool exchange_sibling_bytes(
         uint64_t seq, const void* src, void* dst, size_t bytes) override;
 
@@ -1188,6 +1286,12 @@ public:
         const void* local_shard,
         size_t shard_bytes,
         void* out_gathered_16x) override;
+
+    bool alltoall_16(
+        uint64_t seq,
+        const void* local_16_slices,
+        size_t slice_bytes,
+        void* out_16_slices) override;
 
     bool rs16_bf16(
         uint64_t seq,
@@ -1260,7 +1364,8 @@ protected:
         void* coherent_slab_base,
         const DirectSlabLayout& layout,
         const AdaptiveProxyNapConfig& nap_cfg,
-        std::string* out_err);
+        std::string* out_err,
+        bool simulate_rdma_schedule = false);
 
     void start_proxy_thread();
     void stop_proxy_thread() noexcept;
@@ -1280,7 +1385,11 @@ protected:
         size_t remote_flag_off,
         uint64_t flag_seq_val,
         bool count_payload_traffic,
-        std::string* out_err = nullptr) = 0;
+        std::string* out_err = nullptr,
+        RoceWriteOptions options = {}) = 0;
+
+    // Protect registered sources that can be reused immediately on return.
+    virtual bool transport_finish_tracked_writes() noexcept = 0;
 
     virtual bool transport_poll_completions(uint32_t& out_reaped, std::string* out_err = nullptr) {
         out_reaped = 0u;
@@ -1306,11 +1415,11 @@ protected:
     size_t ctrl_slot_flag_slab_offset(uint32_t ctrl_slot_idx) const noexcept;
     size_t ctrl_ack_flag_slab_offset(uint32_t child_rank) const noexcept;
 
-    void note_tx_accounting(S16HcaRole rail, size_t data_bytes) noexcept {
+    void note_tx_accounting(S16HcaRole rail, size_t data_bytes, bool allow_inline = true) noexcept {
         if (data_bytes == 0u) return;
         total_tx_bytes_.fetch_add(data_bytes, std::memory_order_relaxed);
         rail_tx_bytes_[static_cast<size_t>(rail)].fetch_add(data_bytes, std::memory_order_relaxed);
-        if (data_bytes <= transport_max_inline_bytes()) {
+        if (allow_inline && data_bytes <= transport_max_inline_bytes()) {
             inline_posts_.fetch_add(1ULL, std::memory_order_relaxed);
         }
     }
@@ -1327,7 +1436,10 @@ protected:
         uint32_t fault_rank,
         S16HcaRole fault_rail,
         uint64_t fault_seq,
-        uint32_t vendor_err = 0u) noexcept;
+        RoceWcError wc = {}) noexcept;
+
+    bool exchange_startup_bytes(uint64_t seq, uint32_t peer, bool via_switch,
+                                const void* src, void* dst, size_t bytes);
 
     bool wait_for_peer_rx_flag(
         uint32_t slot_idx,
@@ -1352,7 +1464,8 @@ protected:
         bool is_switch_link,
         size_t local_tx_off,
         size_t remote_rx_off,
-        size_t nbytes);
+        size_t nbytes,
+        bool track_completion = false);
 
     bool wait_one_to_one_striped(
         uint32_t slot_idx,
@@ -1366,6 +1479,7 @@ protected:
         std::string* out_err = nullptr,
         bool* out_did_relay = nullptr);
     bool forward_island_b_subtree_ack_locked() noexcept;
+    void latch_ctrl_overrun(uint64_t expected, uint64_t observed, std::string* out_err);
     void note_data_plane_collective_sync() noexcept;
 
     void proxy_thread_loop();
@@ -1375,6 +1489,8 @@ protected:
     uint32_t               world_size_    = 0u;
     uint8_t*               slab_base_     = nullptr;
     DirectSlabLayout       layout_{};
+    size_t                 ar16_two_hop_max_bytes_ = 0u;
+    bool                   switch_pair_sge_ = false;
     DirectSlabMrInfo       local_mr_info_{};
     GpuDirectRingControl*  ring_ctrl_     = nullptr;
     AdaptiveProxyNapConfig nap_cfg_{};
@@ -1432,6 +1548,9 @@ protected:
     std::atomic<uint64_t> xor_7phase_ops_{0ULL};
 
 private:
+    template <bool PerDestination>
+    bool exchange_slices_16(const uint8_t* in_bytes, size_t shard_bytes, uint8_t* out_bytes);
+
     template <typename In, typename Out>
     bool allreduce_16(const In* input, Out* output, size_t n);
 
@@ -1447,23 +1566,39 @@ private:
         uint64_t seq = 0ULL;
         S16HcaRole rail = S16HcaRole::kSwitchRail0;
     };
-    bool defer_rx_credits_ = false;
+    bool rdma_schedule_ = false; // Hardware pacing, deferred credits and pooled copies
     std::array<std::array<DeferredRxCredit, kMaxFabricPeers>, kGpuDirectRingSlots> deferred_rx_credits_{};
 
     struct ReductionPool {
-        bool start(bool enable_pcore_pinning, std::string* out_err);
+        bool start(bool enable_pcore_pinning, size_t helpers, std::string* out_err);
         void stop() noexcept;
         template <typename Fn>
-        void run(size_t len, const Fn& fn);
+        void run(size_t len, const Fn& fn, size_t min_elems = 30721u);
+
+        size_t full_min_elems{};
+        size_t subtree8_min_elems{};
+        size_t final2_min_elems{};
 
         static constexpr uint32_t kSpinIterations = 4096u;
         static constexpr uint32_t kPinnedWorkerSpinIterations = 16000000u;
         static constexpr uint32_t kPinnedCallerSpinIterations = 1048576u;
+        static constexpr size_t kDecodeHelpers = 3u;
+        static constexpr size_t kBulkMinElems = 32768u;
+        static constexpr size_t kMaxHelpers = std::size(Gb10CpuAffinity::kGb10PcoreHelpers);
+        // Separate generations let the additional workers sleep through
+        // every decode dispatch without touching the completion counter.
+        struct alignas(64) Group {
+            std::atomic<uint32_t> generation{0u};
+            std::atomic<uint32_t> sleeping_workers{0u};
+            void wake() noexcept {
+                generation.fetch_add(1u, std::memory_order_seq_cst);
+                if (sleeping_workers.load(std::memory_order_seq_cst)) generation.notify_all();
+            }
+        } primary, bulk;
         bool pinned = false;
-        std::array<std::thread, 4> workers;
+        size_t worker_count = 0u;
+        std::array<std::thread, kMaxHelpers> workers;
         std::mutex dispatch_mu;
-        std::atomic<uint32_t> generation{0u};
-        std::atomic<uint32_t> sleeping_workers{0u};
         std::atomic<uint32_t> remaining{0u};
         std::atomic<bool> caller_sleeping{false};
         const void* context = nullptr;
@@ -1491,6 +1626,8 @@ struct SimHubTrafficSnapshot {
     uint64_t inline_blueflame_posts  = 0ULL;
     uint64_t dual_rail_striped_ops   = 0ULL;
     uint64_t xor_7phase_schedules    = 0ULL;
+    uint64_t switch_payload_posts    = 0ULL;
+    uint64_t switch_two_sge_posts    = 0ULL;
     uint64_t out_of_order_deliveries = 0ULL;
     uint64_t dropped_rail_wqes       = 0ULL;
 };

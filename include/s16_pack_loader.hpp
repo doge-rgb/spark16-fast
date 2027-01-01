@@ -53,6 +53,7 @@ bool check_root_disk_free_space_guard(
 
 /* Deterministic 64-bit FNV-1a cross-rank pack digest folded into StartupAgreement::pack_digest */
 uint64_t compute_pack_startup_digest(const S16PackHeader& hdr) noexcept;
+uint64_t include_companion_digest(uint64_t main_digest, const S16PackHeader& companion) noexcept;
 
 /* ============================================================================
  * 2. Pluggable Slab Allocator Hooks (cudaMalloc / cuMemCreate Hookable!)
@@ -118,6 +119,13 @@ public:
     const S16TensorEntry* find_entry(std::string_view name) const noexcept;
     const void* tensor_ptr(const S16TensorEntry& e) const noexcept;
     const void* tensor_ptr(std::string_view name) const noexcept;
+
+    // Validate the logical geometry as well as physical byte counts before
+    // handing out typed views or allowing an in-place expert permutation.
+    bool validate_dspark_layout(const S16ModelConfig& cfg, uint32_t rank, uint32_t world,
+                                bool prefixed, bool& replicated_w1, std::string* out_err = nullptr) const;
+    bool validate_gpu_experts(const S16ModelConfig& cfg, int32_t layer, bool& zero_copy,
+                              std::string* out_err = nullptr) const;
 
     const bf16_t* tensor_bf16(std::string_view name) const noexcept {
         const auto* e = find_entry(name);

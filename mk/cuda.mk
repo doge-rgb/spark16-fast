@@ -1,6 +1,16 @@
 # Phase 2B Track 4: GB10 Blackwell (sm_121a) CUDA Host Emulators, Planners & Static Auditor
 CUDA_TRACK_HEADERS := \
     $(PUBLIC_HEADERS) \
+    tests/moe_rounding.hpp \
+    include/s16_boundary_profile.hpp \
+    include/s16_decode_limits.hpp \
+    include/s16_decode_scheduler.hpp \
+    include/s16_spec_planner.hpp \
+    include/s16_ep16_repack.hpp \
+    include/s16_graph_cache.hpp \
+    include/s16_gpu_startup.hpp \
+    include/s16_gpu_engine.cuh \
+    src/cuda_runtime/sharded_verify.hpp \
     include/s16_cuda_host_stub.hpp \
     include/s16_ptx_sm121.cuh \
     include/s16_kernels.cuh
@@ -60,14 +70,29 @@ check-cuda-device-syntax: $(CUDA_TRACK_HEADERS) $(CUDA_DEVICE_SYNTAX_TUS)
 		echo "[CUDA-AST] $(CXX) -DS16_HOST_CUDA_SYNTAX_CHECK=1 -fsyntax-only $$tu"; \
 		$(CXX) $(CXXFLAGS) -DS16_HOST_CUDA_SYNTAX_CHECK=1 -x c++ -fsyntax-only $$tu || exit 1; \
 	done
+ifeq ($(BACKEND),direct)
+	$(CXX) $(CXXFLAGS) -DS16_DIRECT=1 -x c++ -fsyntax-only tests/test_cuda_sm121_gpu_parity.cu
+endif
 
-test-cuda-host: audit-sm121 check-cuda-device-syntax $(BUILD_DIR)/test_cuda_host_launchers
+$(BUILD_DIR)/test_sharded_verify_asan: tests/test_sharded_verify.cpp $(CUDA_TRACK_HEADERS) | $(BUILD_DIR)
+	$(CXX) $(SANITIZE_ASAN_FLAGS) $< -o $@ $(HOST_LIBS)
+
+$(BUILD_DIR)/test_sharded_verify_tsan: tests/test_sharded_verify.cpp $(CUDA_TRACK_HEADERS) | $(BUILD_DIR)
+	$(CXX) $(SANITIZE_TSAN_FLAGS) $< -o $@ $(HOST_LIBS)
+
+$(BUILD_DIR)/test_sharded_verify: tests/test_sharded_verify.cpp $(CUDA_TRACK_HEADERS) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $< -o $@ $(HOST_LIBS)
+
+test-cuda-host: audit-sm121 check-cuda-device-syntax $(BUILD_DIR)/test_cuda_host_launchers $(BUILD_DIR)/test_sharded_verify
+	./$(BUILD_DIR)/test_sharded_verify
 	./$(BUILD_DIR)/test_cuda_host_launchers
 
-test-cuda-host-asan: audit-sm121 check-cuda-device-syntax $(BUILD_DIR)/test_cuda_host_launchers_asan
+test-cuda-host-asan: audit-sm121 check-cuda-device-syntax $(BUILD_DIR)/test_cuda_host_launchers_asan $(BUILD_DIR)/test_sharded_verify_asan
+	./$(BUILD_DIR)/test_sharded_verify_asan
 	./$(BUILD_DIR)/test_cuda_host_launchers_asan
 
-test-cuda-host-tsan: audit-sm121 check-cuda-device-syntax $(BUILD_DIR)/test_cuda_host_launchers_tsan
+test-cuda-host-tsan: audit-sm121 check-cuda-device-syntax $(BUILD_DIR)/test_cuda_host_launchers_tsan $(BUILD_DIR)/test_sharded_verify_tsan
+	./$(BUILD_DIR)/test_sharded_verify_tsan
 	./$(BUILD_DIR)/test_cuda_host_launchers_tsan
 
 MODULE_TESTS      += test-cuda-host

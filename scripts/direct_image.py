@@ -142,6 +142,12 @@ def module(path, image):
     signatures = subprocess.check_output(['c++filt'], text=True, input='\n'.join(texts)+'\n')
     for (sym, text), signature in zip(texts.items(), signatures.splitlines(), strict=True):
         name = entry_name(signature)
+        # Enforce the resource contract on every cubin entry, including
+        # reference-only kernels that are omitted from the deployed image.
+        meta = global_info[text['info']]
+        require(meta[0x11] == meta[0x12] == 0 and meta.get(0x1e, 0) == 0, ('stack', sym))
+        smem = sections.get('.nv.shared.' + sym, {}).get('size', 0)
+        require(smem <= 101376, ('shared memory', sym, smem))
         if f'{path.stem}::{name}' in REFERENCE_ONLY:
             continue
         entry = symbols[text['info']]
@@ -171,12 +177,9 @@ def module(path, image):
                     and (space != 5 or size == 8), (sym, i, offset, size, space))
             end = offset + size
         require(end <= arg_size, ('argument overflow', sym))
-        meta = global_info[text['info']]
-        require(meta[0x11] == meta[0x12] == 0 and meta.get(0x1e, 0) == 0, ('stack', sym))
-        smem = sections.get('.nv.shared.' + sym, {}).get('size', 0)
         maximum = attrs.get(5, [1024, 1, 1])
         require(maximum[1:] == [1, 1] and 0 < maximum[0] <= 1024, maximum)
-        require(0 < meta[0x2f] <= 255 and smem <= 100 * 1024 and
+        require(0 < meta[0x2f] <= 255 and
                 attrs.get(0x4c, [0])[0] <= 1 and attrs.get(0x38, [0])[0] <= 2,
                 ('unsupported resource profile', sym))
         offset, size = append('.text.' + sym)

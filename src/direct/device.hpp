@@ -49,6 +49,9 @@ static_assert(sizeof(nv_ioctl_nvos33_parameters_with_fd) == 56);
 static_assert(sizeof(NVA06C_CTRL_GPFIFO_SCHEDULE_PARAMS) == 3);
 static_assert(offsetof(Nvc96fControl_struct, GPPut) == 0x8c);
 static constexpr u64 MiB = 1 << 20;
+constexpr u64 allocation_alignment(u64 n, bool borrowed = false) {
+    return n >= 2 * MiB && !borrowed ? 2 * MiB : 4096;
+}
 [[noreturn]] static void die(const char *s, u32 x = 0) {
     fprintf(stderr, "FAIL %s (%#x) last errno=%d %s\n", s, x, errno, strerror(errno));
     throw cudaErrorLaunchFailure;
@@ -293,7 +296,7 @@ struct Device {
     Allocation &allocate(u64 n, Kind kind, u64 fixed = 0, void *borrow = nullptr) {
         if (!n || n >= (1ull << 39))
             throw cudaErrorMemoryAllocation;
-        auto align = n >= 2 * MiB && !borrow ? 2 * MiB : 4096;
+        auto align = allocation_alignment(n, borrow != nullptr);
         auto span = round_up(n, align);
         u64 va = fixed ? fixed : heap;
         if (!fixed) {

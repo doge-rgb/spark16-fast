@@ -82,8 +82,8 @@ static void immutable_constants(Qmd &q) {
     for (unsigned i : {0u, 2u, 3u})
         FIELD(q, CONSTANT_BUFFER_INVALIDATE(i), 0);
 }
-// Only inside a dependent chain. The segment root after a host acquire
-// still invalidates both caches. PDL consumers also invalidate at the latch.
+// Only a PDL consumer that invalidates both caches on latch acquisition
+// may skip the ordinary invalidation. A QMD dependency alone is insufficient.
 static void retain_segment_data(Qmd &q) {
     FIELD(q, INVALIDATE_SHADER_DATA_CACHE, 0);
     FIELD(q, INVALIDATE_TEXTURE_DATA_CACHE, 0);
@@ -150,7 +150,7 @@ static void grid(Qmd &q, u64 cb, void *cpu, u64 image, const Launch &launch, con
     u32 threads = b.x * b.y * b.z;
     if (!g.x || g.x > 0x7fffffff || !g.y || !g.z || g.y > 65535 || g.z > 65535 || !threads || b.x > 1024 ||
         b.y > 1024 || b.z > 64 || threads > k.max_threads || threads > 1024 || k.arg_size > 1152 ||
-        launch.dynamic > 100 * 1024)
+        launch.dynamic > 101376u || std::max(k.smem, 1024u) + launch.dynamic > 102400u)
         throw cudaErrorInvalidValue;
     // .nv.shared already includes the 1 KiB reserved region if present.
     u32 smem = round_up(std::max(k.smem, 1024u) + launch.dynamic, 128);

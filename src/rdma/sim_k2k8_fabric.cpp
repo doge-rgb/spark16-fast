@@ -73,6 +73,8 @@ public:
     SimulatedK2K8Hub& operator=(const SimulatedK2K8Hub&) = delete;
 
     uint32_t world_size() const noexcept { return world_size_; }
+    bool supports_pair_sge() const noexcept { return !fault_cfg_.single_send_sge; }
+    bool rdma_schedule() const noexcept { return fault_cfg_.rdma_schedule; }
 
     void set_drop_rail(int32_t rail) noexcept {
         drop_rail_.store(rail, std::memory_order_release);
@@ -121,10 +123,17 @@ public:
         }
         /* A deferred non-inline read also pins the sender's slab. */
         drain_cv_.wait(lk, [&]() { return active_slab_users_[rank] == 0u; });
+        pending_reads_[rank] = 0u;
         ranks_[rank].slab_base  = nullptr;
         ranks_[rank].slab_bytes = 0u;
         ranks_[rank].fabric     = nullptr;
         startup_cv_.notify_all();
+    }
+
+    bool finish_tracked_writes(uint32_t rank, uint64_t timeout_ns) {
+        std::unique_lock<std::mutex> lk(mu_);
+        return drain_cv_.wait_for(lk, std::chrono::nanoseconds(timeout_ns),
+                                  [&] { return pending_reads_[rank] == 0u; });
     }
 
     bool post_chained_write_with_flag(
@@ -140,13 +149,17 @@ public:
         size_t remote_flag_off,
         uint64_t flag_seq_val,
         bool count_traffic,
-        std::string* out_err)
+        std::string* out_err,
+        RoceWriteOptions options)
     {
         if (src_rank >= world_size_ || dst_rank >= world_size_ || src_rank == dst_rank) {
             if (out_err) *out_err = "SimulatedK2K8Hub: invalid src/dst rank on QP post";
             return false;
         }
-        if (data_bytes > 0u && (local_data_off + data_bytes > src_slab_bytes)) {
+        const size_t span = options.pair_offset ? data_bytes / 2u : data_bytes;
+        if (span > src_slab_bytes || local_data_off > src_slab_bytes - span ||
+            (options.pair_offset && (!supports_pair_sge() || !span || (data_bytes & 1u) ||
+                options.pair_offset > src_slab_bytes - span || static_cast<uint32_t>(rail) >= 2u))) {
             if (out_err) *out_err = "SimulatedK2K8Hub: local TX offset out of Direct-MR bounds";
             return false;
         }
@@ -189,17 +202,27 @@ public:
         wqe.count_traffic   = count_traffic;
         wqe.data_bytes = data_bytes;
         if (fault_cfg_.defer_noninline_reads &&
-            data_bytes > S16ClusterTopology::kMaxBlueFlameInlineBytes) {
+            (options.pair_offset || data_bytes > S16ClusterTopology::kMaxBlueFlameInlineBytes)) {
             wqe.dma_src = src_slab + local_data_off;
+            if (options.pair_offset) wqe.dma_pair = src_slab + options.pair_offset;
+            wqe.tracked = options.track_completion;
         } else if (data_bytes > 0u) {
             wqe.payload.resize(data_bytes);
-            std::memcpy(wqe.payload.data(), src_slab + local_data_off, data_bytes);
+            std::memcpy(wqe.payload.data(), src_slab + local_data_off, span);
+            if (options.pair_offset) {
+                std::memcpy(wqe.payload.data() + span, src_slab + options.pair_offset, span);
+            }
         }
 
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (stop_) return false;
             if (wqe.dma_src && !ranks_[src_rank].registered) return false;
+            if (wqe.tracked) ++pending_reads_[src_rank];
+            if (count_traffic && data_bytes && static_cast<uint32_t>(rail) < 2u) {
+                ++switch_payload_posts_;
+                if (options.pair_offset) ++switch_two_sge_posts_;
+            }
             VirtualQp& qp = qps_[src_rank][dst_rank][static_cast<size_t>(rail)];
             qp.fifo.push_back(std::move(wqe));
             if (!qp.in_flight && !qp.queued_in_ready_list) {
@@ -279,6 +302,8 @@ private:
         size_t               remote_data_off = 0u;
         size_t               data_bytes      = 0u;
         const uint8_t*       dma_src         = nullptr;
+        const uint8_t*       dma_pair        = nullptr;
+        bool                 tracked         = false;
         std::vector<uint8_t> payload{};
         size_t               remote_flag_off = 0u;
         uint64_t             flag_seq_val    = 0ULL;
@@ -320,6 +345,9 @@ private:
 
     std::array<RankRegistration, kMaxFabricPeers> ranks_{};
     std::array<uint32_t, kMaxFabricPeers>         active_slab_users_{};
+    std::array<uint32_t, kMaxFabricPeers>         pending_reads_{};
+    uint64_t switch_payload_posts_ = 0u;
+    uint64_t switch_two_sge_posts_ = 0u;
     VirtualQp qps_[kMaxFabricPeers][kMaxFabricPeers][kMaxHcaRails]{};
     std::vector<QpKey> ready_qps_{};
 
@@ -365,9 +393,11 @@ public:
             }
             return false;
         }
-        if (!init_base_slab_state(topo, my_rank, coherent_slab_base, layout, nap_cfg, out_err)) {
+        if (!init_base_slab_state(topo, my_rank, coherent_slab_base, layout, nap_cfg, out_err,
+                                  hub_->rdma_schedule())) {
             return false;
         }
+        switch_pair_sge_ = hub_->supports_pair_sge();
         /* Use generous 60.0s watchdog default on host CPU simulation so heavy parallel
          * `make -j8` + TSan oversubscription never falsely trips timeout on healthy runs;
          * explicit rail-drop fault tests override `ring_control()->fault.timeout_ns`. */
@@ -415,6 +445,13 @@ public:
     }
 
 protected:
+    bool transport_finish_tracked_writes() noexcept override {
+        const auto timeout = __atomic_load_n(&ring_ctrl_->fault.timeout_ns, __ATOMIC_RELAXED);
+        if (hub_->finish_tracked_writes(my_rank_, timeout ? timeout : kDefaultRingTimeoutNs)) return true;
+        latch_fault(RingFaultStatus::kTimeout, my_rank_, S16HcaRole::kSwitchRail0, wire_op_seq_);
+        return false;
+    }
+
     bool transport_post_write_with_flag(
         uint32_t dst_rank,
         S16HcaRole rail,
@@ -424,7 +461,8 @@ protected:
         size_t remote_flag_off,
         uint64_t flag_seq_val,
         bool count_payload_traffic,
-        std::string* out_err) override
+        std::string* out_err,
+        RoceWriteOptions options) override
     {
         if (!hub_ || !registered_in_hub_) {
             if (out_err) *out_err = "SimulatedK2K8Fabric: transport not active";
@@ -443,15 +481,12 @@ protected:
             remote_flag_off,
             flag_seq_val,
             count_payload_traffic,
-            out_err);
+            out_err,
+            options);
         if (ok && count_payload_traffic && data_bytes > 0u) {
-            note_tx_accounting(rail, data_bytes);
+            note_tx_accounting(rail, data_bytes, !options.pair_offset);
         }
         return ok;
-    }
-
-    uint32_t transport_max_inline_bytes() const noexcept override {
-        return 288u; /* Probed ConnectX-7 BlueFlame max_inline_data */
     }
 
 private:
@@ -552,7 +587,11 @@ void SimulatedK2K8Hub::nic_worker_loop(uint64_t rng_seed) noexcept {
                 ((reinterpret_cast<uintptr_t>(dst_slab + wqe.remote_flag_off) % alignof(uint64_t)) == 0u);
 
             if (data_ok && flag_ok) {
-                if (wqe.data_bytes) {
+                if (wqe.dma_pair) {
+                    const size_t half = wqe.data_bytes / 2u;
+                    std::memcpy(dst_slab + wqe.remote_data_off, wqe.dma_src, half);
+                    std::memcpy(dst_slab + wqe.remote_data_off + half, wqe.dma_pair, half);
+                } else if (wqe.data_bytes) {
                     std::memcpy(
                         dst_slab + wqe.remote_data_off,
                         wqe.dma_src ? wqe.dma_src : wqe.payload.data(),
@@ -578,7 +617,8 @@ void SimulatedK2K8Hub::nic_worker_loop(uint64_t rng_seed) noexcept {
                 cv_.notify_one();
             }
             const bool src_idle = wqe.dma_src && --active_slab_users_[chosen.src] == 0u;
-            if (--active_slab_users_[chosen.dst] == 0u || src_idle) {
+            const bool sent = wqe.tracked && --pending_reads_[chosen.src] == 0u;
+            if (--active_slab_users_[chosen.dst] == 0u || src_idle || sent) {
                 drain_cv_.notify_all();
             }
         }
@@ -591,6 +631,8 @@ SimHubTrafficSnapshot SimulatedK2K8Hub::snapshot_traffic() const noexcept {
     snap.dropped_rail_wqes       = dropped_wqes_.load(std::memory_order_relaxed);
 
     std::lock_guard<std::mutex> lk(mu_);
+    snap.switch_payload_posts = switch_payload_posts_;
+    snap.switch_two_sge_posts = switch_two_sge_posts_;
     for (uint32_t r = 0u; r < world_size_; ++r) {
         if (ranks_[r].registered && ranks_[r].fabric != nullptr) {
             const auto* f = ranks_[r].fabric;
@@ -610,6 +652,8 @@ void SimulatedK2K8Hub::reset_traffic() noexcept {
     ooo_deliveries_.store(0ULL, std::memory_order_relaxed);
     dropped_wqes_.store(0ULL, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(mu_);
+    switch_payload_posts_ = 0u;
+    switch_two_sge_posts_ = 0u;
     for (uint32_t r = 0u; r < world_size_; ++r) {
         if (ranks_[r].registered && ranks_[r].fabric != nullptr) {
             ranks_[r].fabric->reset_local_traffic_counters();

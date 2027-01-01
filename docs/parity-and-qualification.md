@@ -12,7 +12,7 @@ Use one outcome per workload. Record the code revision, checkpoint revisions, pr
 
 | Outcome | Interpretation |
 | :--- | :--- |
-| **`PASS`** | The specific test met its acceptance criteria. For serving this includes HTTP 200, expected visible results, completed reasoning when enabled, zero RDMA faults, `MemAvailable >= 8 GiB` on each node and peak `acpitz <= 81.5 °C`. |
+| **`PASS`** | The specific test met its acceptance criteria. For serving this includes HTTP 200, expected visible results, completed reasoning when enabled, zero RDMA faults, `MemAvailable > 10 GiB` on each node and peak `acpitz <= 81.5 °C`. |
 | **`partial`** | A completed request missed an accuracy or cache requirement, such as a missing needle or zero cached tokens on a warm run. |
 | **`failed`** | An error, timeout, RDMA fault or invalid output prevented qualification. A length-limited response with zero visible tokens fails the quality gate. |
 | **`unsafe`** | A memory or temperature limit was violated. Stop the run and record the observed minimum headroom and peak temperature. |
@@ -60,7 +60,7 @@ Run `make test-all` on the host. The offline tests cover the following invariant
 
 ## 3. Live 16-Spark qualification protocol
 
-Track completion of each stage separately. The public scripts include synthetic tests and extended workloads. The matched live profile uses the read-only `part16` checkpoint, `EP=8` with `MoE-TP=2`, and a requested clock cap of `2,200 MHz`. Sample actual SM clocks during the workload.
+Track completion of each stage separately. The public scripts include synthetic tests and extended workloads. The matched live profile uses the read-only `part16` checkpoint with EP8/TP2 input shards and a requested clock cap of `2,200 MHz`. Verify effective EP2/TP8 in `/health`, a BF16 target LM head and unanimous `S16_MLA_QA_SHARD=1`. Sample actual SM clocks during the workload.
 
 ```mermaid
 flowchart TD
@@ -91,4 +91,5 @@ flowchart TD
      4. Greedy top-1 agreement across the four cases must reach `99.0%`.
 3. **Quality.** Require `4/4` on `math_reasoning`, `python_codegen`, `chinese_qa` and `multi_turn_tools`. Check that reasoning closes, that a visible answer or tool call is emitted and that the second turn preserves reasoning and tool context. Record finish reasons and distinct reasoning and visible token counts.
 4. **Retrieval and prefill.** For `8K`, `32K` and `65K`, use a fresh cache namespace for the cold request and a matching prefix for the warm request. Require all three needles and a verified warm cache hit. Report client TTFT, actual prompt and cached token counts, and counter deltas across the 64 HCAs and management interfaces separately. The public [qualification script](../scripts/qualify_spark16.py) includes a separate single-needle test extending to 1M tokens.
-5. **Matched throughput.** At `C=1`, compare `W=1` with tree verification using both greedy decoding with seed 42 and sampling with `temperature=1.0` and `top_p=0.95`. Sweep `C=1, 4, 8, 16, 32, 64`. Report achieved concurrency, accepted tokens per step, step latency, generated tokens per second and the measurement boundary. Compare like workloads only. Record clock samples, peak VRM temperature, minimum available memory and RDMA fault counts for each run.
+5. **Width parity.** On an idle Direct cluster run `python3 scripts/qualify_spark16.py --suite width --ep-size 2 --width 24 --json`. Repeat with experimental EP1 and retained EP8 after restarting in each layout. Each run compares SHA-256 of token IDs, finish reason and assistant message within that layout for three prompts in greedy and seeded modes. The gate verifies that the draft counter increases only for the wider run. The requested width is a cap, and the planner can use fewer nodes.
+6. **Matched throughput.** At `C=1`, compare `W=1` with tree verification using both greedy decoding with seed 42 and sampling with `temperature=1.0` and `top_p=0.95`. Sweep `C=1, 4, 8, 16, 32, 64`. Report achieved concurrency, accepted tokens per step, step latency, generated tokens per second and the measurement boundary. Compare like workloads only. Record clock samples, peak VRM temperature, minimum available memory and RDMA fault counts for each run.

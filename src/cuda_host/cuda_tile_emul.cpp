@@ -448,6 +448,11 @@ const std::vector<KernelSmemSpec>& query_all_sm121_kernel_smem_specs() {
         {"s16_moe_router_topk16_csr_1cta_kernel",          "kernels/s16_latent_moe_mxfp4_sm121.cu",      sizeof(MoeRouterCsr1CtaSmem),  256u,   1u},
         {"s16_moe_lpt144_w13_situ_quant_kernel",           "kernels/s16_latent_moe_mxfp4_sm121.cu",      sizeof(MoeLptMxfp4TileSmem),   256u, 144u},
         {"s16_moe_lpt144_w2_mxfp4_kernel",                 "kernels/s16_latent_moe_mxfp4_sm121.cu",      sizeof(MoeLptMxfp4TileSmem),   256u, 192u},
+        {"s16_moe_lpt144_w2_k192_nosplit_kernel<16>",      "kernels/s16_latent_moe_mxfp4_sm121.cu",     2u * sizeof(MoeW2K192Smem<16u>), 256u, 384u},
+        {"s16_moe_lpt144_w2_k192_nosplit_kernel<32>",      "kernels/s16_latent_moe_mxfp4_sm121.cu",     2u * sizeof(MoeW2K192Smem<32u>), 256u, 240u},
+        {"s16_moe_lpt144_w2_k192_nosplit_kernel<64>",      "kernels/s16_latent_moe_mxfp4_sm121.cu",     2u * sizeof(MoeW2K192Smem<64u>), 256u,  96u},
+        {"s16_moe_lpt144_w2_k384_nosplit_kernel<true,128>", "kernels/s16_latent_moe_mxfp4_sm121.cu",     2u * sizeof(MoeW2K384Smem<16u>), 256u, 384u},
+        {"s16_moe_lpt144_w2_k384_nosplit_kernel<false,64>", "kernels/s16_latent_moe_mxfp4_sm121.cu",     2u * sizeof(MoeW2K384Smem<32u>), 256u, 240u},
         {"s16_gemm_mxfp8_tma_wormhole_kernel",             "kernels/s16_latent_moe_mxfp4_sm121.cu",      sizeof(DenseGemmTma2StageSmem),128u, 144u},
         {"s16_lmhead_cert_stage1_bounds_kernel",           "kernels/s16_dspark_lmhead_vision_sm121.cu",  sizeof(CertifiedLmHeadSmem),      256u,  96u},
         {"s16_dspark_swa2048_gqa_block7_kernel",           "kernels/s16_dspark_lmhead_vision_sm121.cu",  sizeof(DsparkSwaGqaSmem),          64u,  48u},
@@ -1263,11 +1268,10 @@ void emulate_moe_router_topk16_lpt(
     uint32_t hidden_size,
     uint32_t num_experts,
     uint32_t top_k,
-    uint32_t local_expert_begin,
-    uint32_t num_local_experts,
+    MoeExpertRange experts,
     float routed_scaling_factor)
 {
-    std::vector<uint32_t> local_counts(num_local_experts, 0u);
+    std::vector<uint32_t> local_counts(experts.size(), 0u);
     std::vector<float> probs(num_experts);
     std::vector<float> biased(num_experts);
 
@@ -1307,14 +1311,14 @@ void emulate_moe_router_topk16_lpt(
             const uint16_t gid = chosen[k];
             out_topk_ids[static_cast<size_t>(m) * top_k + k]     = gid;
             out_topk_weights[static_cast<size_t>(m) * top_k + k] = probs[gid] * inv_sum;
-            if (gid >= local_expert_begin && gid < (local_expert_begin + num_local_experts)) {
-                local_counts[gid - local_expert_begin] += 1u;
+            if (const auto lid = experts.local(gid); lid < experts.size()) {
+                local_counts[lid] += 1u;
             }
         }
     }
 
     (void)plan_moe_lpt_schedule(
-        local_counts.data(), num_local_experts,
+        local_counts.data(), experts.size(),
         S16_K31_MOE_INTERMEDIATE_SIZE, S16_K31_ROUTED_EXPERT_HIDDEN_SIZE,
         out_lpt_active_exps);
 }
@@ -1383,7 +1387,7 @@ void transform_shard_node_logits(
     bool grammar_armed,
     bool dead_grammar_global,
     const ShardedGpuSamplingParams& params,
-    std::vector<float>& out_scaled_logits)
+    std::vector<float>& out_penalized_logits)
 {
     uint16_t path[kMaxWireTreeNodes]{};
     const uint32_t plen = tree_cmd.extract_root_to_leaf_path(node_u, path);
@@ -1393,8 +1397,7 @@ void transform_shard_node_logits(
         anc_toks[i] = tree_cmd.nodes[path[i + 1u]].token_id;
     }
 
-    const float inv_t = (tree_cmd.temperature > 1e-7f) ? (1.0f / tree_cmd.temperature) : 1.0f;
-    out_scaled_logits.assign(V_local, -std::numeric_limits<float>::infinity());
+    out_penalized_logits.assign(V_local, -std::numeric_limits<float>::infinity());
 
     const uint32_t* g_node = (grammar_armed && per_node_grammar_bits != nullptr)
         ? (per_node_grammar_bits + static_cast<size_t>(node_u) * global_words_per_row)
@@ -1431,7 +1434,7 @@ void transform_shard_node_logits(
         if (cnt > 0u) {
             lv -= (params.frequency_penalty * static_cast<float>(cnt) + params.presence_penalty);
         }
-        out_scaled_logits[vl] = lv * inv_t;
+        out_penalized_logits[vl] = lv;
     }
 }
 
@@ -1477,7 +1480,8 @@ void emulate_16way_sharded_gpu_gumbel_max(
         const uint64_t seq_pos =
             static_cast<uint64_t>(tree_cmd.base_pos) + tree_cmd.nodes[u].depth;
 
-        std::vector<float> shard_scaled;
+        std::vector<std::vector<float>> shards(nranks);
+        float maximum = -INFINITY;
         for (uint32_t r = 0u; r < nranks; ++r) {
             const uint32_t v_off = r * V_local;
             transform_shard_node_logits(
@@ -1485,16 +1489,20 @@ void emulate_16way_sharded_gpu_gumbel_max(
                 full_raw_logits + static_cast<size_t>(u) * vocab_size + v_off,
                 V_local, v_off, g_words, base_gen_counts,
                 per_node_grammar_bits, g_armed, dead_grammar, params,
-                shard_scaled);
-
+                shards[r]);
+            for (float lv : shards[r]) maximum = std::max(maximum, lv);
+        }
+        const double inv_t = tree_cmd.temperature > 0.f ? 1.0 / tree_cmd.temperature : 1.0;
+        for (uint32_t r = 0u; r < nranks; ++r) {
+            const uint32_t v_off = r * V_local;
             float   best_g = -std::numeric_limits<float>::infinity();
             int32_t best_t = -1;
             for (uint32_t vl = 0u; vl < V_local; ++vl) {
-                const float z = shard_scaled[vl];
+                const float z = shards[r][vl];
                 if (!std::isfinite(z)) continue;
                 const uint32_t gv = v_off + vl;
                 const double u_f64 = host_philox4x32_uniform_f64(s_seed, seq_pos, gv, kDomainGumbel);
-                const float g_sc   = static_cast<float>(static_cast<double>(z) - std::log(-std::log(u_f64)));
+                const float g_sc = centered_gumbel_score(z, maximum, inv_t, -std::log(-std::log(u_f64)));
                 const int32_t gid  = static_cast<int32_t>(gv);
                 if (g_sc > best_g || (g_sc == best_g && (best_t < 0 || gid < best_t))) {
                     best_g = g_sc;
@@ -1506,8 +1514,8 @@ void emulate_16way_sharded_gpu_gumbel_max(
     }
 
     if (out_pair_ag16_bytes != nullptr) {
-        /* 16 ranks x 8 B/row PAIR_AG16 payload */
-        *out_pair_ag16_bytes = static_cast<size_t>(W) * nranks * sizeof(ShardedGumbelWinner);
+        /* One row maximum and one winner per rank. */
+        *out_pair_ag16_bytes = static_cast<size_t>(W) * nranks * (sizeof(float) + sizeof(ShardedGumbelWinner));
     }
 
     /* Reduce 16 x 8 B/row winners and walk speculative tree */
@@ -1634,6 +1642,23 @@ void emulate_16way_sharded_gpu_nucleus_tree_verify(
         if (total_valid == 0u || !std::isfinite(global_max)) {
             node_kept_win[u] = ShardedGumbelWinner{0.0f, 0};
             continue;
+        }
+
+        if (tree_cmd.temperature > 0.f) {
+            const double inv_t = 1.0 / tree_cmd.temperature;
+            total_valid = 0;
+            global_min = 0;
+            for (auto& shard : shard_z) {
+                for (auto& z : shard) {
+                    const double scaled = (static_cast<double>(z) - global_max) * inv_t;
+                    z = scaled < -87.0 ? -INFINITY : static_cast<float>(scaled);
+                    if (std::isfinite(z)) {
+                        global_min = std::min(global_min, z);
+                        ++total_valid;
+                    }
+                }
+            }
+            global_max = 0;
         }
 
         /* Step 2: Optional distributed Top-K (64 B/row 16-bin count AR16 zoom, 0 vocab AllGather!) */

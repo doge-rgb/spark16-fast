@@ -753,11 +753,7 @@ bool ShardedModelWeights::load_from_s16p_file(
             if (dst != S16_OK) {
                 return false;
             }
-            if (dedicated_dsp_loader.header().world_size != world_sz ||
-                dedicated_dsp_loader.header().rank != my_rank) {
-                if (out_err) *out_err = "DSpark .s16p rank/world_size mismatch";
-                return false;
-            }
+            pack_digest = pack::include_companion_digest(pack_digest, dedicated_dsp_loader.header());
             dsp_src = &dedicated_dsp_loader;
             dsp_prefixed =
                 (dsp_src->find_entry(pack::dspark_tensor_name(S16_DSPARK_PAT_FC_WEIGHT, -1, true)) != nullptr);
@@ -771,6 +767,9 @@ bool ShardedModelWeights::load_from_s16p_file(
         }
 
         if (dsp_src != nullptr) {
+            bool replicated_w1 = false;
+            if (!dsp_src->validate_dspark_layout(cfg, my_rank, world_sz, dsp_prefixed, replicated_w1, out_err))
+                return false;
             const uint32_t H_d   = cfg.dspark_hidden_size;
             const uint32_t F_loc = cfg.dspark_fusion_in_dim() / W;
             const uint32_t Q_loc = (cfg.dspark_num_q_heads / W) * cfg.dspark_head_dim;
@@ -982,6 +981,7 @@ bool ensure_slot_pages_for_pos_ex(
     if (slot >= store.slot_page_tables.size()) return false;
 
     const uint32_t needed_blocks = (max_pos / kKvPageTokens) + 1u;
+    if (needed_blocks > store.kv_vmm.max_pages()) return false;
     auto& pt = store.slot_page_tables[slot];
     while (pt.size() < needed_blocks) {
         uint32_t pid = store.kv_vmm.alloc_page();
@@ -1154,7 +1154,7 @@ bool DistributedKvKdaStore::restore_kda_snapshot(uint32_t slot, uint32_t snap_id
  * 3. Multimodal Image Encoding (`MoonViT3d` + `PatchMergerMLPV2`)
  * ============================================================================ */
 
-void encode_multimodal_images_into_slot(
+bool encode_multimodal_images_into_slot(
     const S16ModelConfig& cfg,
     const ShardedModelWeights& weights,
     DistributedKvKdaStore& state,
@@ -1163,7 +1163,7 @@ void encode_multimodal_images_into_slot(
     uint32_t num_images)
 {
     if (slot >= state.slot_visual_embeds.size() || !image_refs_raw || num_images == 0u || !cfg.has_vision) {
-        return;
+        return false;
     }
     const auto* imgs = static_cast<const s16_image_ref_t*>(image_refs_raw);
     auto& dst_embeds = state.slot_visual_embeds[slot];
@@ -1176,7 +1176,7 @@ void encode_multimodal_images_into_slot(
         weights.vision.mm_proj_0.empty() ||
         weights.vision.mm_proj_2.empty() ||
         weights.vision.mm_post_norm.empty()) {
-        return;
+        return false;
     }
 
     cpu_ref::VisionWeightsView vw{};
@@ -1234,6 +1234,7 @@ void encode_multimodal_images_into_slot(
             rgb_chw_t.data(), tf, hp, wp, &vw, mm_out_bf16.data(), cfg);
         dst_embeds.insert(dst_embeds.end(), mm_out_bf16.begin(), mm_out_bf16.end());
     }
+    return true;
 }
 
 /* ============================================================================
@@ -1259,7 +1260,6 @@ bool execute_distributed_forward(
     // Match the scalar MLA and MoE oracles at BF16 rounding boundaries.
 #pragma clang fp contract(off)
 #endif
-    (void)topo;
     if (!rows || num_rows == 0u) return false;
 
     const uint32_t W = weights.world_size;
@@ -2203,8 +2203,15 @@ bool execute_distributed_forward(
                     pair_partial_batch.assign(static_cast<size_t>(num_rows) * topk * H_lat, 0.0f);
                 }
 
+                // Replicated decode reduces rank-local expert sums before BF16
+                // rounding. A single left fold can cross a BF16 midpoint, so
+                // the unsharded CPU oracle mirrors those 16 logical ranks.
+                const bool emulate_ep16 = W == 1u && !sp16_ep16_prefill_mode &&
+                                          cfg.num_experts >= 16u && cfg.num_experts % 16u == 0u;
+                std::vector<std::array<float, 16>> partials(emulate_ep16 ? H_lat : 0u);
                 for (uint32_t t = 0u; t < num_rows; ++t) {
                     const bf16_t* z_t = zin_all_b.data() + static_cast<size_t>(t) * H_lat;
+                    if (emulate_ep16) std::fill(partials.begin(), partials.end(), std::array<float, 16>{});
                     /* Iterate top-k in ascending expert_id order (moe_router_noaux_tc_ref sorts ascending) */
                     for (uint32_t k = 0u; k < topk; ++k) {
                         const uint32_t eid = sel[t].expert_ids[k];
@@ -2234,10 +2241,17 @@ bool execute_distributed_forward(
                         } else {
                             const float rw = sel[t].weights[k];
                             float* dst = z_routed_ep.data() + static_cast<size_t>(t) * H_lat;
+                            const uint32_t owner = emulate_ep16 ? eid / (cfg.num_experts / 16u) : 0u;
                             for (uint32_t d = 0u; d < H_lat; ++d) {
-                                dst[d] += rw * bf16_t::from_float(w2_partial_f[d]).to_float();
+                                float& sum = emulate_ep16 ? partials[d][owner] : dst[d];
+                                sum += rw * bf16_t::from_float(w2_partial_f[d]).to_float();
                             }
                         }
+                    }
+                    if (emulate_ep16) {
+                        float* dst = z_routed_ep.data() + static_cast<size_t>(t) * H_lat;
+                        for (uint32_t d = 0u; d < H_lat; ++d)
+                            dst[d] = canonical_tree_sum_f32_16(partials[d].data(), topo);
                     }
                 }
 

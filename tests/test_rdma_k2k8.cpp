@@ -3,8 +3,8 @@
  *
  * Phase 2B Track 2 Unit & Integration Verification Suite:
  *   1. Lockless Thread-Domain Extended Verbs (`RoceHcaDomainT<MockOps>`):
- *      - BlueFlame `max_inline_data` probing `{288, 256, 128, 64}`
- *      - Single-doorbell chained `[RDMA_WRITE(payload), RDMA_WRITE(INLINE 8B seq)]`
+ *      - BlueFlame `max_inline_data` probing `{512, 256, 64, 0}`
+ *      - Single-doorbell chained `[RDMA_WRITE(payload), RDMA_WRITE(8B seq)]`
  *      - Bounded `ENOMEM` CQ-draining retry + `abort_flag`
  *      - Automatic `EOPNOTSUPP` / `ENOSYS` fallback to legacy `ibv_create_qp`
  *      - Strict reverse-order teardown (`qp -> mr -> cq -> parent_pd -> td -> base_pd -> ctx`)
@@ -88,8 +88,16 @@ struct MockVerbsState {
     bool                     fail_td_eopnotsupp    = false;
     bool                     fail_parent_pd        = false;
     bool                     fail_qp_ex_eopnotsupp = false;
-    uint32_t                 max_supported_inline  = 288u;
+    uint32_t                 max_supported_inline  = 512u;
+    uint32_t                 queried_inline        = UINT32_MAX;
+    std::vector<uint32_t>    probes;
+    uint64_t                 last_flag             = 0u;
+    bool                     last_inline_payload   = false;
     uint32_t                 inject_enomem_count   = 0u;
+    bool                     inject_partial        = false;
+    uint32_t                 payload_writes        = 0u;
+    uint32_t                 flag_writes           = 0u;
+    s16::RoceWcError         wc_error{};
     uint32_t                 cqe_available         = 0u;
     uint32_t                 live_qps              = 0u;
     uint32_t                 live_mrs              = 0u;
@@ -228,14 +236,16 @@ struct MockVerbsOps {
         uint32_t& inout_inline,
         int& err_out) const noexcept
     {
+        st->probes.push_back(inout_inline);
         if (st->fail_qp_ex_eopnotsupp) {
             err_out = EOPNOTSUPP;
             return nullptr;
         }
         if (inout_inline > st->max_supported_inline) {
-            err_out = EINVAL;
+            err_out = inout_inline == 512u ? EOPNOTSUPP : EINVAL;
             return nullptr;
         }
+        if (st->queried_inline != UINT32_MAX) inout_inline = st->queried_inline;
         err_out = 0;
         ++st->live_qps;
         st->lifecycle_log.emplace_back("create_qp_ex");
@@ -248,9 +258,11 @@ struct MockVerbsOps {
         const s16::RoceQpInitConfig&,
         uint32_t& inout_inline) const noexcept
     {
+        st->probes.push_back(inout_inline);
         if (inout_inline > st->max_supported_inline) {
             return nullptr;
         }
+        if (st->queried_inline != UINT32_MAX) inout_inline = st->queried_inline;
         ++st->live_qps;
         st->lifecycle_log.emplace_back("create_qp_legacy");
         return new MockHandle{8u};
@@ -264,41 +276,97 @@ struct MockVerbsOps {
     }
 
     int post_write_with_flag_ex(
-        QpExPtr, const s16::RoceChainedWriteFlagReq& r, bool) const noexcept
+        QpExPtr, const s16::RoceChainedWriteFlagReq& r, bool inline_payload) const noexcept
     {
         if (st->inject_enomem_count > 0u) {
             --st->inject_enomem_count;
             return ENOMEM;
         }
+        st->last_inline_payload = inline_payload;
+        st->last_flag = r.flag_source ? *r.flag_source : r.flag_seq_val;
         if (r.signal_flag) ++st->cqe_available;
         return 0;
     }
 
     int post_write_with_flag_legacy(
-        QpPtr, const s16::RoceChainedWriteFlagReq& r, bool) const noexcept
+        QpPtr, const s16::RoceChainedWriteFlagReq& r, bool inline_payload,
+        s16::RoceLegacyRetry& retry) const noexcept
     {
-        if (st->inject_enomem_count > 0u) {
-            --st->inject_enomem_count;
-            return ENOMEM;
-        }
-        if (r.signal_flag) ++st->cqe_available;
-        return 0;
+        MockHandle data{}, flag{};
+        return retry.post(r.data_bytes ? &data : &flag, &flag, [&](MockHandle* first, MockHandle** bad) {
+            if (st->inject_enomem_count) {
+                --st->inject_enomem_count;
+                if (first == &data && st->inject_partial) ++st->payload_writes;
+                *bad = st->inject_partial ? &flag : first;
+                return ENOMEM;
+            }
+            if (first == &data) ++st->payload_writes;
+            ++st->flag_writes;
+            st->last_inline_payload = inline_payload;
+            st->last_flag = r.flag_source ? *r.flag_source : r.flag_seq_val;
+            if (r.signal_flag) ++st->cqe_available;
+            return 0;
+        });
     }
 
-    int poll_cq_batch(CqPtr, uint32_t max_wcs, uint32_t& out_verr) const noexcept {
-        out_verr = 0u;
+    int poll_cq_batch(CqPtr, uint32_t max_wcs, s16::RoceWcError& error) const noexcept {
+        if (st->wc_error.status) {
+            const s16::RoceWcError batch[] = {{}, st->wc_error, {9u, 0xacu, 999u, 33u}};
+            return s16::roce_check_wc_batch(batch, 3, error);
+        }
         const uint32_t n = std::min(st->cqe_available, max_wcs);
         st->cqe_available -= n;
         return static_cast<int>(n);
     }
 };
 
+void test_legacy_bad_wr_and_completion_provenance() {
+    using namespace s16;
+    alignas(64) uint8_t slab[1024]{};
+    for (bool partial : {false, true}) {
+        MockVerbsState st{};
+        RoceHcaDomainT<MockVerbsOps> dom(MockVerbsOps{&st});
+        S16_CHECK(dom.init_hca_and_direct_mr("mock", slab, sizeof(slab), 256u, false));
+        uint32_t qp = 0u;
+        S16_CHECK(dom.create_peer_qp(1u, {}, qp));
+        S16_CHECK(!dom.qp_slot(qp).uses_qp_ex);
+        RoceChainedWriteFlagReq req{};
+        req.local_data_addr = reinterpret_cast<uint64_t>(slab);
+        req.data_bytes = sizeof(slab);
+        req.flag_seq_val = 19u;
+        req.signal_flag = true;
+        st.inject_partial = partial;
+        st.inject_enomem_count = 3u;
+        S16_CHECK(dom.post_chained_write_with_flag(qp, req));
+        S16_CHECK(dom.stats().enomem_retries == 3u && dom.stats().posts_legacy == 1u);
+        S16_CHECK(st.payload_writes == 1u && st.flag_writes == 1u && st.last_flag == 19u);
+        S16_CHECK(dom.poll_send_cq() == 1 && dom.pending_signaled_sends() == 0u);
+
+        st.wc_error = {12u, 0x68u, (7ULL << 56u) | 123u, 47u};
+        for (bool from_post : {false, true}) {
+            RoceWcError error{};
+            if (from_post) {
+                st.inject_enomem_count = 1u;
+                S16_CHECK(!dom.post_chained_write_with_flag(qp, req, nullptr, &error));
+            } else {
+                S16_CHECK(dom.poll_send_cq(8u, &error) == -1);
+            }
+            S16_CHECK(error.status == 12u && error.vendor_err == 0x68u);
+            S16_CHECK(error.wr_id == st.wc_error.wr_id && error.qp_num == 47u);
+        }
+    }
+    RoceLegacyRetry retry{};
+    MockHandle head{}, flag{};
+    // Missing bad_wr gives no safe retry boundary.
+    S16_CHECK(retry.post(&head, &flag, [](auto*, auto**) { return ENOMEM; }) == EIO);
+}
+
 void test_td_verbs_probing_fallback_and_reverse_teardown() {
     using namespace s16;
 
     alignas(64) uint8_t dummy_slab[4096]{};
 
-    /* Case A: Full TD + QP_EX path, inline cap 256 (rejects 288 -> probes 256!), ENOMEM retry,
+    /* Case A: Full TD + QP_EX path, inline cap 256, ENOMEM retry,
      * and strict reverse-order teardown verification (`qp -> mr -> cq -> parent_pd -> td -> base_pd -> ctx`) */
     {
         MockVerbsState st{};
@@ -339,6 +407,15 @@ void test_td_verbs_probing_fallback_and_reverse_teardown() {
         S16_CHECK(dom.stats().posts_td_ex == 2u);
         S16_CHECK(dom.stats().inline_payloads == 1u);
 
+        // A local pair must stay a single, non-inline payload WR even
+        // when the two fragments are individually small enough to inline.
+        req.local_pair_addr = reinterpret_cast<uint64_t>(dummy_slab + 2048);
+        req.data_bytes = 127u;
+        S16_CHECK(!dom.post_chained_write_with_flag(qp1, req));
+        req.data_bytes = 128u;
+        S16_CHECK(dom.post_chained_write_with_flag(qp1, req));
+        S16_CHECK(dom.stats().posts_td_ex == 3u && dom.stats().inline_payloads == 1u);
+
         /* Abort-flag short-circuit during ENOMEM */
         st.inject_enomem_count = 10u;
         std::atomic<bool> abort_now{true};
@@ -365,7 +442,7 @@ void test_td_verbs_probing_fallback_and_reverse_teardown() {
         S16_CHECK(st.lifecycle_log == expected_teardown);
     }
 
-    /* Case B: EOPNOTSUPP fallback on `alloc_td` AND on `create_qp_ex` + 128B inline probe */
+    /* Case B: EOPNOTSUPP fallback on alloc_td and create_qp_ex. */
     for (int mode = 0; mode < 3; ++mode) {
         MockVerbsState st{};
         st.max_supported_inline  = 128u;
@@ -378,7 +455,7 @@ void test_td_verbs_probing_fallback_and_reverse_teardown() {
         uint32_t qp0 = 0u;
         S16_CHECK(dom.create_peer_qp(2u, RoceQpInitConfig{}, qp0));
         S16_CHECK(!dom.stats().td_active);
-        S16_CHECK(dom.stats().probed_inline_bytes == 128u);
+        S16_CHECK(dom.stats().probed_inline_bytes == 64u);
 
         RoceChainedWriteFlagReq req{};
         req.local_data_addr = reinterpret_cast<uint64_t>(dummy_slab);
@@ -386,9 +463,93 @@ void test_td_verbs_probing_fallback_and_reverse_teardown() {
         req.flag_seq_val    = 7ULL;
         S16_CHECK(dom.post_chained_write_with_flag(qp0, req));
         S16_CHECK(dom.stats().posts_legacy == 1u);
+        req.local_pair_addr = reinterpret_cast<uint64_t>(dummy_slab + 2048);
+        S16_CHECK(dom.post_chained_write_with_flag(qp0, req));
+        S16_CHECK(dom.stats().posts_legacy == 2u && dom.stats().inline_payloads == 1u);
+        RoceQpInitConfig single{};
+        single.max_send_sge = 1u;
+        uint32_t qp1 = 0u;
+        S16_CHECK(dom.create_peer_qp(3u, single, qp1));
+        S16_CHECK(!dom.post_chained_write_with_flag(qp1, req));
+        S16_CHECK(dom.post_chained_write_with_flag(qp0, req));
         dom.teardown_reverse_order();
         S16_CHECK(!st.ebusy_order_violation);
         S16_CHECK(st.live_ctxs == 0u && st.live_tds == 0u && st.live_parent_pds == 0u);
+    }
+
+    // Exercise every rung on both verbs paths. A zero grant still carries
+    // the sequence through a registered SGE, even for credit-only posts.
+    constexpr std::array<uint32_t, 4> caps{512u, 256u, 64u, 0u};
+    for (const bool extended : {false, true}) {
+        for (size_t i = 0; i < caps.size(); ++i) {
+            MockVerbsState st{};
+            st.max_supported_inline = caps[i];
+            RoceHcaDomainT<MockVerbsOps> dom(MockVerbsOps{&st});
+            S16_CHECK(dom.init_hca_and_direct_mr("mock", dummy_slab, sizeof(dummy_slab), 256u, extended));
+            uint32_t qp = 0u;
+            S16_CHECK(dom.create_peer_qp(1u, {}, qp));
+            S16_CHECK(st.probes.size() == i + 1u && std::equal(st.probes.begin(), st.probes.end(), caps.begin()));
+            S16_CHECK(dom.qp_slot(qp).uses_qp_ex == extended);
+            S16_CHECK(dom.qp_slot(qp).max_inline_data == caps[i]);
+            RoceChainedWriteFlagReq req{};
+            req.local_data_addr = reinterpret_cast<uint64_t>(dummy_slab);
+            req.local_data_lkey = dom.lkey();
+            if (!caps[i]) {
+                S16_CHECK(!dom.post_chained_write_with_flag(qp, req));
+                req.flag_source = reinterpret_cast<uint64_t*>(dummy_slab + 2048);
+            }
+            uint32_t inline_count = 0u;
+            for (uint32_t n : {0u, 64u, 448u, 455u, 512u, 513u, 910u}) {
+                req.data_bytes = n;
+                ++req.flag_seq_val;
+                S16_CHECK(dom.post_chained_write_with_flag(qp, req));
+                S16_CHECK(st.last_flag == req.flag_seq_val);
+                if (n && n <= caps[i]) ++inline_count;
+                S16_CHECK(dom.stats().inline_payloads == inline_count);
+                if (!caps[i]) S16_CHECK(!st.cqe_available && !dom.pending_signaled_sends());
+            }
+            // A later QP can have a different grant. In particular, zero
+            // on the first QP must remain the conservative domain minimum.
+            st.max_supported_inline = 512u;
+            st.queried_inline = 480u;
+            S16_CHECK(dom.create_peer_qp(3u, {}, qp));
+            S16_CHECK(dom.qp_slot(qp).max_inline_data == 480u);
+            S16_CHECK(dom.stats().probed_inline_bytes == std::min(480u, caps[i]));
+            req.flag_source = nullptr;
+            for (uint32_t bytes : {455u, 480u, 481u, 512u}) {
+                req.data_bytes = bytes;
+                S16_CHECK(dom.post_chained_write_with_flag(qp, req));
+                S16_CHECK(st.last_inline_payload == (bytes <= 480u));
+            }
+        }
+    }
+}
+
+void test_connectx7_rdma_write_inline_limit() {
+    using namespace s16;
+    alignas(64) uint8_t slab[1024]{};
+    for (bool extended : {false, true}) {
+        MockVerbsState st{};
+        st.queried_inline = 956u; // mlx5 reports the larger SEND capability.
+        RoceHcaDomainT<MockVerbsOps> dom(MockVerbsOps{&st});
+        S16_CHECK(dom.init_hca_and_direct_mr("mock", slab, sizeof(slab), 256u, extended));
+        uint32_t qp = 0u;
+        S16_CHECK(dom.create_peer_qp(1u, {}, qp));
+        S16_CHECK(st.probes.size() == 1u && st.probes.front() == 512u);
+        S16_CHECK(dom.qp_slot(qp).max_inline_data == 956u);
+        S16_CHECK(dom.qp_slot(qp).uses_qp_ex == extended);
+        RoceChainedWriteFlagReq req{};
+        req.local_data_addr = reinterpret_cast<uint64_t>(slab);
+        req.local_data_lkey = dom.lkey();
+        // Both verbs paths use inline_payload to set IBV_SEND_INLINE.
+        // A 217-token command occupies 948–956 bytes including the envelope.
+        for (uint32_t n : {448u, 948u, 512u, 956u, 8u, 513u}) {
+            req.data_bytes = n;
+            ++req.flag_seq_val;
+            S16_CHECK(dom.post_chained_write_with_flag(qp, req));
+            S16_CHECK(st.last_inline_payload == (n <= 512u));
+            S16_CHECK(st.last_flag == req.flag_seq_val);
+        }
     }
 }
 
@@ -399,6 +560,12 @@ void test_td_verbs_probing_fallback_and_reverse_teardown() {
 void test_roce_policy_affinity_and_adaptive_nap() {
     using namespace s16;
 
+    constexpr int32_t order[] = {19, 18, 17, 16, 15, 7, 6, 5};
+    S16_CHECK(Gb10CpuAffinity::kDefaultReductionHelpers == 7u);
+    for (size_t lane = 0u; lane < std::size(order); ++lane) {
+        const auto core = Gb10CpuAffinity::kGb10PcoreHelpers[lane];
+        S16_CHECK(core == order[lane] && Gb10CpuAffinity::is_x925_pcore(core));
+    }
     S16_CHECK(is_roce_v2_gid_type_string("RoCE v2"));
     S16_CHECK(is_roce_v2_gid_type_string("RoCE v2\n"));
     S16_CHECK(!is_roce_v2_gid_type_string("IB/RoCE v1\n"));
@@ -411,10 +578,11 @@ void test_roce_policy_affinity_and_adaptive_nap() {
     S16_CHECK(resolve_roce_path_mtu(topo) == S16IbvMtu::kMtu4096);
     ::unsetenv("S16_IBV_PATH_MTU");
 
-    /* CPU affinity spec parser for Cortex-A725 (core 4) & Cortex-X925 (cores 5, 6, 15) */
+    /* CPU affinity spec parser for Cortex-A725 (core 4) & Cortex-X925 (cores 8, 6, 15) */
     S16_CHECK(parse_proxy_cpu_spec("a725") == 4);
     S16_CHECK(parse_proxy_cpu_spec("auto") == 4);
-    S16_CHECK(parse_proxy_cpu_spec("x925_sw") == 5);
+    S16_CHECK(parse_proxy_cpu_spec("x925_sw") == 8);
+    S16_CHECK(AdaptiveProxyNapConfig{}.sw_proxy_cpu == 8);
     S16_CHECK(parse_proxy_cpu_spec("x925_ctrl") == 6);
     S16_CHECK(parse_proxy_cpu_spec("x925_dr") == 15);
     S16_CHECK(parse_proxy_cpu_spec("19") == 19);
@@ -602,6 +770,117 @@ void test_16rank_wired_8neighbor_tcp_bootstrap_mesh() {
  * 4. 16-Thread 2-Hop Wired RDMA Control Ring ("S16M", "S16B" Bursts, >48 Credits)
  *    & GPU-Doorbell CPU Proxy Execution
  * ============================================================================ */
+
+// No background proxy. Tests control exactly when a slot arrives or a post fails.
+struct ControlTestFabric final : s16::K2K8BaseFabric {
+    using K2K8BaseFabric::latch_fault;
+    bool fail_post = false;
+    uint32_t posts = 0;
+    bool init(const s16::S16ClusterTopology& topo, uint32_t rank, void* slab,
+              const s16::DirectSlabLayout& layout, const s16::AdaptiveProxyNapConfig& nap = {},
+              std::string* error = nullptr) override {
+        return init_base_slab_state(topo, rank, slab, layout, nap, error);
+    }
+    void shutdown() noexcept override {}
+    bool exchange_startup_agreements(const s16::StartupAgreement&, s16::StartupAgreement*,
+                                     std::string*) override { return false; }
+    bool transport_post_write_with_flag(uint32_t, s16::S16HcaRole, size_t, size_t, size_t, size_t,
+                                        uint64_t, bool, std::string*, s16::RoceWriteOptions) override {
+        ++posts;
+        return !fail_post;
+    }
+    bool transport_finish_tracked_writes() noexcept override { return true; }
+    void inject_first_flag(uint64_t seq) {
+        auto* flag = reinterpret_cast<uint64_t*>(slab_base_ + ctrl_slot_flag_slab_offset(0u));
+        __atomic_store_n(flag, seq, __ATOMIC_RELEASE);
+    }
+    bool credits_exhausted() const {
+        return !ctrl_credits_.can_post() && !ctrl_sync_floor_seq_ && !ctrl_credits_.acked_seq;
+    }
+};
+
+void test_control_credits_and_overrun() {
+    using namespace s16;
+    const auto topo = S16ClusterTopology::default_spark16();
+    const auto layout = DirectSlabLayout::compute(16u, 16384u);
+    AlignedSlab slab(layout.total_slab_bytes);
+    ControlTestFabric root;
+    S16_CHECK(root.init(topo, 0u, slab.ptr, layout));
+    StepCmdHeader hdr{};
+    hdr.magic = kStepCmdMagic;
+    for (uint32_t i = 1u; i <= RdmaCtrlRingConfig::kCreditWindow; ++i) {
+        hdr.step_seq = i;
+        S16_CHECK(root.bcast_ctrl_cmd(hdr, nullptr, 0u));
+    }
+    S16_CHECK(root.credits_exhausted());
+    S16_CHECK(root.pair_ag16(1, nullptr, 0, nullptr));
+    S16_CHECK(root.alltoall_16(2, nullptr, 0, nullptr));
+    S16_CHECK(root.rs16_bf16(3, nullptr, nullptr, 0));
+    S16_CHECK(root.ar16_bf16(4, nullptr, nullptr, 0));
+    S16_CHECK(root.ar16_f32(5, nullptr, nullptr, 0));
+    S16_CHECK(root.ar16_f32_to_bf16(6, nullptr, nullptr, 0));
+    S16_CHECK(root.pair_local_ar2_f32_to_bf16(7, nullptr, nullptr, 0));
+    S16_CHECK(root.owner_cache_gather_queries(8, 0, nullptr, 0, nullptr));
+    S16_CHECK(root.owner_cache_scatter_outputs(9, 0, nullptr, 0, nullptr));
+    S16_CHECK(root.credits_exhausted());
+    // Only the sibling participates, even though this rank is in a 16-rank world.
+    const uint32_t sibling = topo.intra_switch_sibling_rank(0u);
+    const auto slot = GpuDirectRingControl::slot_index_for_seq(1u);
+    root.ring_control()->slots[slot].peer_rx_flag[sibling][0].seq = 1u;
+    float in = 1.f;
+    bf16_t out[16]{};
+    S16_CHECK(root.pair_local_ar2_f32_to_bf16(10, &in, out, 1));
+    S16_CHECK(root.credits_exhausted());
+    root.fail_post = true;
+    float gathered[16]{};
+    S16_CHECK(!root.pair_ag16(11, &in, sizeof(in), gathered));
+    S16_CHECK(root.credits_exhausted());
+    root.fail_post = false;
+    root.ring_control()->fault.timeout_ns = 1000000u;
+    std::string error;
+    S16_CHECK(!root.bcast_ctrl_cmd(hdr, nullptr, 0u, &error));
+    S16_CHECK(error.find("ACK timeout") != std::string::npos);
+
+    for (const uint32_t rank : {1u, topo.island_b_ctrl_relay_rank(), 4u}) {
+        ControlTestFabric worker;
+        S16_CHECK(worker.init(topo, rank, slab.ptr, layout));
+        worker.inject_first_flag(RdmaCtrlRingConfig::kNumSlots + 1u);
+        bool timed_out = false;
+        S16_CHECK(!worker.poll_ctrl_cmd(hdr, nullptr, 0u, 5000u, timed_out, &error));
+        S16_CHECK(!timed_out && worker.posts == 0u && error.find("overrun") != std::string::npos);
+        const auto& fault = worker.ring_control()->fault;
+        S16_CHECK(fault.status == static_cast<uint32_t>(RingFaultStatus::kCtrlOverrun));
+        S16_CHECK(fault.fault_seq == 1u);
+    }
+}
+
+void test_first_fault_ownership() {
+    using namespace s16;
+    const auto topo = S16ClusterTopology::default_spark16();
+    const auto layout = DirectSlabLayout::compute(16u, 16384u);
+    AlignedSlab slab(layout.total_slab_bytes);
+    ControlTestFabric fabric;
+    S16_CHECK(fabric.init(topo, 0u, slab.ptr, layout));
+    std::atomic<bool> go{false};
+    std::vector<std::thread> pollers;
+    for (uint32_t r = 1; r < 16u; ++r) {
+        pollers.emplace_back([&, r] {
+            while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+            const RoceWcError wc{r + 1u, r + 2u, (static_cast<uint64_t>(r) << 56u) | (r + 3u), r + 4u};
+            fabric.latch_fault(RingFaultStatus::kIbvWcError, 0u, static_cast<S16HcaRole>(r % 4u), 0u, wc);
+        });
+    }
+    go.store(true, std::memory_order_release);
+    for (auto& t : pollers) t.join();
+    fabric.latch_fault(RingFaultStatus::kTimeout, 0u, S16HcaRole::kSwitchRail0, 0u);
+    const auto& f = fabric.ring_control()->fault;
+    S16_CHECK(f.fault_claimed && f.status == static_cast<uint32_t>(RingFaultStatus::kIbvWcError));
+    const auto winner = f.fault_rank;
+    S16_CHECK(winner > 0u && winner < 16u && f.fault_rail == winner % 4u);
+    S16_CHECK(f.wc_status == winner + 1u && f.vendor_err == winner + 2u);
+    S16_CHECK(f.fault_seq == winner + 3u && f.qp_num == winner + 4u);
+    S16_CHECK(f.wr_id == ((static_cast<uint64_t>(winner) << 56u) | (winner + 3u)));
+}
 
 void test_ctrl_burst_completion_interval() {
     using namespace s16;
@@ -1053,11 +1332,18 @@ void test_rail_drop_fault_injection_and_timeout_latch() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool no_sockets = argc == 2 && std::strcmp(argv[1], "--no-sockets") == 0;
+    if (argc != 1 && !no_sockets) return 2;
     std::printf("=== spark16-fast Phase 2B Track 2: K2xK8 RoCEv2 Transport & TD Verbs Tests ===\n");
     S16_RUN_TEST(test_td_verbs_probing_fallback_and_reverse_teardown);
+    S16_RUN_TEST(test_legacy_bad_wr_and_completion_provenance);
+    S16_RUN_TEST(test_connectx7_rdma_write_inline_limit);
     S16_RUN_TEST(test_roce_policy_affinity_and_adaptive_nap);
-    S16_RUN_TEST(test_16rank_wired_8neighbor_tcp_bootstrap_mesh);
+    if (no_sockets) std::puts("  [SKIP] TCP bootstrap mesh (--no-sockets)");
+    else S16_RUN_TEST(test_16rank_wired_8neighbor_tcp_bootstrap_mesh);
+    S16_RUN_TEST(test_control_credits_and_overrun);
+    S16_RUN_TEST(test_first_fault_ownership);
     S16_RUN_TEST(test_ctrl_burst_completion_interval);
     S16_RUN_TEST(test_16rank_ctrl_ring_bursts_credits_and_gpu_proxy);
     S16_RUN_TEST(test_16rank_ctrl_ring_slow_island_b_leaf_140_wrap);

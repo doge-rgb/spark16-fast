@@ -27,11 +27,14 @@ __device__ __forceinline__ float eval_tree_conv4_silu(
     uint32_t node_idx,
     uint32_t ch,
     uint32_t proj_dim,
-    const WireRowMeta* __restrict__ rows)
+    const WireRowMeta* __restrict__ rows,
+    bf16_t* raw_dst)
 {
     /* Gather the 4 causal ancestor inputs [x_{t-3}, x_{t-2}, x_{t-1}, x_t] */
     float x_win[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    x_win[3] = x_raw[static_cast<size_t>(node_idx) * proj_dim + ch].to_float();
+    const bf16_t x = x_raw[static_cast<size_t>(node_idx) * proj_dim + ch];
+    if (raw_dst) *raw_dst = x;
+    x_win[3] = x.to_float();
 
     if (rows != nullptr || parent != nullptr) {
         int32_t cur = static_cast<int32_t>(node_idx);
@@ -72,6 +75,46 @@ __device__ __forceinline__ float eval_tree_conv4_silu(
     return u / (1.0f + expf(-u));
 }
 
+// One block-32 activation per warp. Broadcast this row to all 16 MMA rows
+// and keep the same four K32 steps and BF16 boundary as dense_split.
+__device__ __forceinline__ bf16_t kda_project_fb(
+    KdaConvGateSmem& smem, const bf16_t* fa, const fp8_e4m3_t* fb,
+    const ue8m0_t* fb_sc, uint32_t node, uint32_t h, bool prepacked)
+{
+    static_assert(mx_projection_splits(768u, 128u) == 1u);
+    const uint32_t tid = threadIdx.x;
+    sm121::warp_store_bf16_mxfp8_rm(fa[node * 128u + tid], smem.fa, smem.fa_sc, 0u, tid, 128u);
+    __syncthreads();
+
+    const uint32_t lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
+    const auto* a = reinterpret_cast<const uint32_t*>(smem.fa) + t;
+    const uint32_t sa = *reinterpret_cast<const uint32_t*>(smem.fa_sc);
+    float result = 0.0f;
+    #pragma unroll
+    for (uint32_t tile = 0u; tile < 4u; ++tile) {
+        // Interleave the first and second four columns. MMA yields columns
+        // (2*t, 2*t+1), so each octet can select its own (t, t+4) in place.
+        const uint32_t col = h * 128u + (tid & ~31u) + tile * 8u + g / 2u + (g & 1u) * 4u;
+        const auto* b = reinterpret_cast<const uint32_t*>(fb + col * 128u);
+        const uint32_t sb = __ldg(reinterpret_cast<const uint32_t*>(fb_sc + col * 4u));
+        float4 d{};
+        const auto step = [&]<uint16_t K>() {
+            const uint32_t lo = a[K * 8u], hi = a[K * 8u + 4u];
+            const uint32_t word = K * 8u + t;
+            const uint32_t b0 = prepacked ? mx_b_word(word) : word;
+            const uint32_t b1 = prepacked ? mx_b_word(word + 4u) : word + 4u;
+            sm121::mma_m16n8k32_mxf8f8<K, K>(d.x, d.y, d.z, d.w, lo, lo, hi, hi,
+                __ldg(b + b0), __ldg(b + b1), sa, sb);
+        };
+        step.template operator()<0u>();
+        step.template operator()<1u>();
+        step.template operator()<2u>();
+        step.template operator()<3u>();
+        if ((lane >> 3u) == tile) result = (lane & 4u) ? d.y : d.x;
+    }
+    return bf16_t::from_float(result);
+}
+
 __global__ void s16_kda_fused_conv_silu_l2_gate_kernel(
     const bf16_t* __restrict__ q_raw,
     const bf16_t* __restrict__ k_raw,
@@ -95,7 +138,11 @@ __global__ void s16_kda_fused_conv_silu_l2_gate_kernel(
     uint32_t head_dim,
     float l2_eps,
     float gate_lower_bound,
-    const WireRowMeta* __restrict__ rows)
+    const WireRowMeta* __restrict__ rows,
+    bf16_t* __restrict__ out_raw_qkv,
+    const bf16_t* __restrict__ fa,
+    const fp8_e4m3_t* __restrict__ fb,
+    const ue8m0_t* __restrict__ fb_sc, bool fb_prepacked)
 {
     __shared__ KdaConvGateSmem smem;
     static_assert(sizeof(KdaConvGateSmem) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
@@ -113,6 +160,7 @@ __global__ void s16_kda_fused_conv_silu_l2_gate_kernel(
     const uint32_t proj_dim = local_heads * head_dim;
     const uint32_t ch = h * head_dim + tid;
     const size_t out_off = (static_cast<size_t>(node) * local_heads + h) * head_dim;
+    const bf16_t projected = fa ? kda_project_fb(smem, fa, fb, fb_sc, node, h, fb_prepacked) : bf16_t{};
 
     if (base_conv_hist && rows) {
         base_conv_hist += static_cast<size_t>(rows[node].slot) * 9u * proj_dim;
@@ -125,17 +173,18 @@ __global__ void s16_kda_fused_conv_silu_l2_gate_kernel(
     float k_val = 0.0f;
     float v_val = 0.0f;
     if (tid < head_dim) {
+        bf16_t* raw = out_raw_qkv ? out_raw_qkv + size_t(node) * 3u * proj_dim + ch : nullptr;
         q_val = eval_tree_conv4_silu(q_raw, parent_idx, q_conv_w + static_cast<size_t>(ch) * 4u,
-                                     q_hist, node, ch, proj_dim, rows);
+                                     q_hist, node, ch, proj_dim, rows, raw);
         k_val = eval_tree_conv4_silu(k_raw, parent_idx, k_conv_w + static_cast<size_t>(ch) * 4u,
-                                     k_hist, node, ch, proj_dim, rows);
+                                     k_hist, node, ch, proj_dim, rows, raw ? raw + proj_dim : nullptr);
         v_val = eval_tree_conv4_silu(v_raw, parent_idx, v_conv_w + static_cast<size_t>(ch) * 4u,
-                                     v_hist, node, ch, proj_dim, rows);
+                                     v_hist, node, ch, proj_dim, rows, raw ? raw + 2u * proj_dim : nullptr);
         out_v_conv[out_off + tid] = v_val;
 
         /* kda_safe_gate: g = -5.0 * sigmoid(exp(A_log[h]) * (a_raw[h, d] + dt_bias[h, d])) */
         const float exp_a = expf(a_log_f32[h]);
-        const float a_in  = a_raw_bf16[out_off + tid].to_float() + dt_bias_f32[ch];
+        const float a_in  = (fa ? projected : a_raw_bf16[out_off + tid]).to_float() + dt_bias_f32[ch];
         const float sig_a = 1.0f / (1.0f + expf(-(exp_a * a_in)));
         out_g_log[out_off + tid] = gate_lower_bound * sig_a;
     }
@@ -188,20 +237,7 @@ __device__ __forceinline__ int32_t kda_parent(
     return global_parent < 0 ? -1 : global_parent - static_cast<int32_t>(first);
 }
 
-// One warp per independent S[v, :] row. Both launches give 16 CTAs per
-// 128-D head, or two CTAs per SM for six local heads on GB10.
-constexpr uint32_t kKdaValueRows = 8u;
 constexpr uint32_t kKdaTileSteps = 16u;
-
-struct KdaStep {
-    float q[S16_K31_KDA_HEAD_DIM];
-    float k[S16_K31_KDA_HEAD_DIM];
-    float decay[S16_K31_KDA_HEAD_DIM];
-    float v[kKdaValueRows];
-    float beta;
-    int32_t parent;
-};
-static_assert(sizeof(KdaStep) * S16_DSPARK_MAX_TREE_NODES <= 101376u);
 
 // Two 128-channel rows per CTA iteration. Each producer also writes its
 // original FP32 replay data once, before applying the exponential to g.
@@ -355,7 +391,8 @@ __global__ void s16_kda_linear_prefill_kernel(
     const float* __restrict__ v, const float* __restrict__ g,
     const float* __restrict__ beta, float* __restrict__ ssm,
     float* __restrict__ output, uint32_t rows, uint32_t heads, uint32_t dim,
-    const PrefillSpan* __restrict__ spans, float* __restrict__ snaps, uint32_t layers)
+    const PrefillSpan* __restrict__ spans, float* __restrict__ snaps, uint32_t layers,
+    uint32_t first_step)
 {
     __shared__ KdaStep tile[kKdaTileSteps];
     __shared__ float results[kKdaTileSteps * kKdaValueRows];
@@ -381,7 +418,11 @@ __global__ void s16_kda_linear_prefill_kernel(
     // Keep a live row in registers through checkpoint boundaries. A snapshot
     // cuts just the inner scan tile, leaving all projection GEMMs batched.
     uint32_t next = 0u;
-    for (uint32_t done = 0u; done < count_all; ) {
+    // WY has already stored any aligned interior checkpoints. Keep the
+    // original span, slot and absolute row indices for the linear suffix.
+    if (first_step && span && snaps)
+        while (next < 3u && span->snap_rows[next] <= first_step) ++next;
+    for (uint32_t done = first_step; done < count_all; ) {
         const uint32_t first = start + done;
         const uint32_t snap = span && snaps && next < 3u ? span->snap_rows[next] : 0u;
         const uint32_t end = snap > done ? min(count_all, snap) : count_all;
@@ -529,6 +570,16 @@ __device__ __forceinline__ void commit_tree_aux(
             if (block < batch.owned) {
                 const auto* from = reinterpret_cast<const uint32_t*>(batch.mla + src);
                 auto* to = reinterpret_cast<uint32_t*>(batch.mla + dst);
+                for (uint32_t w = threadIdx.x; w < sizeof(MlaFp8TokenEntry) / 4u; w += blockDim.x)
+                    to[w] = from[w];
+            }
+            // Replica planes are densely numbered independently of owner planes.
+            // Cold-to-hot moves are marked unavailable by the host.
+            if (batch.replica && block + batch.owned < batch.mla_layers &&
+                src - plane < batch.replica_tokens && dst - plane < batch.replica_tokens) {
+                const size_t base = static_cast<size_t>(block) * batch.replica_tokens;
+                const auto* from = reinterpret_cast<const uint32_t*>(batch.replica + base + (src - plane));
+                auto* to = reinterpret_cast<uint32_t*>(batch.replica + base + (dst - plane));
                 for (uint32_t w = threadIdx.x; w < sizeof(MlaFp8TokenEntry) / 4u; w += blockDim.x)
                     to[w] = from[w];
             }
@@ -1069,7 +1120,9 @@ __global__ void s16_kda_fused_rmsnorm_gated_kernel(
     uint32_t num_tokens,
     uint32_t local_heads,
     uint32_t head_dim,
-    float eps)
+    float eps,
+    fp8_e4m3_t* __restrict__ out_fp8,
+    ue8m0_t* __restrict__ out_sc)
 {
     __shared__ float sm_warp_sq[4];
     __shared__ float sm_inv_rms;
@@ -1105,7 +1158,10 @@ __global__ void s16_kda_fused_rmsnorm_gated_kernel(
         const float g = g_out_bf16[off + tid].to_float();
         const float sig_g = 1.0f / (1.0f + expf(-g));
         const float normed = o_val * sm_inv_rms * o_norm_weight_f32[tid] * sig_g;
-        out_bf16[off + tid] = bf16_t::from_float(normed);
+        const auto value = bf16_t::from_float(normed);
+        if (out_bf16) out_bf16[off + tid] = value;
+        if (out_fp8) sm121::warp_store_bf16_mxfp8_rm(
+            value, out_fp8, out_sc, row, h * head_dim + tid, local_heads * head_dim);
     }
 }
 
@@ -1137,9 +1193,18 @@ cudaError_t launch_kda_fused_conv_silu_l2_gate(
     float l2_eps,
     float gate_lower_bound,
     cudaStream_t stream,
-    const WireRowMeta* d_rows)
+    const WireRowMeta* d_rows,
+    bf16_t* d_out_raw_qkv,
+    const bf16_t* d_fa,
+    const fp8_e4m3_t* d_fb,
+    const ue8m0_t* d_fb_sc, bool fb_prepacked)
 {
     if (num_nodes == 0u || local_heads == 0u || head_dim == 0u) return cudaSuccess;
+    if (d_fa || d_fb || d_fb_sc) {
+        if (!d_fa || !d_fb || !d_fb_sc || head_dim != 128u ||
+            ((reinterpret_cast<uintptr_t>(d_fb) | reinterpret_cast<uintptr_t>(d_fb_sc)) & 3u))
+            return cudaErrorInvalidValue;
+    } else if (!d_a_raw_bf16) return cudaErrorInvalidValue;
     const dim3 grid(local_heads, num_nodes, 1u);
     const dim3 block(128u, 1u, 1u);
     S16_LAUNCH_KERNEL(
@@ -1148,7 +1213,8 @@ cudaError_t launch_kda_fused_conv_silu_l2_gate(
         d_q_conv_w, d_k_conv_w, d_v_conv_w, d_base_conv_hist,
         d_a_raw_bf16, d_a_log_f32, d_dt_bias_f32, d_b_raw_bf16,
         d_out_q_hat, d_out_k_hat, d_out_v_conv, d_out_g_log, d_out_beta,
-        num_nodes, local_heads, head_dim, l2_eps, gate_lower_bound, d_rows);
+        num_nodes, local_heads, head_dim, l2_eps, gate_lower_bound, d_rows, d_out_raw_qkv,
+        d_fa, d_fb, d_fb_sc, fb_prepacked);
     return cudaGetLastError();
 }
 
@@ -1171,7 +1237,8 @@ cudaError_t launch_kda_delta_log_tree_verify(
     uint32_t head_dim,
     cudaStream_t stream,
     const KdaVerifySpan* d_spans,
-    const WireRowMeta* d_rows)
+    const WireRowMeta* d_rows,
+    uint32_t max_slot_span)
 {
 #ifdef __CUDACC__
     {
@@ -1195,8 +1262,11 @@ cudaError_t launch_kda_delta_log_tree_verify(
     if (head_dim == 0u || head_dim > S16_K31_KDA_HEAD_DIM ||
         (!d_spans && num_tree_nodes > S16_DSPARK_MAX_TREE_NODES) ||
         (!d_rows && !d_parent_idx)) return cudaErrorInvalidValue;
-    // Packed batches can exceed 32 rows, but each slot holds at most one tree.
-    const size_t bytes = sizeof(KdaStep) * std::min(num_tree_nodes, S16_DSPARK_MAX_TREE_NODES);
+    // A packed CTA stages just one slot. Pass the same upper bound to its
+    // span guard so malformed metadata can never overrun the dynamic tile.
+    const uint32_t steps = d_spans ? kda_verify_steps(std::min(num_tree_nodes, max_slot_span))
+                                   : num_tree_nodes;
+    const size_t bytes = sizeof(KdaStep) * steps;
 #ifndef __CUDACC__
     if (bytes > 48u * 1024u) {
         const cudaError_t status = cudaFuncSetAttribute(s16_kda_delta_log_tree_verify_kernel,
@@ -1210,7 +1280,7 @@ cudaError_t launch_kda_delta_log_tree_verify(
         d_q_hat, d_k_hat, d_v_conv, d_g_log, d_beta, d_parent_idx,
         d_committed_ssm, d_out_attn_f32,
         d_out_delta_k_f32, d_out_delta_v_f32, d_out_delta_g_f32, d_out_delta_beta_f32,
-        num_active_slots, num_tree_nodes, local_heads, head_dim, d_spans, d_rows);
+        num_active_slots, steps, local_heads, head_dim, d_spans, d_rows);
     return cudaGetLastError();
 }
 
@@ -1271,8 +1341,9 @@ cudaError_t launch_kda_linear_prefill(
     const PrefillSpan* d_spans,
     uint32_t num_spans,
     float* d_snap_ssm,
-    uint32_t layers)
+    uint32_t layers, uint32_t first_step)
 {
+    if (first_step && (first_step > num_tokens || num_spans != 1u)) return cudaErrorInvalidValue;
     if (!num_tokens || !local_heads || !num_spans) return cudaSuccess;
     if (!head_dim || head_dim > S16_K31_KDA_HEAD_DIM || (!d_spans && num_spans > 1u) ||
         (d_snap_ssm && (!d_spans || !layers))) return cudaErrorInvalidValue;
@@ -1280,7 +1351,7 @@ cudaError_t launch_kda_linear_prefill(
     S16_LAUNCH_KERNEL(
         s16_kda_linear_prefill_kernel, grid, kKdaValueRows * 32u, 0u, stream,
         d_q_hat, d_k_hat, d_v_conv, d_g_log, d_beta, d_inout_ssm_state,
-        d_out_attn_f32, num_tokens, local_heads, head_dim, d_spans, d_snap_ssm, layers);
+        d_out_attn_f32, num_tokens, local_heads, head_dim, d_spans, d_snap_ssm, layers, first_step);
     return cudaGetLastError();
 }
 
@@ -1338,14 +1409,18 @@ cudaError_t launch_kda_fused_rmsnorm_gated(
     uint32_t local_heads,
     uint32_t head_dim,
     float eps,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    fp8_e4m3_t* d_out_fp8,
+    ue8m0_t* d_out_sc)
 {
     if (num_tokens == 0u || local_heads == 0u) return cudaSuccess;
+    if ((!d_out_bf16 && !d_out_fp8) || (d_out_fp8 == nullptr) != (d_out_sc == nullptr) ||
+        (d_out_fp8 && (head_dim & 31u)) || !head_dim || head_dim > 128u) return cudaErrorInvalidValue;
     const dim3 grid(local_heads, num_tokens, 1u);
     S16_LAUNCH_KERNEL(
         s16_kda_fused_rmsnorm_gated_kernel, grid, 128u, 0u, stream,
         d_attn_f32, d_g_out_bf16, d_o_norm_weight_f32, d_out_bf16,
-        num_tokens, local_heads, head_dim, eps);
+        num_tokens, local_heads, head_dim, eps, d_out_fp8, d_out_sc);
     return cudaGetLastError();
 }
 

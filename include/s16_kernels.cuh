@@ -1,6 +1,7 @@
 #ifndef S16_KERNELS_CUH_
 #define S16_KERNELS_CUH_
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -9,6 +10,8 @@
 
 #include "s16_config.h"
 #include "s16_ctrl_wire.hpp"
+#include "s16_decode_limits.hpp"
+#include "s16_ep2_shuffle.hpp"
 #include "s16_kv_state.hpp"
 #include "s16_pack.h"
 #include "s16_ptx_sm121.cuh"
@@ -41,8 +44,9 @@ static_assert(sizeof(AttnResFusedSmem) <= 101376, "GB10 sm_121a 99 KiB SMEM limi
 /* KDA short-conv1d + SiLU + L2Norm + kda_safe_gate SMEM */
 struct alignas(128) KdaConvGateSmem {
     float warp_l2_sq[32];
-    float head_inv_l2[32];
-    float head_exp_alog[32];
+    float head_inv_l2[2];
+    alignas(4) fp8_e4m3_t fa[128];
+    alignas(4) ue8m0_t fa_sc[4];
 };
 static_assert(sizeof(KdaConvGateSmem) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
 
@@ -71,6 +75,8 @@ struct TreeCommitBatch {
     bf16_t* pending;
     uint32_t count, page_stride, max_pages, owned, mla_layers;
     uint32_t tap_stride, local_width, col_offset;
+    MlaFp8TokenEntry* replica = nullptr;
+    uint32_t replica_tokens = 0u;
 };
 
 // One contiguous span of packed verify rows per active slot. The slot indexes
@@ -81,6 +87,51 @@ struct KdaVerifySpan {
     uint32_t count;
 };
 
+// One warp per independent S[v, :] row. Both launches give 16 CTAs per
+// 128-D head, or two CTAs per SM for six local heads on GB10.
+constexpr uint32_t kKdaValueRows = 8u;
+
+struct KdaStep {
+    float q[S16_K31_KDA_HEAD_DIM];
+    float k[S16_K31_KDA_HEAD_DIM];
+    float decay[S16_K31_KDA_HEAD_DIM];
+    float v[kKdaValueRows];
+    float beta;
+    int32_t parent;
+};
+static_assert(sizeof(KdaStep) * S16_DSPARK_MAX_TREE_NODES <= 101376u);
+
+constexpr uint32_t kda_verify_steps(uint32_t max_slot_span) noexcept {
+    return span_bucket(max_slot_span);
+}
+
+// SP16 all-to-all sends one destination-major slice per rank. After the
+// exchange the source-major records follow the original token order.
+S16_HOST_DEVICE constexpr uint32_t sp_latent_bytes(uint32_t cols) noexcept {
+    return cols + (((cols / 32u) + 3u) & ~3u);
+}
+
+S16_HOST_DEVICE constexpr size_t sp_packet_row(uint32_t dest, uint32_t local, uint32_t row) noexcept {
+    return size_t(dest) * local + row;
+}
+
+// Hybrid FFN inputs are in prompt order. Its final projection writes the
+// two slices back to [A_rank, B_rank] for the local residual bank. A is
+// divisible by 16, so the only padding stays at the very end of B.
+S16_HOST_DEVICE constexpr uint32_t sp_ffn_output_row(uint32_t row, uint32_t rows, uint32_t split) noexcept {
+    if (!split) return row;
+    const uint32_t local = (rows + 15u) / 16u;
+    const uint32_t a = split / 16u;
+    const uint32_t i = row < split ? row : row - split;
+    const uint32_t n = row < split ? a : local - a;
+    return (i / n) * local + (row < split ? 0u : a) + i % n;
+}
+
+S16_HOST_DEVICE constexpr size_t sp_tap_element(
+    uint32_t rows, uint32_t row, uint32_t hidden, uint32_t col) noexcept {
+    return (size_t(col / hidden) * rows + row) * hidden + col % hidden;
+}
+
 /* KDA Chunkwise WY Parallel Prefill (B_T = 64, B_C = 16) SMEM */
 struct alignas(128) KdaChunkWySmem {
     float sm_gamma[S16_K31_KDA_CHUNK_BT][S16_K31_KDA_HEAD_DIM]; /* 32,768 B */
@@ -90,6 +141,79 @@ struct alignas(128) KdaChunkWySmem {
     float sm_tile[S16_K31_KDA_CHUNK_BT][32];                    /*  8,192 B */
 };
 static_assert(sizeof(KdaChunkWySmem) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
+
+/* Each long row addresses a compact causal prefix followed by its own
+ * root-to-node path. A zero visible length leaves the short-path result intact.
+ * Parent indices always refer to the full batch, even across scratch tiles. */
+struct DsaPagedBatch {
+    const WireRowMeta* rows;
+    const uint32_t* long_lengths;
+    const uint32_t* slot_seq_lens; // null for contiguous prefill, where all ancestors are consecutive
+    uint32_t pages_per_slot;
+    uint32_t row_offset;
+};
+
+/* Keep the tree path compact. Rank by position in that path, then use the
+ * same lookup to gather the index key and to emit the selected MLA address.
+ * No masked siblings are read or allocated score slots. */
+#ifdef __CUDACC__
+__host__ __device__ __forceinline__
+#else
+inline
+#endif
+uint32_t dsa_physical_token(
+    const uint32_t* page_table, const DsaPagedBatch& batch,
+    uint32_t q, uint32_t visible_len, uint32_t index)
+{
+    if (batch.rows != nullptr) {
+        uint32_t row = batch.row_offset + q;
+        const uint32_t slot = static_cast<uint32_t>(batch.rows[row].slot);
+        page_table += static_cast<size_t>(slot) * batch.pages_per_slot;
+        if (batch.slot_seq_lens && batch.rows[row].parent_row >= 0 &&
+            index >= batch.slot_seq_lens[slot]) {
+            for (uint32_t n = visible_len - 1u - index; n != 0u; --n) {
+                row = static_cast<uint32_t>(batch.rows[row].parent_row);
+            }
+            index = static_cast<uint32_t>(batch.rows[row].pos);
+        }
+    }
+    return page_table ? page_table[index / kKvPageTokens] * kKvPageTokens + index % kKvPageTokens
+                      : index;
+}
+
+// The reduction belongs to the projection. Appending optional columns
+// or packing additional slots must not change how a column is accumulated.
+constexpr uint32_t mx_projection_splits(uint32_t cols, uint32_t k) noexcept {
+    if (cols <= 512u && k >= 2048u) return 8u;
+    if (cols <= 1024u && k >= 512u) return 4u;
+    return k >= 1024u ? 2u : 1u;
+}
+
+// Within a K64 weight row, lane t consumes words t, 4+t, 8+t, 12+t.
+// Only complete K64 groups are permuted. A trailing K32 stays row-major.
+S16_HOST_DEVICE constexpr uint32_t mx_b_word(uint32_t word) noexcept {
+    return (word & ~15u) | ((word & 3u) << 2u) | ((word >> 2u) & 3u);
+}
+
+constexpr uint32_t mx_decode_nwarps(uint32_t rows, uint32_t splits) noexcept {
+    if (splits == 8u) return 1u;
+    if (splits == 4u) return rows <= 16u ? 1u : 2u;
+    if (splits == 2u && rows <= 16u) return 2u;
+    return 4u;
+}
+
+struct MlaFrontPlan {
+    uint32_t index_cols, gate_cols;
+
+    constexpr bool separate_gate() const noexcept { return index_cols != gate_cols; }
+};
+
+// Return the column counts that select each split-K schedule, independently
+// of the number of output columns actually materialized on this rank.
+constexpr MlaFrontPlan mla_front_plan(uint32_t local_cols, uint32_t owner_cols, uint32_t k) noexcept {
+    return {owner_cols, mx_projection_splits(local_cols, k) == mx_projection_splits(owner_cols, k)
+                            ? owner_cols : local_cols};
+}
 
 /* Strict-NoPE DSA Indexer MQA m16n8k32 Scorer & Exact Radix Top-2048 Selector SMEM */
 struct alignas(128) DsaMqaScorerSmem {
@@ -140,6 +264,7 @@ static_assert(sizeof(MoeRouterCsr1CtaSmem) <= 101376, "GB10 sm_121a 99 KiB SMEM 
 /* One CTA per token. Each thread keeps four biased scores in registers. */
 inline constexpr uint32_t kRouterThreads = 256u;
 inline constexpr uint32_t kRouterCapacity = 4u * kRouterThreads;
+static_assert(kRouterCapacity >= ep1::kExperts && kRouterCapacity / 32u == 32u);
 struct MoeRouterScoreMultiCtaSmem {
     struct alignas(8) Winner { uint32_t key, id; };
     float probs[kRouterCapacity];
@@ -150,25 +275,70 @@ static_assert(sizeof(MoeRouterScoreMultiCtaSmem) < 48000u);
 
 struct MoeRouterParallelCsrSmem {
     uint32_t cursors[kRouterCapacity];
-    uint16_t buckets[4][kRouterCapacity];
-    uint32_t sizes[4];
+    uint32_t counts[kRouterCapacity];
 };
 static_assert(sizeof(MoeRouterParallelCsrSmem) < 48000u);
 
-/* 192-CTA LPT Grouped MXFP8 x MXFP4 W13+SiTU+Quant & W2 SMEM (M_TILE = 32, K_STEP = 256 = 128B MXFP4!) */
-struct alignas(128) MoeLptMxfp4TileSmem {
+// Narrow CTAs retain both 16-row activation banks but only one 16-row
+// epilogue. W2 has no second (up) accumulator to reduce.
+template <uint32_t OutputRows, bool Gate>
+struct alignas(128) MoeLptTileSmem {
     static constexpr uint32_t kMTile = 32u;
     static constexpr uint32_t kKStep = 256u;
-    uint8_t  sm_act_fp8[kMTile][kKStep]; /* 8,192 B */
-    uint8_t  sm_act_sfa[kMTile][8];      /*   256 B */
-    int32_t  sm_token_rows[kMTile];      /*   128 B */
-    int32_t  sm_topk_slots[kMTile];      /*   128 B */
-    float    sm_weights[kMTile];         /*   128 B */
-    float    sm_epi_situ[kMTile][32];    /* 4,096 B (Intra-CTA K-split gate & block-32 MXFP8 quant) */
-    float    sm_epi_up[kMTile][32];      /* 4,096 B (Intra-CTA K-split up accumulator reduction) */
+    uint8_t  sm_act_fp8[kMTile][kKStep];
+    uint8_t  sm_act_sfa[kMTile][8];
+    int32_t  sm_token_rows[OutputRows];
+    int32_t  sm_topk_slots[OutputRows];
+    float    sm_weights[OutputRows];
+    float    sm_epi_situ[OutputRows][32];
+    float    sm_epi_up[Gate ? OutputRows : 1u][32];
     uint32_t task_idx;
 };
+using MoeLptMxfp4TileSmem = MoeLptTileSmem<32u, true>;
 static_assert(sizeof(MoeLptMxfp4TileSmem) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
+static_assert(sizeof(MoeLptTileSmem<16u, false>) * 8u <= 101376);
+
+// Forced policies are for same-input qualification with identical work
+// queues. The wide policy still requires the production full-K layout.
+enum class MoeTilePolicy : uint8_t { Auto, Narrow, Wide };
+// Bound the launch without synchronizing to read the GPU's active count.
+// Excess tasks use the persistent grid stride, including skewed EP2 routes.
+constexpr uint32_t moe_grid_experts(uint32_t tokens, uint32_t top_k,
+                                     uint32_t local, bool ep2_k384) noexcept {
+    if (tokens > 16u) return UINT32_MAX;
+    uint32_t cap = tokens * top_k;
+    if (local && local < cap) cap = local;
+    return ep2_k384 && tokens == 1u && cap > 10u ? 10u : cap;
+}
+
+inline constexpr uint32_t kMoeWideMinRowsPerExpert = 33u;
+inline constexpr uint32_t kMoeMixedMinTokens = 64u;
+constexpr bool moe_mixed_tiles(MoeTilePolicy policy, uint32_t tokens) noexcept {
+    return policy == MoeTilePolicy::Auto && tokens >= kMoeMixedMinTokens &&
+           tokens >= kMoeWideMinRowsPerExpert;
+}
+
+// The K192 global scale stride is exactly 6 bytes. Only staged activations
+// use a second word and a 16-vector shared pitch for the ldmatrix swizzle.
+template <uint32_t Rows>
+struct alignas(16) MoeW2K192Smem {
+    uint8_t  act[Rows][256];
+    uint32_t scales[2][Rows];
+    uint32_t task_idx;
+};
+static_assert(2u * sizeof(MoeW2K192Smem<64u>) <= 49152u);
+
+// K384 W2 alternates banks between row tiles. Each bank holds three
+// complete 128-channel activation atoms and the matching output slots.
+template <uint32_t Rows>
+struct alignas(16) MoeW2K384Smem {
+    uint8_t  act[Rows][384];
+    uint32_t scales[Rows][3];
+    size_t   slot[Rows];
+    float    weight[Rows];
+    uint32_t task_idx;
+};
+static_assert(2u * sizeof(MoeW2K384Smem<32u>) <= 49152u);
 
 /* Narrow-M & Wave-Balanced BF16 / MXFP4 Fast-Path GEMM SMEM Structs (all <= 25 KiB << 101,376 B) */
 template <uint32_t CTA_WARPS, uint32_t MAX_M>
@@ -259,11 +429,11 @@ struct alignas(128) MoonVit2dRopeAttnSmem {
 static_assert(sizeof(MoonVit2dRopeAttnSmem) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
 
 /* 16-Way Vocab-Sharded GPU Fused Stochastic Sampling & Tree Verification Wire & SMEM:
- *   - Fast Path (top_p >= 1.0 && top_k <= 0): 8 B/row ShardedGumbelWinner for 16x8 B PAIR_AG16.
+ *   - Fast Path (top_p >= 1.0 && top_k <= 0): 4 B maximum then 8 B winner per row per rank.
  *   - Nucleus / Top-K Path: distributed radix selection on normalized scores and global IDs.
  *     Each digit gathers 128 FP64 counts or masses per row, without gathering logits. */
 struct alignas(8) ShardedGumbelWinner {
-    float   best_gumbel; /* max_{v_loc} (penalized_logit / T - ln(-ln(U_philox))) */
+    float   best_gumbel; /* max_{v_loc} ((penalized_logit - global_max) / T - ln(-ln(U_philox))) */
     int32_t best_tok;    /* winning global token ID in [0, V_global), or -1 if shard empty */
 };
 static_assert(sizeof(ShardedGumbelWinner) == 8, "ShardedGumbelWinner must be 8 B/row");
@@ -279,6 +449,25 @@ struct NucleusRadixBins {
     double bins[kNucleusBins];
 };
 
+inline constexpr uint32_t kNucleusTileRows = 128u;
+struct NucleusSampling {
+    float temperature, top_p;
+    int32_t top_k;
+};
+
+#ifdef __CUDACC__
+__host__ __device__ __forceinline__
+#else
+inline
+#endif
+float centered_gumbel_score(float logit, float maximum, double inv_t, double noise) noexcept {
+    return static_cast<float>((static_cast<double>(logit) - maximum) * inv_t + noise);
+}
+
+constexpr bool use_unfiltered_gumbel(float top_p, int32_t top_k, SpecVerifyMode mode) noexcept {
+    return top_p >= 1.0f && top_k <= 0 && mode == SpecVerifyMode::kSharedGumbel;
+}
+
 struct NucleusRadixRow {
     uint64_t prefix; // Already selected digits, left in their original bit positions.
     uint64_t limit;  // Inclusive upper bound from the preceding top-k pass.
@@ -293,8 +482,8 @@ template <class Collect>
 bool select_nucleus_cutoff(uint32_t rows, uint32_t shards, uint32_t vocab,
                            int32_t top_k, float top_p, NucleusRadixRow* state,
                            const NucleusRadixBins* gathered, Collect collect,
-                           float* tau, int32_t* tie_id) {
-    if (!rows || rows > kMaxWireTreeNodes || !shards || !vocab || vocab > 0x7fffffffu)
+                           float* tau, int32_t* tie_id, const NucleusSampling* params = nullptr) {
+    if (!rows || rows > kNucleusTileRows || !shards || !vocab || vocab > 0x7fffffffu)
         return false;
     uint32_t id_bits = 1u;
     while ((1ULL << id_bits) < vocab) ++id_bits;
@@ -302,13 +491,21 @@ bool select_nucleus_cutoff(uint32_t rows, uint32_t shards, uint32_t vocab,
     for (uint32_t u = 0; u < rows; ++u) state[u] = {0, UINT64_MAX};
     for (int pass = 0; pass < 2; ++pass) {
         const bool mass = pass == 1;
-        if (mass ? !(top_p > 0 && top_p < 1)
-                 : !(top_k > 0 && static_cast<uint32_t>(top_k) < vocab)) continue;
-        double remaining[kMaxWireTreeNodes]{};
-        for (uint32_t u = 0; u < rows; ++u) state[u].prefix = 0;
+        bool active[kNucleusTileRows]{};
+        bool any = false;
+        double remaining[kNucleusTileRows]{};
+        for (uint32_t u = 0; u < rows; ++u) {
+            const int32_t k = params ? params[u].top_k : top_k;
+            const float p = params ? params[u].top_p : top_p;
+            active[u] = mass ? p > 0 && p < 1 : k > 0 && static_cast<uint32_t>(k) < vocab;
+            any |= active[u];
+            state[u].prefix = 0;
+        }
+        if (!any) continue;
         for (uint32_t shift = first_shift; ; shift -= kNucleusDigitBits) {
             if (!collect(id_bits, shift, mass)) return false;
             for (uint32_t u = 0; u < rows; ++u) {
+                if (!active[u]) continue;
                 double hist[kNucleusBins]{};
                 for (uint32_t r = 0; r < shards; ++r) {
                     const auto& part = gathered[r * rows + u];
@@ -317,7 +514,9 @@ bool select_nucleus_cutoff(uint32_t rows, uint32_t shards, uint32_t vocab,
                 double total = 0;
                 for (double bin : hist) total += bin;
                 if (!(total > 0)) return false;
-                if (shift == first_shift) remaining[u] = mass ? top_p * total : top_k;
+                if (shift == first_shift) remaining[u] = mass
+                    ? (params ? params[u].top_p : top_p) * total
+                    : (params ? params[u].top_k : top_k);
                 // The top-k request can exceed the number of eligible tokens.
                 // Clamp again at each digit for the last bin's FP64 roundoff.
                 if (remaining[u] > total) remaining[u] = total;
@@ -334,7 +533,8 @@ bool select_nucleus_cutoff(uint32_t rows, uint32_t shards, uint32_t vocab,
             }
             if (!shift) break;
         }
-        for (uint32_t u = 0; u < rows; ++u) state[u].limit = state[u].prefix;
+        for (uint32_t u = 0; u < rows; ++u)
+            if (active[u]) state[u].limit = state[u].prefix;
     }
     for (uint32_t u = 0; u < rows; ++u) {
         const uint64_t key = state[u].limit;
@@ -573,12 +773,11 @@ void emulate_moe_router_topk16_lpt(
     uint32_t hidden_size,
     uint32_t num_experts,
     uint32_t top_k,
-    uint32_t local_expert_begin,
-    uint32_t num_local_experts,
+    MoeExpertRange experts,
     float routed_scaling_factor = S16_K31_ROUTED_SCALING_FACTOR);
 
 /* Host-emulated 16-Way Vocab-Sharded GPU Fused Stochastic Sampling & Tree Verification
- * (Simulates 16 independent GPU vocab shards [W, V / 16] communicating ONLY 8 B/row
+ * (Simulates 16 independent GPU vocab shards [W, V / 16] communicating 4 B/row maxima and 8 B/row
  *  ShardedGumbelWinner PAIR_AG16 packets or 64 B/row ShardedNucleusAr16Summary AR16 packets,
  *  with ZERO full-vocab AllGather, returning 32 B/slot GpuTreeVerifyOutcome!) */
 struct ShardedGpuSamplingParams {
@@ -682,7 +881,12 @@ cudaError_t launch_kda_fused_conv_silu_l2_gate(
     float l2_eps,
     float gate_lower_bound,
     cudaStream_t stream,
-    const WireRowMeta* d_rows = nullptr); // optional packed global parents and physical slots
+    const WireRowMeta* d_rows = nullptr, // optional packed global parents and physical slots
+    bf16_t* d_out_raw_qkv = nullptr,     // [num_nodes, 3, local_heads * head_dim]
+    const bf16_t* d_fa = nullptr,        // optional [num_nodes, 128] instead of d_a_raw_bf16
+    const fp8_e4m3_t* d_fb = nullptr,    // row-major [local_heads * 128, 128]
+    const ue8m0_t* d_fb_sc = nullptr,    // row-major [local_heads * 128, 4]
+    bool fb_prepacked = false);
 
 cudaError_t launch_kda_delta_log_tree_verify(
     const float* d_q_hat,
@@ -703,7 +907,8 @@ cudaError_t launch_kda_delta_log_tree_verify(
     uint32_t head_dim,
     cudaStream_t stream,
     const KdaVerifySpan* d_spans = nullptr,
-    const WireRowMeta* d_rows = nullptr);
+    const WireRowMeta* d_rows = nullptr,
+    uint32_t max_slot_span = S16_DSPARK_MAX_TREE_NODES);
 
 cudaError_t launch_kda_delta_log_commit(
     float* d_inout_committed_ssm,     /* [69, max_slots, H_local, D, D] */
@@ -738,7 +943,7 @@ cudaError_t launch_kda_linear_prefill(
     const PrefillSpan* d_spans = nullptr,
     uint32_t num_spans = 1u,
     float* d_snap_ssm = nullptr,
-    uint32_t layers = 0u);
+    uint32_t layers = 0u, uint32_t first_step = 0u);
 
 // D=128, one contiguous slot, 64-token pages. Checkpoints must fall
 // on 16-token boundaries. Scratch and state must be disjoint.
@@ -769,20 +974,11 @@ cudaError_t launch_kda_fused_rmsnorm_gated(
     uint32_t local_heads,
     uint32_t head_dim,
     float eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    fp8_e4m3_t* d_out_fp8 = nullptr,
+    ue8m0_t* d_out_sc = nullptr);
 
 /* 4.3 kernels/s16_sparse_mla_dsa_sm121.cu */
-/* Each long row addresses a compact causal prefix followed by its own
- * root-to-node path. A zero visible length leaves the short-path result intact.
- * Parent indices always refer to the full batch, even across scratch tiles. */
-struct DsaPagedBatch {
-    const WireRowMeta* rows;
-    const uint32_t* long_lengths;
-    const uint32_t* slot_seq_lens; // null for contiguous prefill, where all ancestors are consecutive
-    uint32_t pages_per_slot;
-    uint32_t row_offset;
-};
-
 cudaError_t launch_dsa_paged_batch(
     const bf16_t* d_q_idx_bf16,
     const bf16_t* d_w_raw_bf16,
@@ -823,12 +1019,25 @@ cudaError_t launch_dsa_indexer_strict_nope(
 cudaError_t launch_owner_mla_unpack_weights(
     const bf16_t* kvb, bf16_t* wkc, bf16_t* wvc_t, uint32_t heads, uint32_t nope,
     uint32_t v_dim, uint32_t rank, cudaStream_t stream);
+// Absorb can emit the BF16 wire query directly, with or without an FP32 copy.
 cudaError_t launch_owner_mla_absorb(
     const bf16_t* q, const bf16_t* wkc, float* query, uint32_t count, uint32_t heads,
-    uint32_t nope, uint32_t pe, uint32_t rank, cudaStream_t stream);
+    uint32_t nope, uint32_t pe, uint32_t rank, cudaStream_t stream, bf16_t* out_bf16 = nullptr);
+// in_bf16 supersedes latent. MXFP8 output uses the rounded BF16 gate result
+// and four-byte padded scale rows. output is optional when emitting MXFP8.
 cudaError_t launch_owner_mla_project(
     const float* latent, const bf16_t* wvc_t, const bf16_t* gates, bf16_t* output,
-    uint32_t count, uint32_t heads, uint32_t rank, uint32_t v_dim, cudaStream_t stream);
+    uint32_t count, uint32_t heads, uint32_t rank, uint32_t v_dim, cudaStream_t stream,
+    const bf16_t* in_bf16 = nullptr, fp8_e4m3_t* out_fp8 = nullptr, ue8m0_t* out_sc = nullptr);
+
+// Runner-owned storage is fixed for the lifetime of all captured graphs.
+// Standalone callers may omit it outside capture.
+struct OwnerMlaScratch {
+    void* data = nullptr;
+    size_t bytes = 0;
+};
+size_t owner_mla_scratch_bytes() noexcept;
+cudaError_t prepare_owner_mla();
 
 /* Queries and outputs are way-major. All ways of a given row share its
  * chronologically ordered, -1-padded physical KV list. */
@@ -844,13 +1053,22 @@ cudaError_t launch_owner_sparse_mla(
     uint32_t qk_nope_dim,
     uint32_t qk_pe_dim,
     uint32_t index_topk,
-    cudaStream_t stream);
+    cudaStream_t stream, bool packed_decode = false,
+    OwnerMlaScratch scratch = {});
 
 // K3.1 owner wire format, eight ways of six heads. Only the input and final
 // output use BF16. Split numerators and the merge stay in FP32.
 cudaError_t launch_owner_sparse_mla_bf16(
     const bf16_t* queries, const MlaFp8TokenEntry* pool, const int32_t* indices,
-    bf16_t* output, uint32_t rows, uint32_t topk, cudaStream_t stream);
+    bf16_t* output, uint32_t rows, uint32_t topk, cudaStream_t stream, bool packed_decode = false,
+    OwnerMlaScratch scratch = {});
+
+// A single way of six heads. Decode uses the same interleaved split and
+// merge order as the eight-way owner, including partial 32-row tiles.
+cudaError_t launch_local_sparse_mla_bf16(
+    const bf16_t* queries, const MlaFp8TokenEntry* pool, const int32_t* indices,
+    bf16_t* output, uint32_t rows, uint32_t topk, cudaStream_t stream, bool packed_decode = true,
+    OwnerMlaScratch scratch = {});
 
 // Packet holds a 16-byte header, rows * 2048 uint16_t indices and at most
 // capacity unique KV entries. Packing scratch needs slots + capacity + 1 words.
@@ -885,15 +1103,22 @@ cudaError_t launch_sparse_mla_strict_nope_decode(
     cudaStream_t stream);
 
 /* 4.4 kernels/s16_latent_moe_mxfp4_sm121.cu */
+// Optional work_counters has five words. The CSR builder resets four
+// independent W13/W2 tickets and records the length of the wide prefix.
+// Short batches with paired W13 reuse the tickets as arrival bits.
+inline constexpr uint32_t kMoeWideCount = 4u;
+inline constexpr uint32_t kMoeWorkWords = kMoeWideCount + 1u;
 // Sequence parallel prefill selects only the owned rows, then indexes all
 // gathered (expert id, weight) pairs for the local TP/EP group.
 cudaError_t launch_moe_router_select(
     const float* logits, const float* bias, uint16_t* ids, float* weights,
     uint32_t rows, uint32_t experts, uint32_t k, float scale, cudaStream_t stream);
+// Each token has k distinct IDs. Disable compact_tiny for LPT qualification.
 cudaError_t launch_moe_router_index(
     const uint16_t* ids, const float* weights, int32_t* offsets, int32_t* expert_rows,
     int32_t* kslots, float* rweights, uint16_t* active, uint32_t* count,
-    uint32_t rows, uint32_t k, uint32_t first, uint32_t local, cudaStream_t stream);
+    uint32_t rows, uint32_t k, MoeExpertRange experts, cudaStream_t stream,
+    uint32_t* work_counters = nullptr, bool compact_tiny = true);
 
 cudaError_t launch_moe_router_topk16_lpt_csr(
     const bf16_t* d_h_in,
@@ -905,16 +1130,16 @@ cudaError_t launch_moe_router_topk16_lpt_csr(
     int32_t* d_out_expert_rows,       /* [M * top_k] */
     int32_t* d_out_expert_kslots,     /* [M * top_k] */
     float* d_out_expert_rweights,     /* [M * top_k] */
-    uint16_t* d_out_lpt_active_exps,  /* [E_local] LPT 4-bucket sorted */
+    uint16_t* d_out_lpt_active_exps,  /* [E_local] ascending ID for M <= 16, otherwise LPT */
     uint32_t* d_out_num_active_exps,  /* [1] */
     uint32_t num_tokens,
     uint32_t hidden_size,
     uint32_t num_experts,
     uint32_t top_k,
-    uint32_t local_expert_begin,
-    uint32_t num_local_experts,
+    MoeExpertRange experts,
     float routed_scaling_factor,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    uint32_t* work_counters = nullptr);
 
 cudaError_t launch_moe_router_topk16_from_logits_lpt_csr(
     const float* d_router_logits,    /* [M, E] merged projection, FP32 */
@@ -925,20 +1150,15 @@ cudaError_t launch_moe_router_topk16_from_logits_lpt_csr(
     int32_t* d_out_expert_rows,       /* [M * top_k] */
     int32_t* d_out_expert_kslots,     /* [M * top_k] */
     float* d_out_expert_rweights,     /* [M * top_k] */
-    uint16_t* d_out_lpt_active_exps,  /* [E_local] LPT 4-bucket sorted */
+    uint16_t* d_out_lpt_active_exps,  /* [E_local] ascending ID for M <= 16, otherwise LPT */
     uint32_t* d_out_num_active_exps,  /* [1] */
     uint32_t num_tokens,
     uint32_t num_experts,
     uint32_t top_k,
-    uint32_t local_expert_begin,
-    uint32_t num_local_experts,
+    MoeExpertRange experts,
     float routed_scaling_factor,
-    cudaStream_t stream);
-
-// Forced policies are for same-input qualification with identical work
-// queues. The wide policy still requires the production full-K layout.
-enum class MoeTilePolicy : uint8_t { Auto, Narrow, Wide };
-inline constexpr uint32_t kMoeWideMinRowsPerExpert = 33u;
+    cudaStream_t stream,
+    uint32_t* work_counters = nullptr);
 
 /* Supply either or both partial outputs, separate from pair scratch.
  * Reduce the partials across ranks before routed_expert_norm. */
@@ -956,14 +1176,14 @@ cudaError_t launch_moe_lpt144_mxfp8_mxfp4_grouped(
     const uint8_t* d_w13_hybrid_blob,
     const uint32_t* d_w13_hybrid_offs,
     const mxfp4_e2m1x2_t* d_w2_packed,/* [E_local, 3584, I_local/2] */
-    const ue8m0_t* d_w2_sfatom,
+    const ue8m0_t* d_w2_sfatom,        /* K192 uses compact [E_local, 3584, 6] row-major */
     const uint8_t* d_w2_hybrid_blob,
     const uint32_t* d_w2_hybrid_offs,
     const InlineW2ScaleDesc* d_w2_inline_descs,
     fp8_e4m3_t* d_inter_fp8_scratch,  /* [M * top_k, I_local] */
     ue8m0_t* d_inter_scales_scratch,  /* [M * top_k, I_local/32] */
     bf16_t* d_pair_out_scratch,       /* [M, top_k, 3584] 128B aligned */
-    uint32_t* d_work_counters,        /* [2] zeroed atomic counters for W13 & W2 */
+    uint32_t* d_work_counters,        /* [2] or [kMoeWorkWords] if csr_prepared */
     float* d_out_latent_partial_f32,  /* [M, 3584] or nullptr for BF16 only */
     uint32_t num_tokens,
     uint32_t top_k,
@@ -972,9 +1192,9 @@ cudaError_t launch_moe_lpt144_mxfp8_mxfp4_grouped(
     cudaStream_t stream,
     bf16_t* d_out_latent_partial_bf16 = nullptr, /* [M, 3584] */
     const uint16_t* d_topk_ids = nullptr,        /* [M, top_k] sorted global IDs */
-    uint32_t local_begin = 0u,
-    uint32_t local_count = 0u,
-    MoeTilePolicy tile_policy = MoeTilePolicy::Auto);
+    MoeExpertRange experts = {},
+    MoeTilePolicy tile_policy = MoeTilePolicy::Auto,
+    bool csr_prepared = false);       /* consume work_counters once after CSR */
 
 /* Strictly AFTER cross-GPU 3584-D latent reduction! */
 cudaError_t launch_moe_post_combine_rmsnorm3584(
@@ -1001,7 +1221,7 @@ cudaError_t launch_dense_gemm_bf16_or_mxfp8_wormhole(
     GpuDirectRingControl* d_ring_ctrl,/* optional 2-wave Wormhole HOST_NUMA doorbell */
     uint32_t* d_wave_cta_counters,    /* [2] wave arrival counters */
     uint64_t wormhole_seq,
-    cudaStream_t stream);
+    cudaStream_t stream, uint32_t projection_cols = 0u);
 
 // Contiguous output-column ranges, passed in the launch parameter buffer.
 // A and W are both BF16 when the scale planes are null, otherwise both
@@ -1011,27 +1231,32 @@ struct FusedSplitOutDesc {
     uint32_t cols[6]{};
     uint32_t col_offs[6]{};
     uint8_t  dst_is_f32[6]{};
+    bool prepacked = false; // Only MXFP8 B uses the K64 permutation.
     uint32_t num_outs = 0u;
     uint32_t total_cols = 0u;
     // Optional [M, total_cols] FP32 sum before splitting and rounding.
     // The caller orders the producer before this GEMM on the same queue.
     const float* add_f32 = nullptr;
+    uint32_t add_stride = 0u;  // Zero selects total_cols. Strips retain the full row pitch.
+    uint32_t sp_split_rows = 0u; // Hybrid prefill only. The FP32 addend stays in prompt order.
 };
 
 cudaError_t launch_dense_split_sm121(
     const void* a, const ue8m0_t* a_sc, const void* w, const ue8m0_t* w_sc,
-    FusedSplitOutDesc out, uint32_t M, uint32_t K, cudaStream_t stream);
+    FusedSplitOutDesc out, uint32_t M, uint32_t K, cudaStream_t stream,
+    bool packed_decode = false, uint32_t projection_cols = 0u);
 
 /* Dense MXFP8. K is a multiple of 32. Weight and scale rows have independent
  * byte strides K and round_up(K / 32, 4), so any N-row slice can be passed
- * directly. BF16 inputs and FP8 weights require 16-byte alignment, scales 4. */
+ * directly. With prepacked=true each full K64 uses mx_b_word and the K32
+ * tail is unchanged. BF16 inputs and FP8 weights require 16-byte alignment, scales 4. */
 cudaError_t launch_quantize_bf16_weight_to_mxfp8_rowmajor(
     const bf16_t* d_src_bf16,
     fp8_e4m3_t* d_dst_fp8,
     ue8m0_t* d_dst_scales_rm,
     uint32_t N,
     uint32_t K,
-    cudaStream_t stream = nullptr);
+    cudaStream_t stream = nullptr, bool prepacked = false);
 
 cudaError_t launch_gemm_dense_mxfp8_sm121_bf16(
     const bf16_t* d_act_bf16,
@@ -1041,7 +1266,7 @@ cudaError_t launch_gemm_dense_mxfp8_sm121_bf16(
     uint32_t M,
     uint32_t N,
     uint32_t K,
-    cudaStream_t stream = nullptr);
+    cudaStream_t stream = nullptr, bool prepacked = false);
 
 cudaError_t launch_gemm_dense_mxfp8_sm121_f32(
     const bf16_t* d_act_bf16,
@@ -1051,7 +1276,7 @@ cudaError_t launch_gemm_dense_mxfp8_sm121_f32(
     uint32_t M,
     uint32_t N,
     uint32_t K,
-    cudaStream_t stream = nullptr);
+    cudaStream_t stream = nullptr, bool prepacked = false);
 
 /* Exact FP32-output sm_121a Tensor-Core GEMM launchers (mxf8f6f4.m16n8k32 & m16n8k16.bf16) */
 cudaError_t launch_gemm_mxfp8_mxfp4_sm121_f32(
@@ -1118,7 +1343,19 @@ struct DsparkRingView {
     // Nonzero only for a concatenated committed-row KV projection.
     size_t layer_stride = 0u;
     uint32_t layers = 1u;
+    const float* inv_freq = nullptr; // GPU-computed [head_dim / 2], shared by all layers
+    float* draft_rope = nullptr; // Optional paired store/attention scratch [rows, head_dim]
 };
+
+cudaError_t launch_dspark_ring_frequencies(
+    float* freqs, uint32_t dim, float theta, cudaStream_t stream);
+
+// At most one delta is present. Add and round to BF16 in residual before
+// normalizing. The last layer can overwrite residual with the normalized row.
+cudaError_t launch_dspark_add_rmsnorm(
+    bf16_t* residual, const bf16_t* delta_bf16, const float* delta_f32,
+    const bf16_t* weight, bf16_t* out_bf16, fp8_e4m3_t* out_fp8, ue8m0_t* out_sc,
+    uint32_t rows, uint32_t dim, float eps, cudaStream_t stream);
 
 cudaError_t launch_dspark_ring_store(
     const bf16_t* k_raw, const bf16_t* v_raw, const bf16_t* k_norm,
@@ -1209,6 +1446,7 @@ cudaError_t launch_gpu_sharded_penalty_grammar_gumbel_max(
     const uint64_t* d_row_philox_steps,    /* [M] */
     const uint64_t* d_row_seq_positions,   /* [M] base_pos + depth */
     const float* d_row_temperatures,       /* [M] T > 0 */
+    const float* d_row_maxima,             /* [M] global eligible, penalized maxima */
     const float* d_row_freq_penalties,     /* optional [M] */
     const float* d_row_pres_penalties,     /* optional [M] */
     ShardedGumbelWinner* d_out_winners,    /* [M] 8 B/row for 16x8 B PAIR_AG16 reduction */
@@ -1222,7 +1460,8 @@ cudaError_t launch_gpu_sharded_penalty_grammar_gumbel_max(
 cudaError_t launch_gpu_sharded_nucleus_radix(
     float* d_scores, const float* d_max, float temperature, const NucleusRadixRow* d_state,
     NucleusRadixBins* d_local, uint32_t rows, uint32_t vocab_local, uint32_t vocab_offset,
-    uint32_t id_bits, uint32_t shift, bool mass, cudaStream_t stream);
+    uint32_t id_bits, uint32_t shift, bool mass, cudaStream_t stream,
+    const NucleusSampling* d_params = nullptr);
 
 cudaError_t launch_gpu_sharded_nucleus_tree_verify(
     const WireTreeCmd* d_tree_cmd,                   /* [1] device WireTreeCmd (W <= 32) */

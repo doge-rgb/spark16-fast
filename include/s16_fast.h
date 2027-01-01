@@ -103,7 +103,7 @@ typedef struct s16_init_cfg_t {
     const char* cluster_conf_path;    /*  72..80  : cluster.conf path */
     const char* tokenizer_path;       /*  80..88  : tiktoken.model path */
     void*       external_fabric_hub;  /*  88..96  : optional in-process SimulatedK2K8Hub* */
-    uint64_t    uma_free_floor_bytes; /*  96..104 : >= 4.5-8.0 GiB MemAvailable floor */
+    uint64_t    uma_free_floor_bytes; /*  96..104 : 10 GiB minimum GB10 MemAvailable reserve */
     float       vrm_pace_hold_c;      /* 104..108 : 81.5f */
     uint32_t    gpc_clock_cap_mhz;    /* 108..112 : 2200 */
     uint64_t    reserved[2];          /* 112..128 : must be 0 */
@@ -282,6 +282,9 @@ s16_status_t s16_engine_cancel(s16_engine_t* engine, uint64_t request_id);
 s16_status_t s16_engine_metrics(const s16_engine_t* engine, s16_metrics_t* out_metrics);
 
 /* Optional extension entrypoints probed via dlsym (gated by S16_CAP_*) */
+/* Returns the latched engine fault, plus the last complete cluster sensor
+ * sample time in steady-clock milliseconds (zero if unavailable). */
+s16_status_t s16_engine_health(const s16_engine_t* engine, uint64_t* out_sensor_monotonic_ms);
 s16_status_t s16_engine_set_pace_deadline_us(s16_engine_t* engine, uint64_t earliest_deadline_us);
 s16_status_t s16_engine_set_request_grammar(
     s16_engine_t* engine,
@@ -303,6 +306,7 @@ typedef s16_status_t (*s16_engine_step_fn)(s16_engine_t*, s16_step_token_t*, uin
 typedef s16_status_t (*s16_engine_idle_tick_fn)(s16_engine_t*, uint32_t);
 typedef s16_status_t (*s16_engine_cancel_fn)(s16_engine_t*, uint64_t);
 typedef s16_status_t (*s16_engine_metrics_fn)(const s16_engine_t*, s16_metrics_t*);
+typedef s16_status_t (*s16_engine_health_fn)(const s16_engine_t*, uint64_t*);
 typedef s16_status_t (*s16_engine_set_pace_deadline_us_fn)(s16_engine_t*, uint64_t);
 typedef s16_status_t (*s16_engine_set_request_grammar_fn)(s16_engine_t*, uint64_t, const char*, uint32_t);
 typedef s16_status_t (*s16_engine_parity_probe_fn)(s16_engine_t*, s16_parity_probe_t*);
@@ -325,6 +329,7 @@ typedef struct s16_api_table_t {
     s16_engine_set_pace_deadline_us_fn set_pace_deadline_us;
     s16_engine_set_request_grammar_fn  set_request_grammar;
     s16_engine_parity_probe_fn         parity_probe;
+    s16_engine_health_fn               engine_health;
 } s16_api_table_t;
 
 #if defined(__cplusplus)
@@ -370,6 +375,8 @@ S16_FAST_MAYBE_UNUSED static inline s16_status_t s16_bind_api_table(
         (s16_engine_set_request_grammar_fn)lookup(dl_handle, "s16_engine_set_request_grammar");
     out_api->parity_probe =
         (s16_engine_parity_probe_fn)lookup(dl_handle, "s16_engine_parity_probe");
+    out_api->engine_health =
+        (s16_engine_health_fn)lookup(dl_handle, "s16_engine_health");
     return S16_OK;
 }
 

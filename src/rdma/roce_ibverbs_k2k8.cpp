@@ -16,7 +16,7 @@
  *   - Registers a single contiguous 3-slot `HOST_NUMA` Direct-MR slab across
  *     all 4 `ibv_pd*` domains with lockless `ibv_alloc_td` + `ibv_create_qp_ex`
  *     (`EOPNOTSUPP` fallback to `ibv_create_qp`), BlueFlame inline probe
- *     `{288, 256, 128, 64}`, and strict reverse-order teardown:
+ *     `{512, 256, 64, 0}`, and strict reverse-order teardown:
  *       `qp -> mr -> cq -> parent_pd -> td -> base_pd -> ctx`.
  * ============================================================================ */
 
@@ -1249,9 +1249,8 @@ public:
         // A single busy QP (especially a direct rail) can supply the whole
         // CQ batch. Allow two WRs per post through the 16th signal.
         qp_cfg.max_send_wr = std::max(qp_cfg.max_send_wr, 2u * kSignalInterval * kPollThreshold);
-        qp_cfg.preferred_inline = 288u;
-        qp_cfg.min_inline       = 64u;
         qp_cfg.sq_sig_all       = false;
+        switch_pair_sge_        = true;
 
         RoceNeighborWireBundle outgoing[S16_DEFAULT_WORLD_SIZE]{};
         for (uint32_t peer = 0u; peer < 16u; ++peer) {
@@ -1267,7 +1266,14 @@ public:
             for (uint32_t sub = 0u; sub < 2u; ++sub) {
                 const uint32_t rl = same_island ? sub : (2u + sub);
                 uint32_t slot_idx = 0u;
-                if (!hcas_[rl].create_peer_qp(peer, qp_cfg, slot_idx, out_err)) {
+                qp_cfg.max_send_sge = same_island && switch_pair_sge_ ? 2u : 1u;
+                if (qp_cfg.max_send_sge == 2u && !hcas_[rl].create_peer_qp(peer, qp_cfg, slot_idx)) {
+                    // Pair staging changes only the local source. Single-SGE
+                    // providers use the same remote layout and flag schedule.
+                    switch_pair_sge_ = false;
+                    qp_cfg.max_send_sge = 1u;
+                }
+                if (qp_cfg.max_send_sge == 1u && !hcas_[rl].create_peer_qp(peer, qp_cfg, slot_idx, out_err)) {
                     shutdown();
                     return false;
                 }
@@ -1278,6 +1284,13 @@ public:
                 post.remote_base = mr.vaddr;
                 post.rkey = same_island ? mr.rkey_sw[sub] : mr.rkey_dr[sub];
                 post.lkey = hcas_[rl].lkey();
+                // Use four of the reserved local scratch cells after the
+                // control-ring ACK targets. The rail mutex protects reuse.
+                static_assert(kMaxHcaRails <= kMaxFabricPeers);
+                const size_t flag_offset = layout_.control_offset + sizeof(GpuDirectRingControl) +
+                    (kMaxFabricPeers + rl) * sizeof(GpuDirectSeqCell);
+                post.flag_source = hcas_[rl].qp_slot(slot_idx).max_inline_data < sizeof(uint64_t)
+                    ? reinterpret_cast<uint64_t*>(slab_base_ + flag_offset) : nullptr;
 
                 const uint32_t psn =
                     ((my_rank_ * 257u + peer * 17u + rl * 4099u + 0x13579Bu) & 0x00FFFFFFu);
@@ -1293,9 +1306,9 @@ public:
             }
         }
 
-        min_inline_bytes_ = 288u;
+        min_inline_bytes_ = kBlueFlameInlineProbeOrder.front();
         for (uint32_t rl = 0u; rl < kMaxHcaRails; ++rl) {
-            if (hca_active_[rl] && hcas_[rl].stats().probed_inline_bytes > 0u) {
+            if (hca_active_[rl] && hcas_[rl].num_qps()) {
                 min_inline_bytes_ = std::min(min_inline_bytes_, hcas_[rl].stats().probed_inline_bytes);
             }
         }
@@ -1398,7 +1411,8 @@ protected:
         size_t remote_flag_off,
         uint64_t flag_seq_val,
         bool force_signal,
-        std::string* out_err) noexcept
+        std::string* out_err,
+        size_t pair_offset = 0u) noexcept
     {
         const auto rail = static_cast<S16HcaRole>(rl);
         if (dst_rank >= 16u || rl >= kMaxHcaRails || !hca_active_[rl]) {
@@ -1413,32 +1427,34 @@ protected:
 
         RoceChainedWriteFlagReq req{};
         req.local_data_addr  = reinterpret_cast<uint64_t>(slab_base_ + local_data_off);
+        if (pair_offset) req.local_pair_addr = reinterpret_cast<uint64_t>(slab_base_ + pair_offset);
         req.local_data_lkey  = post.lkey;
         req.remote_data_addr = post.remote_base + remote_data_off;
         req.data_bytes       = data_bytes;
         req.remote_flag_addr = post.remote_base + remote_flag_off;
         req.flag_seq_val     = flag_seq_val;
+        req.flag_source      = post.flag_source;
         req.remote_rkey      = post.rkey;
         req.wr_id            = (static_cast<uint64_t>(dst_rank) << 56u) | flag_seq_val;
 
-        uint32_t vendor_err = 0u;
+        RoceWcError wc{};
         bool ok = false;
         {
             // The caller, proxy and relay share this thread domain and CQ.
             // The provider omits its own locking on TD QPs.
             std::lock_guard<std::mutex> lk(rail_mu_[rl]);
             const uint32_t cnt = ++post.count;
-            req.signal_flag = force_signal || ((cnt & (kSignalInterval - 1u)) == 0u);
+            req.signal_flag = req.flag_source || force_signal || ((cnt & (kSignalInterval - 1u)) == 0u);
             if (hcas_[rl].pending_signaled_sends() >= kPollThreshold) {
-                if (hcas_[rl].poll_send_cq(kPollBatch, &vendor_err) < 0) {
-                    latch_fault(RingFaultStatus::kIbvWcError, dst_rank, rail, flag_seq_val, vendor_err);
+                if (hcas_[rl].poll_send_cq(kPollBatch, &wc) < 0) {
+                    latch_fault(RingFaultStatus::kIbvWcError, dst_rank, rail, flag_seq_val, wc);
                     return false;
                 }
             }
-            ok = hcas_[rl].post_chained_write_with_flag(post.slot, req, &shutdown_flag_, &vendor_err);
+            ok = hcas_[rl].post_chained_write_with_flag(post.slot, req, &shutdown_flag_, &wc);
         }
         if (!ok) {
-            latch_fault(RingFaultStatus::kIbvWcError, dst_rank, rail, flag_seq_val, vendor_err);
+            latch_fault(RingFaultStatus::kIbvWcError, dst_rank, rail, flag_seq_val, wc);
             if (out_err) *out_err = "IbverbsK2K8Fabric: post_chained_write_with_flag failed";
             return false;
         }
@@ -1446,24 +1462,24 @@ protected:
     }
 
     bool drain_rail_send_cq(uint32_t rl) noexcept {
-        if (rl >= kMaxHcaRails || !hca_active_[rl]) return true;
+        if (rl >= kMaxHcaRails || !hca_active_[rl] || !hcas_[rl].pending_signaled_sends()) return true;
         uint64_t timeout_ns = __atomic_load_n(&ring_ctrl_->fault.timeout_ns, __ATOMIC_RELAXED);
         if (timeout_ns == 0ULL) timeout_ns = kDefaultRingTimeoutNs;
         uint64_t start_ns = 0u;
         uint32_t spins = 0u;
         while (true) {
-            uint32_t vendor_err = 0u;
+            RoceWcError wc{};
             uint32_t pending = 0u;
             int n = 0;
             {
                 std::lock_guard<std::mutex> lk(rail_mu_[rl]);
                 pending = hcas_[rl].pending_signaled_sends();
                 if (pending == 0u) return true;
-                n = hcas_[rl].poll_send_cq(kPollBatch, &vendor_err);
+                n = hcas_[rl].poll_send_cq(kPollBatch, &wc);
                 pending = hcas_[rl].pending_signaled_sends();
             }
             if (n < 0) {
-                latch_fault(RingFaultStatus::kIbvWcError, my_rank_, static_cast<S16HcaRole>(rl), 0ULL, vendor_err);
+                latch_fault(RingFaultStatus::kIbvWcError, my_rank_, static_cast<S16HcaRole>(rl), 0ULL, wc);
                 return false;
             }
             if (pending == 0u) return true;
@@ -1474,8 +1490,17 @@ protected:
                 latch_fault(RingFaultStatus::kTimeout, my_rank_, static_cast<S16HcaRole>(rl), 0ULL);
                 return false;
             }
-            s16_cpu_spin_pause();
+            if (!n) s16_cpu_spin_pause();
         }
+    }
+
+    bool transport_finish_tracked_writes() noexcept override {
+        // Every tracked payload has a signaled flag on its own RC QP. A
+        // completion on another QP sharing the same rail is insufficient.
+        for (uint32_t rl = 0u; rl < kMaxHcaRails; ++rl) {
+            if (!drain_rail_send_cq(rl)) return false;
+        }
+        return true;
     }
 
     bool transport_post_write_with_flag(
@@ -1487,10 +1512,12 @@ protected:
         size_t remote_flag_off,
         uint64_t flag_seq_val,
         bool count_payload_traffic,
-        std::string* out_err) override
+        std::string* out_err,
+        RoceWriteOptions options) override
     {
         const uint32_t rl = static_cast<uint32_t>(rail);
         if (dst_rank >= 16u || rl >= kMaxHcaRails) return false;
+        if (options.pair_offset && rl >= 2u) return false;
 
         if (rl >= 2u && my_direct_bypassed_) {
             if (sizeof(DirectRelayHeader) + data_bytes > layout_.relay_slot_stride) {
@@ -1565,12 +1592,13 @@ protected:
                 data_bytes,
                 remote_flag_off,
                 flag_seq_val,
-                false,
-                out_err)) {
+                options.track_completion,
+                out_err,
+                options.pair_offset)) {
             return false;
         }
         if (count_payload_traffic && data_bytes > 0u) {
-            note_tx_accounting(rail, data_bytes);
+            note_tx_accounting(rail, data_bytes, !options.pair_offset);
         }
         return true;
     }
@@ -1728,12 +1756,12 @@ protected:
         out_reaped = 0u;
         for (uint32_t rl = 0u; rl < kMaxHcaRails; ++rl) {
             if (!hca_active_[rl]) continue;
-            uint32_t vendor_err = 0u;
+            RoceWcError wc{};
             int n = 0;
             {
                 std::lock_guard<std::mutex> lk(rail_mu_[rl]);
                 // Unsignaled writes can still report errors on this CQ.
-                n = hcas_[rl].poll_send_cq(kPollBatch, &vendor_err);
+                n = hcas_[rl].poll_send_cq(kPollBatch, &wc);
             }
             if (n < 0) {
                 latch_fault(
@@ -1741,7 +1769,7 @@ protected:
                     my_rank_,
                     static_cast<S16HcaRole>(rl),
                     0ULL,
-                    vendor_err);
+                    wc);
                 if (out_err) *out_err = "IbverbsK2K8Fabric: ibv_poll_cq completion error";
                 return false;
             }
@@ -1766,6 +1794,7 @@ private:
 
     struct QpPostState {
         uint64_t remote_base = 0u;
+        uint64_t* flag_source = nullptr;
         uint32_t rkey = 0u;
         uint32_t lkey = 0u;
         uint32_t slot = kInvalidQpSlot;
@@ -1780,7 +1809,7 @@ private:
     std::array<std::array<QpPostState, kMaxFabricPeers>, kMaxHcaRails> qp_posts_{};
     std::array<std::array<uint32_t, kMaxHcaRails>, kMaxFabricPeers> local_psn_{};
     K2K8WiredBootstrapMesh                                          bootstrap_mesh_{};
-    uint32_t                                                        min_inline_bytes_     = 256u;
+    uint32_t                                                        min_inline_bytes_     = 0u;
     uint8_t                                                         active_direct_mask_   = 0xFFu;
     bool                                                            my_direct_bypassed_   = false;
     uint32_t                                                        my_relay_sib_rank_    = 0u;
@@ -1845,6 +1874,8 @@ public:
     }
 
 protected:
+    bool transport_finish_tracked_writes() noexcept override { return false; }
+
     bool transport_post_write_with_flag(
         uint32_t dst_rank,
         S16HcaRole rail,
@@ -1854,7 +1885,8 @@ protected:
         size_t remote_flag_off,
         uint64_t flag_seq_val,
         bool count_payload_traffic,
-        std::string* out_err) override
+        std::string* out_err,
+        RoceWriteOptions) override
     {
         (void)dst_rank;
         (void)rail;

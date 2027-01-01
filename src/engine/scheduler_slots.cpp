@@ -1,8 +1,9 @@
-#include "s16_spec_planner.hpp"
+#include "s16_decode_scheduler.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <limits>
@@ -172,6 +173,51 @@ inline void fail_closed_row_to_eos(
     row[safe_eos] = saved;
 }
 
+// Look up each local source once, before deciding whether the whole batch
+// needs a neural draft. A structural or edited match remains a proposal, but
+// only a literal match covering the requested neural block permits bypass.
+bool append_lexical_proposals(const RequestSlotState& sl, uint32_t max_tokens, uint32_t depth,
+                              std::vector<DraftCandidateBranch>& candidates) {
+    if (!max_tokens) return false;
+    using Source = DraftCandidateBranch::Source;
+    int32_t tokens[kMaxWireTreeNodes];
+    float confidence[kMaxWireTreeNodes];
+    bool covered = false;
+    auto append = [&](uint32_t count, Source source, bool strong_exact) {
+        if (!count) return;
+        if (strong_exact && count >= depth && confidence[0] >= 0.92f) covered = true;
+        auto& b = candidates.emplace_back();
+        b.source = source;
+        b.tokens.assign(tokens, tokens + count);
+        b.probs.assign(confidence, confidence + count);
+        b.confidences = b.probs;
+    };
+
+    uint32_t match = 0u;
+    bool exact = false;
+    const uint32_t sam_n = sl.sam_index.propose_continuation(
+        sl.tokens.data(), sl.tokens.size(), max_tokens, tokens, confidence, &match, 2u, &exact);
+    if (sam_n && !exact && match < 5u) {
+        for (uint32_t j = 0u; j < sam_n; ++j) confidence[j] *= 0.78f;
+    } else if (sam_n && exact && match >= 6u) {
+        for (uint32_t j = 1u; j < sam_n; ++j) confidence[j] = confidence[j - 1u] * 0.95f;
+    }
+    append(sam_n, exact ? Source::kSam : Source::kStructuralSam, exact && match >= 6u);
+
+    bool strong_exact = false;
+    const uint32_t pld_n = sl.prompt_lookup.propose_suffix(
+        sl.tokens.data(), sl.tokens.size(), max_tokens, tokens, confidence, &strong_exact);
+    append(pld_n, Source::kPromptLookup, strong_exact);
+    return covered;
+}
+
+uint32_t dspark_block_limit() noexcept {
+    const char* value = std::getenv("S16_DSPARK_MAX_BLOCKS");
+    if (value && value[0] >= '1' && value[0] <= '3' && !value[1])
+        return static_cast<uint32_t>(value[0] - '0');
+    return kDsparkMaxBlocks;
+}
+
 // Look past the primary draft without inserting speculative tokens into either index.
 void extend_dspark_backbone(const RequestSlotState& sl, uint32_t tree_cap, DraftCandidateBranch& b0) {
     const size_t depth = b0.tokens.size();
@@ -197,12 +243,12 @@ void extend_dspark_backbone(const RequestSlotState& sl, uint32_t tree_cap, Draft
         if (!exact || mlen < 4u) return;
     }
 
-    float conf = b0.confidences.back();
+    if (!n) return;
+    b0.lexical_start_idx = depth;
     for (uint32_t k = 0u; k < n; ++k) {
         b0.tokens.push_back(ext_toks[k]);
         b0.probs.push_back(ext_conf[k]);
-        conf *= ext_conf[k];
-        b0.confidences.push_back(conf);
+        b0.confidences.push_back(ext_conf[k]);
     }
 }
 
@@ -294,6 +340,7 @@ bool finish_slot(s16_engine_s* eng, RequestSlotState& sl, uint32_t committed_len
         !cluster_bcast_park_radix(eng, sl.slot_idx, sl.cache_salt_hash, sl.tokens.data(),
                                   committed_len)) return false;
     if (!cluster_bcast_reset_slot(eng, sl.slot_idx)) return false;
+    sl.reserved_kv_pages = 0u;
     sl.lifecycle = SlotLifecycle::kFree;
     return true;
 }
@@ -384,6 +431,12 @@ void prepare_penalized_filtered_tree_logits(
         (std::isfinite(presence_penalty) && presence_penalty != 0.0f) ||
         (std::isfinite(frequency_penalty) && frequency_penalty != 0.0f);
 
+    std::vector<uint32_t> counts;
+    if (has_penalties) {
+        counts.resize(vocab_size);
+        if (base_generated_counts) std::copy_n(base_generated_counts, vocab_size, counts.begin());
+    }
+
     std::vector<uint32_t> cand_ids;
     if (!is_greedy &&
         ((top_k > 0 && static_cast<uint32_t>(top_k) < vocab_size) ||
@@ -435,50 +488,23 @@ void prepare_penalized_filtered_tree_logits(
             }
         }
 
-        /* Step B: Causal ancestor-aware presence_penalty & frequency_penalty!
-         * Note: anc[0] is the already-emitted root anchor (already counted in
-         * base_generated_counts); anc[1 .. path_len - 1] are the in-flight draft tokens
-         * generated along root -> u prior to predicting node u's next token! */
+        // Add the uncommitted path to the histogram, excluding the already
+        // counted root. Apply one FP32 subtraction exactly as a W=1 replay
+        // would. Subtracting base and draft penalties separately rounds twice.
         if (has_penalties) {
-            if (base_generated_counts != nullptr) {
-                for (uint32_t v = 0u; v < vocab_size; ++v) {
-                    const uint32_t c = base_generated_counts[v];
-                    if (c > 0u && std::isfinite(row[v])) {
-                        row[v] -= frequency_penalty * static_cast<float>(c) + presence_penalty;
-                    }
-                }
+            uint16_t path[kMaxWireTreeNodes]{};
+            const uint32_t n = tree_cmd.extract_root_to_leaf_path(u, path);
+            for (uint32_t j = 1u; j < n; ++j) {
+                const auto v = static_cast<uint32_t>(tree_cmd.nodes[path[j]].token_id);
+                if (v < vocab_size) ++counts[v];
             }
-
-            uint16_t anc[kMaxWireTreeNodes]{};
-            const uint32_t path_len = tree_cmd.extract_root_to_leaf_path(u, anc);
-            if (path_len > 1u) {
-                std::pair<int32_t, uint32_t> anc_unique[kMaxWireTreeNodes]{};
-                uint32_t num_unique = 0u;
-                for (uint32_t s = 1u; s < path_len; ++s) {
-                    const int32_t t_id = tree_cmd.nodes[anc[s]].token_id;
-                    if (t_id < 0 || static_cast<uint32_t>(t_id) >= vocab_size) continue;
-                    bool merged = false;
-                    for (uint32_t j = 0u; j < num_unique; ++j) {
-                        if (anc_unique[j].first == t_id) {
-                            ++anc_unique[j].second;
-                            merged = true;
-                            break;
-                        }
-                    }
-                    if (!merged) {
-                        anc_unique[num_unique++] = {t_id, 1u};
-                    }
-                }
-
-                for (uint32_t j = 0u; j < num_unique; ++j) {
-                    const uint32_t tid = static_cast<uint32_t>(anc_unique[j].first);
-                    const uint32_t cnt = anc_unique[j].second;
-                    if (!std::isfinite(row[tid])) continue;
-                    const bool was_zero =
-                        (base_generated_counts == nullptr) || (base_generated_counts[tid] == 0u);
-                    row[tid] -= frequency_penalty * static_cast<float>(cnt) +
-                                (was_zero ? presence_penalty : 0.0f);
-                }
+            for (uint32_t v = 0u; v < vocab_size; ++v) {
+                if (counts[v] && std::isfinite(row[v]))
+                    row[v] -= frequency_penalty * static_cast<float>(counts[v]) + presence_penalty;
+            }
+            for (uint32_t j = 1u; j < n; ++j) {
+                const auto v = static_cast<uint32_t>(tree_cmd.nodes[path[j]].token_id);
+                if (v < vocab_size) --counts[v];
             }
         }
 
@@ -609,6 +635,33 @@ s16_status_t scheduler_submit_request(
         }
     }
 
+    if (!cluster_submit_fits(eng, num_tokens, images, num_images)) return S16_ERR_INVALID_ARG;
+    if (num_images) {
+        const auto& cfg = eng->model_cfg;
+        const uint32_t unit = cfg.vt_patch_size * cfg.mm_merge_kernel;
+        if (!cfg.has_vision || !unit) return S16_ERR_INVALID_ARG;
+        for (uint32_t i = 0; i < num_images; ++i) {
+            const auto& im = images[i];
+            // Bound the materialized tensor as well as the packed command.
+            const uint32_t frames = std::max(1u, im.temporal_frames);
+            if (im.width < unit || im.height < unit || frames > cfg.vt_pos_time ||
+                im.pixel_format > 1u || uint64_t(im.width) * im.height >
+                    im.byte_len / (3u * frames * (im.pixel_format == 1u ? sizeof(float) : 1u)))
+                return S16_ERR_INVALID_ARG;
+        }
+    }
+
+    // Reserve the peak live page table, including speculative rows. Decode
+    // caps every tree by rem_gen and never evaluates the final bonus token.
+    // Radix-only pages are evictable. Counting each active table in full
+    // also budgets for any shared tail that later needs copy-on-write.
+    const uint32_t generation = std::min(opts->max_new_tokens, eng->init_cfg.max_model_len - num_tokens);
+    const uint32_t last_pos = num_tokens - 1u + (generation ? generation - 1u : 0u);
+    const uint32_t pages = last_pos / kKvPageTokens + 1u;
+    uint64_t required = pages;
+    for (const auto& active : eng->slots) required += active.reserved_kv_pages;
+    if (required > eng->kv_kda.kv_vmm.max_pages()) return S16_ERR_SLOT_FULL;
+
     int32_t free_idx = -1;
     for (size_t s = 0u; s < eng->slots.size(); ++s) {
         if (eng->slots[s].lifecycle == SlotLifecycle::kFree) {
@@ -627,9 +680,9 @@ s16_status_t scheduler_submit_request(
     if (eng->kv_kda.slot_seq_lens[slot] || !eng->kv_kda.slot_page_tables[slot].empty())
         return S16_ERR_INTERNAL;
 
-    auto& sl = eng->slots[slot];
-    sl = RequestSlotState{};
-    sl.lifecycle          = SlotLifecycle::kPrefilling;
+    // Keep the public slot free until all ranks can start prefill.
+    RequestSlotState sl{};
+    sl.reserved_kv_pages  = pages;
     sl.request_id         = opts->request_id;
     sl.slot_idx           = slot;
     sl.prompt_len         = num_tokens;
@@ -638,7 +691,7 @@ s16_status_t scheduler_submit_request(
     sl.cache_salt_hash    = opts->cache_salt_hash;
     sl.rng_seed           = (opts->seed != 0ULL || (opts->req_flags & S16_REQ_FLAG_SEED_SET))
                             ? opts->seed : (opts->request_id ^ 0x533136ULL);
-    sl.max_new_tokens     = std::min(opts->max_new_tokens, eng->init_cfg.max_model_len - num_tokens);
+    sl.max_new_tokens     = generation;
     sl.temperature        = opts->temperature;
     sl.top_p              = (opts->top_p > 0.0f && opts->top_p <= 1.0f) ? opts->top_p : 1.0f;
     sl.top_k              = (opts->top_k == 0) ? -1 : opts->top_k;
@@ -673,21 +726,25 @@ s16_status_t scheduler_submit_request(
     sl.sam_index.extend_span(token_ids, num_tokens);
     sl.prompt_lookup.ingest_tokens(token_ids, num_tokens);
 
-    if (images && num_images > 0u) {
-        if (!cluster_bcast_vision_encode(eng, slot, images, num_images)) {
-            return S16_ERR_RDMA_FAULT;
-        }
-    }
-
-    /* Check co-snapshotting HybridRadixPrefixCache (attaches COW OwnerCache pages + restores KDA state!) */
     uint32_t matched_toks = 0u;
-    if ((sl.req_flags & S16_REQ_FLAG_NO_PREFIX_CACHE) == 0u) {
-        if (!cluster_bcast_resume_radix(eng, slot, opts->cache_salt_hash, token_ids, num_tokens, matched_toks)) {
-            return S16_ERR_RDMA_FAULT;
-        }
+    s16_status_t status = S16_OK;
+    if (num_images) {
+        status = cluster_bcast_vision_encode(eng, slot, images, num_images);
+    } else if (!(sl.req_flags & S16_REQ_FLAG_NO_PREFIX_CACHE) &&
+               !cluster_bcast_resume_radix(eng, slot, opts->cache_salt_hash, token_ids, num_tokens, matched_toks)) {
+        status = eng->fatal_status != S16_OK ? eng->fatal_status : S16_ERR_INTERNAL;
+    }
+    if (status != S16_OK) {
+        // A negative vote leaves all workers ready for reset. Never send
+        // another command after a partial broadcast or a failed collective.
+        if (status == S16_ERR_RDMA_FAULT || !cluster_bcast_reset_slot(eng, slot))
+            return eng->fatal_status = S16_ERR_RDMA_FAULT;
+        return status;
     }
     sl.cached_prefix_tokens = matched_toks;
     sl.prefill_cursor       = matched_toks;
+    sl.lifecycle            = SlotLifecycle::kPrefilling;
+    eng->slots[slot]        = std::move(sl);
     eng->metrics.prefix_cache_hit_tokens  += matched_toks;
     eng->metrics.prefix_cache_miss_tokens += (num_tokens - matched_toks);
 
@@ -707,6 +764,7 @@ s16_status_t scheduler_cancel_request(s16_engine_s* eng, uint64_t request_id) {
                                }),
                 eng->pending_truncates.end());
             if (!cluster_bcast_reset_slot(eng, sl.slot_idx)) return S16_ERR_RDMA_FAULT;
+            sl.reserved_kv_pages = 0u;
             sl.lifecycle = SlotLifecycle::kFree;
             scheduler_refresh_metrics(eng);
             return S16_OK;
@@ -811,7 +869,7 @@ s16_status_t scheduler_driver_step(
         if ((eng->init_cfg.init_flags & S16_INIT_FLAG_VRM_PACE) != 0u &&
             eng->thermal_state.pace_sleep_us > 0u) {
             std::this_thread::sleep_for(std::chrono::microseconds(
-                std::min<uint32_t>(eng->thermal_state.pace_sleep_us, 25000u)));
+                std::min<uint32_t>(eng->thermal_state.pace_sleep_us, ThermalPaceState::kMaxPaceUs)));
         }
 
         const uint32_t cfg_chunk = eng->init_cfg.prefill_chunk_tokens;
@@ -841,10 +899,13 @@ s16_status_t scheduler_driver_step(
             if (!sample || rem > 512u || rows == max_slice) break;
         }
         const uint32_t world = eng->init_cfg.world_size;
-        // SP16 starts at 96 packed rows, independently of the 256-row MLA KV broadcast.
-        const bool use_sp16 = world == 16u && rows >= 96u &&
+        // The driver selects SP16 for the whole packed batch and broadcasts
+        // the decision so worker environments cannot change the wire plan.
+        const bool use_sp16 = world == 16u && rows >= sp16_min_rows(std::getenv("S16_SP16_MIN_ROWS")) &&
             ((eng->init_cfg.ep_size == world && eng->init_cfg.moe_tp_size == 1u) ||
-             (gpu && eng->init_cfg.ep_size == 8u && eng->init_cfg.moe_tp_size == 2u));
+             (gpu && eng->init_cfg.ep_size == 8u && eng->init_cfg.moe_tp_size == 2u) ||
+             (gpu && eng->init_cfg.ep_size == 2u && eng->init_cfg.moe_tp_size == 8u) ||
+             (gpu && eng->init_cfg.ep_size == 1u && eng->init_cfg.moe_tp_size == 16u));
         if (!cluster_bcast_prefill_batch(eng, slices, use_sp16, sample, sharded))
             return S16_ERR_RDMA_FAULT;
 
@@ -876,7 +937,9 @@ s16_status_t scheduler_driver_step(
                 sl.presence_penalty != 0.0f ||
                 sl.frequency_penalty != 0.0f;
 
+            std::vector<float> filtered;
             if (last_logits && need_logit_transform) {
+                filtered.assign(last_logits, last_logits + V);
                 WireTreeCmd single_node{};
                 single_node.slot        = static_cast<int32_t>(sl.slot_idx);
                 single_node.base_pos    = static_cast<int32_t>(sl.prompt_len - 1u);
@@ -911,13 +974,13 @@ s16_status_t scheduler_driver_step(
                     sl.presence_penalty,
                     sl.frequency_penalty,
                     static_gmask,
-                    last_logits,
+                    filtered.data(),
                     verify_cmd,
                     &eng->model_cfg,
                     &eng->vocab_table,
                     pda_gstate);
 
-                const auto vo = cpu_ref::verify_speculative_tree_ref(verify_cmd, last_logits, V);
+                const auto vo = cpu_ref::verify_speculative_tree_ref(verify_cmd, filtered.data(), V);
                 first_tok = vo.bonus_token_id;
             }
 
@@ -974,111 +1037,131 @@ s16_status_t scheduler_driver_step(
     verify_trees.reserve(num_active);
 
     auto* gpu_runner = gpu_engine::lookup_engine_gpu_runner(eng);
+    const uint32_t budget = decode_batch_budget(num_active, max_out, eng->init_cfg.max_slots,
+                                                eng->init_cfg.max_tree_nodes);
+    if (budget < num_active) return S16_ERR_INTERNAL;
+    const bool dspark = (eng->init_cfg.init_flags & S16_INIT_FLAG_DSPARK) &&
+                        eng->model_cfg.has_dspark && eng->init_cfg.max_tree_nodes > 1u;
+    const char* draft_toggle = std::getenv("S16_DSPARK_GUMBEL_DRAFT");
+    const bool couple_draft = !draft_toggle || std::strcmp(draft_toggle, "0") != 0;
     std::vector<WireDsparkDraft> drafts;
     std::vector<uint32_t> tree_caps;
-    for (uint32_t s_idx : active_decode_slots) {
-        const auto& sl = eng->slots[s_idx];
-        const bool want_spec =
-            ((eng->init_cfg.init_flags & S16_INIT_FLAG_DSPARK) != 0u ||
-             (sl.req_flags & S16_REQ_FLAG_SPEC_TREE) != 0u) &&
-            (eng->init_cfg.max_tree_nodes > 1u);
-
+    std::vector<std::vector<DraftCandidateBranch>> local(num_active);
+    bool bypass = true;
+    for (uint32_t i = 0u; i < num_active; ++i) {
+        const auto& sl = eng->slots[active_decode_slots[i]];
+        const bool want_spec = (eng->init_cfg.init_flags & S16_INIT_FLAG_DSPARK) ||
+                               (sl.req_flags & S16_REQ_FLAG_SPEC_TREE);
         uint32_t req_cap = eng->init_cfg.max_tree_nodes;
-        if (sl.max_spec_tree_nodes > 0u) {
-            req_cap = std::min<uint32_t>(sl.max_spec_tree_nodes, req_cap);
-        }
-        if (eng->model_cfg.num_hidden_layers >= 60u) {
+        if (sl.max_spec_tree_nodes) req_cap = std::min(sl.max_spec_tree_nodes, req_cap);
+        if (num_active > 1u || eng->model_cfg.num_hidden_layers >= 60u)
             req_cap = std::min(req_cap, gb10_tree_cap(num_active));
-        } else if (sl.max_spec_tree_nodes == 0u && num_active > 1u) {
-            // Preserve the 32-row default budget for smaller models.
-            const uint32_t conc_cap = std::max<uint32_t>(1u, 32u / num_active);
-            req_cap = std::min<uint32_t>(req_cap, conc_cap);
-        }
         const uint32_t rem_gen =
             (sl.max_new_tokens > sl.generated_tokens) ? (sl.max_new_tokens - sl.generated_tokens) : 1u;
-        // A short caller buffer must never consume an unreported token from another slot.
-        const uint32_t out_budget = max_out / num_active;
         // The prefill output can be a hidden think opener. Verify its anchor
         // alone for first-visible latency, then resume drafting with its taps.
         const bool first_think_step = num_active == 1u && sl.generated_tokens == 1u &&
                                       sl.in_think_channel && sl.prompt_len >= 64u;
-        const uint32_t tree_cap = want_spec && !first_think_step
-            ? std::clamp(std::min({req_cap, rem_gen, out_budget}), 1u, kMaxWireTreeNodes)
-            : 1u;
-
+        // Other slots must retain at least one root even for a short output buffer.
+        const uint32_t tree_cap = req_cap > 1u && want_spec && !first_think_step
+            ? std::min({req_cap, rem_gen, budget - num_active + 1u, kMaxWireTreeNodes}) : 1u;
         tree_caps.push_back(tree_cap);
-        if (tree_cap > 1u && (eng->init_cfg.init_flags & S16_INIT_FLAG_DSPARK) &&
-            eng->model_cfg.has_dspark &&
+
+        const uint32_t depth = std::min(eng->model_cfg.dspark_block_size, tree_cap - 1u);
+        const uint32_t copy_cap = lexical_tree_cap(tree_cap, sl.prev_lexical_accepted);
+        const bool covered = append_lexical_proposals(sl, copy_cap - 1u, depth, local[i]);
+        // A full eight-row hit leaves exactly 24 rows for the next copy.
+        const bool pressure = sl.dspark_pending_rows + copy_cap > kMaxWireTreeNodes;
+        if (!covered || pressure) bypass = false;
+        if (depth && dspark &&
             (gpu_runner || sl.last_dspark_taps.size() == eng->model_cfg.dspark_fusion_in_dim())) {
-            drafts.push_back({s_idx, static_cast<int32_t>(sl.tokens.size() - 1u), sl.tokens.back(),
-                              std::min(eng->model_cfg.dspark_block_size, tree_cap - 1u)});
+            drafts.push_back({sl.slot_idx, static_cast<int32_t>(sl.tokens.size() - 1u),
+                              sl.tokens.back(), depth});
+            auto& draft = drafts.back();
+            if (couple_draft && sl.temperature > 1e-6f && sl.top_k != 1 &&
+                sl.verify_mode <= static_cast<uint8_t>(SpecVerifyMode::kSharedGumbel)) {
+                draft.temperature = sl.temperature;
+                draft.top_p = sl.top_p;
+                draft.philox_seed = sl.rng_seed;
+                draft.philox_step = 1u; // Same stream as the absolute-position target.
+            }
         }
     }
-    std::vector<std::vector<DraftCandidateBranch>> draft_branches(drafts.size());
-    const auto draft_start = std::chrono::steady_clock::now();
-    if (!cluster_bcast_dspark_draft(eng, drafts.data(), static_cast<uint32_t>(drafts.size()),
-                                    draft_branches.data())) return S16_ERR_RDMA_FAULT;
-    const float draft_ms = std::chrono::duration<float, std::milli>(
-        std::chrono::steady_clock::now() - draft_start).count();
 
+    if (bypass) drafts.clear();
+    std::vector<std::vector<DraftCandidateBranch>> draft_branches(drafts.size());
+    float draft_ms = 0.0f;
+    if (!drafts.empty()) {
+        const auto draft_start = std::chrono::steady_clock::now();
+        const auto elapsed_draft_ms = [&] {
+            return std::chrono::duration<float, std::milli>(
+                std::chrono::steady_clock::now() - draft_start).count();
+        };
+        // A run of local copies can leave many slots' pending taps queued.
+        // Keep the next projection within the compact decode workspace.
+        for (size_t begin = 0u; begin < drafts.size();) {
+            size_t end = begin;
+            uint32_t pending = 0u;
+            while (end < drafts.size()) {
+                const auto n = eng->slots[drafts[end].slot].dspark_pending_rows;
+                if (pending + n > kMaxDecodeRows) break;
+                pending += n;
+                ++end;
+            }
+            if (end == begin || !cluster_bcast_dspark_draft(
+                    eng, drafts.data() + begin, static_cast<uint32_t>(end - begin),
+                    draft_branches.data() + begin)) return S16_ERR_RDMA_FAULT;
+            for (size_t j = begin; j < end; ++j) eng->slots[drafts[j].slot].dspark_pending_rows = 0u;
+            begin = end;
+        }
+        // Only the driver makes this decision. Workers follow the broadcast
+        // descriptors and never consult clocks, environment or draft scores.
+        if (num_active == 1u && !draft_branches.front().empty()) {
+            const auto& first = drafts.front();
+            auto& primary = draft_branches.front().front();
+            extend_dspark_backbone(eng->slots[first.slot], tree_caps.front(), primary);
+            const auto limit = dspark_block_limit();
+            WireDsparkDraft next{};
+            while (plan_dspark_continuation(first, primary, tree_caps.front(), next,
+                                            num_active, limit, eng->tree_cost, elapsed_draft_ms())) {
+                // Keep a competing short copy when the neural path continues.
+                if (primary.lexical_start_idx < primary.tokens.size()) local.front().push_back(primary);
+                std::vector<DraftCandidateBranch> continuation;
+                const auto start = std::chrono::steady_clock::now();
+                if (!cluster_bcast_dspark_draft(eng, &next, 1u, &continuation) ||
+                    continuation.empty() || !join_dspark_continuation(primary, continuation.front()))
+                    return S16_ERR_RDMA_FAULT;
+                eng->tree_cost.observe_continuation(std::chrono::duration<float, std::milli>(
+                    std::chrono::steady_clock::now() - start).count());
+            }
+        }
+        draft_ms = elapsed_draft_ms();
+    }
+
+    std::vector<TreeSurvival> survival(num_active > 1u ? num_active : 0u);
     uint32_t draft_idx = 0u;
     for (uint32_t i = 0u; i < num_active; ++i) {
         const uint32_t s_idx = active_decode_slots[i];
         auto& sl = eng->slots[s_idx];
         const int32_t anchor_tok = sl.tokens.back();
         const int32_t anchor_pos = static_cast<int32_t>(sl.tokens.size() - 1u);
-        const uint32_t tree_cap = tree_caps[i];
-        std::vector<DraftCandidateBranch> candidates;
-        if (tree_cap > 1u) {
-            if (draft_idx < drafts.size() && drafts[draft_idx].slot == s_idx) {
-                candidates = std::move(draft_branches[draft_idx++]);
-                // One neural block per step. Extend it locally with committed
-                // history without a second distributed draft command.
-                if (!candidates.empty()) extend_dspark_backbone(sl, tree_cap, candidates.front());
-            }
-
-            /* Lane 2: Online Baker Parameterized Suffix Automaton (`SkeletonSamIndex`, 0 RoCE bytes!) */
-            int32_t sam_toks[kMaxWireTreeNodes]{};
-            float   sam_conf[kMaxWireTreeNodes]{};
-            uint32_t sam_match_len = 0u;
-            bool sam_exact = false;
-            const size_t tsz = sl.tokens.size();
-            // The index restricts two-token hits to literal BPE repeats.
-            const uint32_t sam_n = sl.sam_index.propose_continuation(
-                sl.tokens.data(), tsz,
-                tree_cap - 1u, sam_toks, sam_conf,
-                &sam_match_len, 2u, &sam_exact);
-            if (sam_n > 0u) {
-                if (!sam_exact && sam_match_len < 5u) {
-                    for (uint32_t j = 0u; j < sam_n; ++j) sam_conf[j] *= 0.78f;
-                } else if (sam_exact && sam_match_len >= 6u) {
-                    sam_conf[0] = std::max(sam_conf[0], 0.94f);
-                    for (uint32_t j = 1u; j < sam_n; ++j) sam_conf[j] = sam_conf[j - 1u] * 0.95f;
-                }
-                DraftCandidateBranch b_sam{};
-                b_sam.source = sam_exact ? DraftCandidateBranch::Source::kSam
-                                         : DraftCandidateBranch::Source::kStructuralSam;
-                b_sam.tokens.assign(sam_toks, sam_toks + sam_n);
-                b_sam.probs.assign(sam_conf, sam_conf + sam_n);
-                b_sam.confidences.assign(sam_conf, sam_conf + sam_n);
-                candidates.push_back(std::move(b_sam));
-            }
-
-            // Literal and one-edit lookahead at the current anchor.
-            if (tsz >= 3u) {
-                int32_t pld_toks[kMaxWireTreeNodes]{};
-                float   pld_conf[kMaxWireTreeNodes]{};
-                const uint32_t pld_n = sl.prompt_lookup.propose_suffix(
-                    sl.tokens.data(), tsz, tree_cap - 1u, pld_toks, pld_conf);
-                if (pld_n > 0u) {
-                    DraftCandidateBranch b_pld{};
-                    b_pld.source = DraftCandidateBranch::Source::kPromptLookup;
-                    b_pld.tokens.assign(pld_toks, pld_toks + pld_n);
-                    b_pld.probs.assign(pld_conf, pld_conf + pld_n);
-                    b_pld.confidences.assign(pld_conf, pld_conf + pld_n);
-                    candidates.push_back(std::move(b_pld));
-                }
-            }
+        uint32_t tree_cap = tree_caps[i];
+        auto candidates = std::move(local[i]);
+        if (bypass) {
+            // Limit the entire tree, even when SAM and lookup disagree.
+            // Only a literal continuation can establish the next streak.
+            tree_cap = lexical_tree_cap(tree_cap, sl.prev_lexical_accepted);
+            std::erase_if(candidates, [](const DraftCandidateBranch& b) {
+                return b.source == DraftCandidateBranch::Source::kStructuralSam ||
+                       b.confidences.front() < 0.92f;
+            });
+        }
+        if (draft_idx < drafts.size() && drafts[draft_idx].slot == s_idx) {
+            auto& neural = draft_branches[draft_idx++];
+            if (num_active > 1u && !neural.empty()) extend_dspark_backbone(sl, tree_cap, neural.front());
+            neural.insert(neural.end(), std::make_move_iterator(candidates.begin()),
+                          std::make_move_iterator(candidates.end()));
+            candidates = std::move(neural);
         }
 
         const bool slot_greedy = (sl.temperature <= 0.0f) || (sl.top_k == 1);
@@ -1090,8 +1173,7 @@ s16_status_t scheduler_driver_step(
         // Shared Gumbel already keys the counter by absolute prefix position
         // (base_pos + depth). Varying its seed with the number of previous
         // tree launches makes the same seeded request depend on the batch.
-        ++sl.step_counter;
-        const uint64_t stream_id = (vmode == SpecVerifyMode::kSharedGumbel) ? 1ULL : sl.step_counter;
+        const uint64_t stream_id = (vmode == SpecVerifyMode::kSharedGumbel) ? 1ULL : sl.step_counter + 1ULL;
         WireTreeCmd tcmd = DSparkTreePlanner::assemble_speculative_tree(
             static_cast<int32_t>(s_idx),
             anchor_pos,
@@ -1105,10 +1187,15 @@ s16_status_t scheduler_driver_step(
             stream_id,
             sl.has_grammar && sl.grammar_armed,
             eng->tree_cost,
-            candidates);
+            candidates,
+            num_active > 1u ? survival[i].data() : nullptr, draft_ms);
         verify_trees.push_back(tcmd);
-        eng->metrics.draft_tokens_total += (tcmd.num_nodes - 1u);
     }
+    const uint32_t total_verify_rows = num_active > 1u
+        ? trim_decode_batch(verify_trees, survival, budget, eng->tree_cost, draft_ms)
+        : verify_trees.front().num_nodes;
+    if (total_verify_rows < num_active || total_verify_rows > budget) return S16_ERR_INTERNAL;
+    eng->metrics.draft_tokens_total += total_verify_rows - num_active;
 
     /* Execute single-pass target tree verification across all 16 ranks (piggybacking prior CoalescedTruncates!) */
     const uint32_t V = eng->model_cfg.vocab_size;
@@ -1207,9 +1294,7 @@ s16_status_t scheduler_driver_step(
 
     /* Verify each slot's tree losslessly and queue CoalescedTruncate + Delta-Log Replay KDA Commit */
     size_t row_cursor = 0u;
-    uint32_t total_verify_rows = 0u;
     std::vector<std::pair<uint32_t, uint32_t>> finished;
-    for (const auto& tr : verify_trees) total_verify_rows += tr.num_nodes;
 
     for (size_t t_idx = 0u; t_idx < verify_trees.size(); ++t_idx) {
         const auto& tr = verify_trees[t_idx];
@@ -1239,6 +1324,8 @@ s16_status_t scheduler_driver_step(
             const uint32_t* base_counts =
                 (sl.generated_tok_counts.size() == V) ? sl.generated_tok_counts.data() : nullptr;
 
+            // Keep the raw target rows intact for returned token logprobs.
+            std::vector<float> filtered(tree_logits, tree_logits + size_t(tr.num_nodes) * V);
             WireTreeCmd verify_cmd{};
             prepare_penalized_filtered_tree_logits(
                 tr,
@@ -1250,13 +1337,13 @@ s16_status_t scheduler_driver_step(
                 sl.presence_penalty,
                 sl.frequency_penalty,
                 static_gmask,
-                tree_logits,
+                filtered.data(),
                 verify_cmd,
                 &eng->model_cfg,
                 &eng->vocab_table,
                 pda_gstate);
 
-            const auto outcome = cpu_ref::verify_speculative_tree_ref(verify_cmd, tree_logits, V);
+            const auto outcome = cpu_ref::verify_speculative_tree_ref(verify_cmd, filtered.data(), V);
             accepted_leaf_idx = outcome.accepted_leaf_idx;
             bonus_token_id    = outcome.bonus_token_id;
         }
@@ -1326,6 +1413,18 @@ s16_status_t scheduler_driver_step(
                 out_tokens[i].accepted_in_step = static_cast<uint16_t>(emitted - slot_begin);
         }
 
+        sl.prev_lexical_accepted = bypass ? actually_committed_path_nodes : 0u;
+        const auto mode = static_cast<SpecVerifyMode>(tr.verify_mode);
+        sl.step_counter += (mode == SpecVerifyMode::kGreedy || mode == SpecVerifyMode::kSharedGumbel)
+                            ? actually_committed_path_nodes : 1u;
+        if (dspark) {
+            // Mirror the drain before a verification that could exceed the
+            // pending ring. Include queued truncations in the next decision.
+            if (sl.dspark_pending_rows + tr.num_nodes > kMaxWireTreeNodes)
+                sl.dspark_pending_rows = 0u;
+            sl.dspark_pending_rows += actually_committed_path_nodes;
+        }
+
         /* Capture DSpark 5-layer AttnResidual taps from the exact accepted effective_leaf row! */
         const size_t tap_dim = eng->model_cfg.dspark_fusion_in_dim();
         if (tap_dim > 0u &&
@@ -1366,7 +1465,7 @@ s16_status_t scheduler_driver_step(
     }
 
     // Train once per physical batch, excluding drafting and host bookkeeping.
-    eng->tree_cost.observe_step(total_verify_rows, emitted, verify_ms);
+    eng->tree_cost.observe_step(total_verify_rows, emitted, verify_ms, num_active);
     // Acceptance is measured per verified slot, excluding prefill outputs.
     eng->verified_slot_steps_total += num_active;
     eng->decode_tokens_total += emitted;
@@ -1415,7 +1514,10 @@ void scheduler_refresh_metrics(s16_engine_s* eng) noexcept {
             eng->slab_layout.total_slab_bytes + eng->kv_kda.kv_vmm.mapped_vmm_bytes() +
             eng->kv_kda.kda_delta_mgr.total_committed_bytes();
     }
-    eng->metrics.uma_available_bytes = gpu_engine::query_host_mem_available_bytes_c();
+    const auto available = gpu_engine::query_host_mem_available_bytes_c();
+    const uint64_t cluster = eng->cluster_uma_available_bytes;
+    eng->metrics.uma_available_bytes = available && cluster ? std::min(cluster, available)
+                                                          : (available ? available : cluster);
     eng->metrics.rdma_fault_code =
         (eng->coherent_slab != nullptr)
             ? static_cast<const GpuDirectRingControl*>(eng->coherent_slab)->fault.status

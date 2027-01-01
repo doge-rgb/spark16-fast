@@ -24,7 +24,7 @@ CONFIG_PATH="${REPO_ROOT}/scripts/cluster16.conf.example"
 MODEL_DIR="/srv/models/Kimi-K3.1-Pro-DERISKED-v2"
 DSPARK_DIR="/srv/models/Kimi-K3.1-Pro-DSpark"
 OUT_DIR="/srv/models/kimi-k31-s16p"
-EP_SIZE="16"
+EP_SIZE="8"
 MOE_TP_SIZE="1"
 DRY_RUN="0"
 MIN_ROOT_FREE_GIB="16"
@@ -38,7 +38,7 @@ Options:
   --model-dir <dir>     Source SafeTensors directory for Kimi-K3.1-Pro-DERISKED-v2
   --dspark-dir <dir>    Source SafeTensors directory for Kimi-K3.1-Pro-DSpark
   --out-dir <dir>       Target NVMe output directory on each node (default: /srv/models/kimi-k31-s16p)
-  --ep-size <8|16>      Expert parallelism layout (16 -> MoE-TP=1 whole experts; 8 -> MoE-TP=2)
+  --ep-size <8|16>      Expert parallelism layout (default 8, 16 -> MoE-TP=1 whole experts; 8 -> MoE-TP=2)
   --dry-run             Print packing & wired 198.18.* distribution plan without executing
   -h, --help            Show this help text
 EOF

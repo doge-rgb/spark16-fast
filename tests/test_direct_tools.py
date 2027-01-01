@@ -41,13 +41,37 @@ class DirectTools(unittest.TestCase):
                 self.assertNotIn('__global__', direct_host.lexical_view(host))
 
     def test_prefill_thresholds(self):
-        # A 128-row prefill must use SP16 while retaining owner attention.
-        scheduler = direct_host.lexical_view((ROOT / 'src/engine/scheduler_slots.cpp').read_text())
+        # Rank zero chooses the threshold once and broadcasts the SP16 bit.
+        scheduler = (ROOT / 'src/engine/scheduler_slots.cpp').read_text()
         runner = direct_host.lexical_view(self.render(
             direct_host.generate, ROOT / 'src/cuda_runtime/s16_gpu_model_runner.cu'))
-        self.assertRegex(scheduler, r'\buse_sp16\s*=[^;]*\brows\s*>=\s*96u\b')
-        self.assertRegex(runner, r'\bsp\s*=[^;]*\bnum_rows\s*>=\s*96u\b')
+        self.assertRegex(scheduler, r'\buse_sp16\s*=[^;]*\brows\s*>=\s*sp16_min_rows\('
+                                    r'std::getenv\("S16_SP16_MIN_ROWS"\)\)')
+        decision = runner.split('bool sequence_parallel() const {', 1)[1].split('}', 1)[0]
+        self.assertIn('sp16_ep16_prefill_mode', decision)
+        self.assertNotIn('num_rows', decision)
+        self.assertRegex(runner, r'\buse_mla_replica\s*=\s*num_rows\s*<\s*256u\s*&&\s*r->mla_replica_tokens')
+        self.assertIn('prefill_split_rows(num_rows, r->prefill_dual, sequence_parallel()', runner)
+        # Tap packing and layer execution must make the same SP decision.
+        self.assertEqual(len(re.findall(r'\bsp\s*=\s*sequence_parallel\(\);', runner)), 2)
         self.assertRegex(runner, r'\bparallel_mla\s*=[^;]*\bnum_rows\s*>=\s*256u\b')
+
+    def test_segment_cache_boundaries(self):
+        queue = (ROOT / 'src/direct/queue.hpp').read_text()
+        qmd = direct_host.lexical_view((ROOT / 'src/direct/qmd.hpp').read_text())
+        self.assertRegex(queue, r'full_invalidate\s*=\s*enabled\("S16_DIRECT_FULL_INVALIDATE"\)')
+        self.assertRegex(queue, r'disable_pdl\s*=\s*enabled\("S16_DISABLE_PDL"\)')
+        self.assertRegex(queue, r'retain_data\s*=\s*!full_invalidate\s*&&[^;]*'
+                                r'getenv\("S16_DIRECT_RETAIN_L1"\);\s*'
+                                r'return !v \|\| strcmp\(v, "0"\) != 0;')
+        self.assertEqual(queue.count('retain_segment_data('), 1)
+        self.assertRegex(queue, r'if \(!disable_pdl && latch <= 0x83e &&[^;{}]*\) \{\s*'
+                                r'arrive_wait\(desc\(i - 1\), q, latch\+\+\);\s*'
+                                r'if \(retain_data\) retain_segment_data\(q\);\s*\}')
+        for cache in ('SHADER_DATA_CACHE', 'TEXTURE_DATA_CACHE'):
+            self.assertIn(f'FIELD(q, INVALIDATE_{cache}, 1)', qmd)
+            self.assertIn(f'FIELD(q, INVALIDATE_{cache}, 0)', qmd)
+            self.assertIn(f'FIELD(b, LATCH_ACQUIRE_INVALIDATE_{cache}, 1)', qmd)
 
     def test_templates_and_launch_syntax(self):
         with tempfile.TemporaryDirectory() as directory:

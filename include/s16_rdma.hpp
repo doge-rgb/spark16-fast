@@ -25,7 +25,7 @@ namespace s16 {
  *   - Pinned Grace ARM64 CPU proxy polls gpu_ready_seq (__ATOMIC_ACQUIRE) and posts
  *     lockless Thread-Domain (ibv_alloc_td + ibv_create_qp_ex) chained WRs:
  *       WR#1: RDMA_WRITE payload -> remote rx_buf
- *       WR#2: RDMA_WRITE (IBV_SEND_INLINE 8B) seq -> remote peer_rx_flag[src][rail]
+ *       WR#2: RDMA_WRITE 8B seq (inline when supported) -> remote peer_rx_flag[src][rail]
  *   - Consumer GPU kernel polls peer_rx_flag (ld.acquire.sys.global.u64) with
  *     bounded timeout latch and reads payload via __ldcv (L1-bypass coherent load).
  * ============================================================================ */
@@ -50,7 +50,8 @@ enum class RingFaultStatus : uint32_t {
     kIbvWcError     = 2u,
     kLinkDown       = 3u,
     kLayoutMismatch = 4u,
-    kShutdown       = 5u
+    kShutdown       = 5u,
+    kCtrlOverrun    = 6u
 };
 
 struct alignas(64) GpuDirectFaultLatch {
@@ -60,7 +61,11 @@ struct alignas(64) GpuDirectFaultLatch {
     uint32_t vendor_err;   /* mlx5 ibv_wc::vendor_err if applicable */
     uint64_t fault_seq;    /* Sequence number active at fault */
     uint64_t timeout_ns;   /* Configured GPU/CPU watchdog timeout in nanoseconds */
-    uint8_t  pad[32];
+    uint32_t fault_claimed; /* Atomic ownership shared by CPU and GPU watchdogs */
+    uint32_t wc_status;
+    uint64_t wr_id;
+    uint32_t qp_num;
+    uint8_t  pad[12];
 };
 static_assert(sizeof(GpuDirectFaultLatch) == 64, "GpuDirectFaultLatch must be 64 bytes");
 
@@ -104,8 +109,8 @@ static_assert((sizeof(GpuDirectRingControl) % 64u) == 0u, "GpuDirectRingControl 
 struct RdmaCtrlRingConfig {
     static constexpr uint32_t kNumSlots          = 64u;
     static constexpr size_t   kSlotBytes         = 327680u; /* 320 KiB per control slot */
-    static constexpr size_t   kInlineMaxBytes    = 256u;    /* BlueFlame MMIO inline threshold */
-    static constexpr uint32_t kCreditWindow      = 48u;     /* Resets free on collective sync! */
+    static constexpr size_t   kInlineMaxBytes    = S16ClusterTopology::kMaxBlueFlameInlineBytes;
+    static constexpr uint32_t kCreditWindow      = 48u;     /* Replenished by ACKs or 16-rank sync */
     static constexpr size_t   kTotalRingBytes    = static_cast<size_t>(kNumSlots) * kSlotBytes; /* 20 MiB */
 };
 
@@ -120,7 +125,7 @@ struct RdmaCtrlCreditState {
         out_seq = next_tx_seq++;
         return static_cast<uint32_t>((out_seq - 1ULL) % RdmaCtrlRingConfig::kNumSlots);
     }
-    /* Every synchronous data-plane collective proves all prior control frames were consumed! */
+    /* Only a successful, nonempty 16-rank exchange proves prior frames were consumed. */
     constexpr void note_collective_sync() noexcept {
         if (next_tx_seq > 1ULL) {
             acked_seq = next_tx_seq - 1ULL;
@@ -238,8 +243,9 @@ struct DirectSlabLayout {
     constexpr size_t sp_gather_offset() const noexcept {
         return reduce_rx_offset + reduce_plane_bytes / 16u;
     }
-    constexpr bool can_gather_sp(size_t shard_bytes) const noexcept {
-        return shard_bytes && shard_bytes <= (reduce_plane_bytes - reduce_plane_bytes / 16u) / 16u;
+    constexpr bool can_gather_sp(size_t shard_bytes, size_t byte_offset = 0u) const noexcept {
+        const size_t capacity = reduce_plane_bytes - reduce_plane_bytes / 16u;
+        return shard_bytes && byte_offset < capacity && shard_bytes <= (capacity - byte_offset) / 16u;
     }
 
     constexpr size_t ctrl_slot_offset(uint32_t ctrl_slot_idx) const noexcept {
@@ -278,27 +284,33 @@ struct DirectSlabLayout {
  * 3. Canonical 0-ULP Balanced Binary FP32 Reduction Tree Across 16 Ranks
  *
  * Guarantees bit-identical FP32 sums across:
- *   - 2-Hop AR16 (DIRECT_FULL_AR2 -> SWITCH_FULL_AR8, S <= 64 KiB)
- *   - 3-Hop AR16 (SWITCH_RS8 -> DIRECT_AR2 -> SWITCH_AG8, S > 64 KiB)
+ *   - 2-Hop AR16 (DIRECT_FULL_AR2 -> SWITCH_FULL_AR8, up to 7168 bytes by default)
+ *   - 3-Hop AR16 (SWITCH_RS8 -> DIRECT_AR2 -> SWITCH_AG8, larger inputs)
  *   - 1-Rank CPU reference oracle
  * ============================================================================ */
 
+template <typename Load>
+inline float canonical_island_sum_f32(const Load& at_pos) noexcept {
+    const float lo = (at_pos(0) + at_pos(1)) + (at_pos(2) + at_pos(3));
+    const float hi = (at_pos(4) + at_pos(5)) + (at_pos(6) + at_pos(7));
+    return lo + hi;
+}
+
+// The CPU oracle receives rank-indexed values. Each island's inner tree
+// follows physical switch position, even when its ranks are noncontiguous.
+inline float canonical_tree_sum_f32_16(const float vals_by_rank[16],
+                                       const S16ClusterTopology& topo) noexcept {
+    const auto island = [&](uint8_t group) {
+        return canonical_island_sum_f32([&](uint8_t pos) {
+            return vals_by_rank[topo.rank_at(group, pos)];
+        });
+    };
+    return island(0u) + island(1u);
+}
+
 inline float canonical_tree_sum_f32_16(const float vals_by_rank[16]) noexcept {
-    const float p01   = vals_by_rank[0]  + vals_by_rank[1];
-    const float p23   = vals_by_rank[2]  + vals_by_rank[3];
-    const float p45   = vals_by_rank[4]  + vals_by_rank[5];
-    const float p67   = vals_by_rank[6]  + vals_by_rank[7];
-    const float p89   = vals_by_rank[8]  + vals_by_rank[9];
-    const float p1011 = vals_by_rank[10] + vals_by_rank[11];
-    const float p1213 = vals_by_rank[12] + vals_by_rank[13];
-    const float p1415 = vals_by_rank[14] + vals_by_rank[15];
-
-    const float q03   = p01   + p23;
-    const float q47   = p45   + p67;
-    const float q811  = p89   + p1011;
-    const float q1215 = p1213 + p1415;
-
-    return (q03 + q47) + (q811 + q1215);
+    static constexpr auto topo = S16ClusterTopology::default_spark16();
+    return canonical_tree_sum_f32_16(vals_by_rank, topo);
 }
 
 inline float canonical_tree_sum_f32_n(const float* vals_by_rank, uint32_t world_size) noexcept {
@@ -400,6 +412,7 @@ public:
 
     virtual uint32_t rank() const noexcept = 0;
     virtual uint32_t world_size() const noexcept = 0;
+    virtual size_t ar16_two_hop_max_bytes() const noexcept = 0;
     virtual DirectSlabMrInfo local_mr_info() const noexcept = 0;
     virtual GpuDirectRingControl* ring_control() noexcept = 0;
 
@@ -425,10 +438,18 @@ public:
 
     /* Data-Plane Collectives on K_2 □ K_8 */
 
-    // Startup EP16 reshard. All 16 ranks call in the same order with the
+    // Startup reshard. All 16 ranks call in the same order with the
     // same sequence and byte count. Buffers must be CPU-accessible outside
     // the fabric slab and either disjoint or exactly in-place. On failure
     // discard the destination and abort startup.
+    // Each round must form disjoint, symmetric pairs within each island.
+    virtual bool exchange_peer_bytes(uint64_t, uint32_t, const void*, void*, size_t) {
+        return false;
+    }
+    // All eight DAC pairs, including logical links serviced by the relay.
+    virtual bool exchange_direct_bytes(uint64_t, const void*, void*, size_t) {
+        return false;
+    }
     virtual bool exchange_sibling_bytes(uint64_t, const void*, void*, size_t) {
         return false;
     }
@@ -440,10 +461,10 @@ public:
         bf16_t* out_reduced_bf16,
         size_t num_elems) = 0;
 
-    /* 2-Hop AllGather (PAIR_AG16: S/16 -> S; Hop 1 Direct <=256B inline, Hop 2 Switch AG8)
-     * For SP16, all 16 ranks may select sp_gather_offset() as destination
-     * immediately after rs16_bf16. Finish reading the result before the next
-     * RS. That RS synchronizes every peer before this area can be reused.
+    /* 2-Hop AllGather (PAIR_AG16: S/16 -> S; Hop 1 Direct, Hop 2 Switch AG8)
+     * For SP16, all ranks may use the same in-bounds byte offset relative
+     * to sp_gather_offset(). Finish reading that range before entering the
+     * RS that synchronizes every peer before reuse of the same range.
      * All other gathers must use ordinary caller-owned output storage. */
     virtual bool pair_ag16(
         uint64_t seq,
@@ -451,14 +472,25 @@ public:
         size_t shard_bytes,
         void* out_gathered_16x) = 0;
 
-    /* 2-Hop Reduce-Scatter (RS16: S -> S/16; canonical balanced binary FP32 sum) */
+    // Transpose rank-major slices. Rank d receives source s's slice d at
+    // out_16_slices[s * slice_bytes]. Inputs and outputs are disjoint or
+    // exactly in-place. The SP16 destination follows pair_ag16's RS rule.
+    virtual bool alltoall_16(
+        uint64_t seq,
+        const void* local_16_slices,
+        size_t slice_bytes,
+        void* out_16_slices) = 0;
+
+    /* 2-Hop Reduce-Scatter (RS16: S -> S/16; canonical balanced binary FP32 sum).
+     * Any contiguous strip within the registered reduce TX plane can be sent
+     * directly. Its producer may reuse the strip as soon as this call returns. */
     virtual bool rs16_bf16(
         uint64_t seq,
         const bf16_t* local_full_in,
         bf16_t* out_local_shard,
         size_t total_elems) = 0;
 
-    /* Adaptive 2-Hop (default <=28 KiB: DIRECT_AR2 -> SWITCH_FULL_AR8) /
+    /* Adaptive 2-Hop (DIRECT_AR2 -> SWITCH_FULL_AR8) /
      * 3-Hop (SWITCH_RS8 -> DIRECT_AR2 -> SWITCH_AG8 with 7-phase K8 XOR >512 KiB)
      * 0-ULP Canonical Balanced-Tree AllReduce.
      * For dedicated MR planes all ranks must pass their own reduce_tx_offset
@@ -539,6 +571,8 @@ struct SimFabricFaultConfig {
     uint32_t synthetic_delay_us       = 0u;
     int32_t  inject_drop_on_rail      = -1;    /* -1 = healthy, 0..3 = simulate rail timeout */
     bool     defer_noninline_reads    = false; /* NIC worker reads the registered TX source after posting */
+    bool     single_send_sge          = false; /* Model a switch HCA unable to gather pairs */
+    bool     rdma_schedule            = false; /* Exercise hardware pacing, deferred credits and unpinned workers */
 };
 
 class SimulatedK2K8Hub;

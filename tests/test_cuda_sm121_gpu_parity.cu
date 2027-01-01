@@ -16,11 +16,14 @@
 
 #ifdef S16_DIRECT
 #include "s16_direct.hpp"
+#include "s16_gpu_engine.cuh"
 #else
 #include <cuda_runtime.h>
 #endif
 
 #include "s16_cpu_ref.hpp"
+#include "moe_rounding.hpp"
+#include "s16_decode_limits.hpp"
 #include "s16_kernels.cuh"
 
 namespace {
@@ -396,7 +399,7 @@ void test_01_attn_residual_9cand_rmsnorm_mxfp8_pdl() {
     for (auto& v : ref_p)    v = s16::bf16_t::from_float(rand_uniform(rng, -1.0f, 1.0f));
 
     float max_agg_diff = 0.0f;
-    for (uint32_t test_nvb : {5u, 8u}) {
+    for (uint32_t test_nvb : {5u, 7u, 8u}) {
         const bool snap_after = (test_nvb < NB);
         std::vector<s16::bf16_t> cpu_p = ref_p, cpu_bank = ref_bank;
         std::vector<s16::bf16_t> cpu_tap(T * H), cpu_norm(T * H);
@@ -475,9 +478,9 @@ void test_attn_res_packed_7168() {
         for (auto& x : v) x = s16::bf16_t::from_float(rand_uniform(rng, -1.0f, 1.0f));
         return v;
     };
-    const auto p = random(M * H), bank = random(M * NB * H);
-    DevBuf<s16::bf16_t> prev(random(M * H)), running(p), blocks(bank), norm(random(H)),
-                        proj(random(H)), ln(random(H)), out(M * H);
+    const auto p = random(M * H), bank = random(M * NB * H), y = random(M * H);
+    const auto rn = random(H), rp = random(H), lw = random(H);
+    DevBuf<s16::bf16_t> prev(y), running(p), blocks(bank), norm(rn), proj(rp), ln(lw), out(M * H);
     DevBuf<s16::fp8_e4m3_t> fp8(M * H);
     DevBuf<s16::ue8m0_t> scales(M * H / 32u);
     std::vector<s16::bf16_t> ref, result;
@@ -501,6 +504,30 @@ void test_attn_res_packed_7168() {
     scales.download(actual_scales);
     S16_GPU_CHECK(actual == expected && actual_scales == expected_scales,
                   "fused packed H=7168 activations match CPU quantization");
+
+    // Production vector path at pre-attention L84, including the SP packed output.
+    constexpr auto model = S16ModelConfig::kimi_k31_pro();
+    constexpr uint32_t slot = model.attn_res_bank_slot_for_layer(84u);
+    static_assert(slot == NB - 1u && model.dspark_tap_index(83u) == 2 &&
+                  model.writes_attn_res_bank_pre_attn(84u));
+    auto cpu_p = p, cpu_bank = bank;
+    uint32_t nvb = slot;
+    s16::cpu_ref::attn_residual_aggregate_bf16(
+        y.data(), cpu_p.data(), cpu_bank.data(), nvb, true, rn.data(), rp.data(), lw.data(),
+        ref.data(), result.data(), M, H, NB, S16_K31_RMS_NORM_EPS);
+    DevBuf<s16::bf16_t> prefix(M * H);
+    running.upload(p);
+    blocks.upload(bank);
+    S16_CUDA_OK(s16::kernels::launch_attn_res_fused_aggregate(
+        prev.ptr, running.ptr, blocks.ptr, slot, true, norm.ptr, proj.ptr, ln.ptr, nullptr,
+        out.ptr, fp8.ptr, scales.ptr, nullptr, M, H, NB, S16_K31_RMS_NORM_EPS, false, nullptr, prefix.ptr));
+    prefix.download(ref);
+    running.download(result);
+    S16_GPU_CHECK(nvb == NB && result == cpu_p, "L84 resets running prefix");
+    for (size_t r = 0u; r < M; ++r)
+        S16_GPU_CHECK(std::equal(ref.begin() + r * H, ref.begin() + (r + 1u) * H,
+                                 cpu_bank.begin() + (r * NB + slot) * H),
+                      "L83 DSpark tap matches CPU pre-reset snapshot");
 }
 
 /* 2. Native sm_121a mxf8f6f4.m16n8k32 MXFP8xMXFP4 (0-ULP Proof!) & m16n8k16 BF16 & 2D-TMA MXFP8 GEMMs */
@@ -509,7 +536,7 @@ void test_attn_res_packed_7168() {
 void test_dense_split() {
     struct Shape { uint32_t m, n, k; };
     for (auto [M, N, K] : {Shape{1u, 127u, 2080u}, {24u, 71u, 2080u}, {13u, 1703u, 672u},
-                           {24u, 383u, 672u}, {16u, 7168u, 224u}, {65u, 97u, 160u}, {137u, 299u, 160u},
+                           {24u, 383u, 672u}, {17u, 1025u, 1056u}, {16u, 7168u, 224u}, {65u, 97u, 160u}, {137u, 299u, 160u},
                            {783u, 1013u, 160u}}) {
         const uint32_t stride = ((K / 32u) + 3u) & ~3u;
         std::vector<s16::bf16_t> a(M * K), w(N * K);
@@ -524,13 +551,15 @@ void test_dense_split() {
         fill(w, 13u);
         const uint32_t left = 19u, right = N - left;
         DevBuf<s16::bf16_t> da(a), dw(w), db(M * left);
-        DevBuf<s16::fp8_e4m3_t> qa(M * K), qw(N * K);
-        DevBuf<s16::ue8m0_t> sa(M * stride), sw(N * stride);
+        DevBuf<s16::fp8_e4m3_t> qa(M * K), qw(N * K), packed(N * K);
+        DevBuf<s16::ue8m0_t> sa(M * stride), sw(N * stride), packed_sc(N * stride);
         DevBuf<float> df(M * right);
         S16_CUDA_OK(s16::kernels::launch_quantize_bf16_weight_to_mxfp8_rowmajor(
             da.ptr, qa.ptr, sa.ptr, M, K));
         S16_CUDA_OK(s16::kernels::launch_quantize_bf16_weight_to_mxfp8_rowmajor(
             dw.ptr, qw.ptr, sw.ptr, N, K));
+        S16_CUDA_OK(s16::kernels::launch_quantize_bf16_weight_to_mxfp8_rowmajor(
+            dw.ptr, packed.ptr, packed_sc.ptr, N, K, nullptr, true));
         s16::kernels::FusedSplitOutDesc out{};
         out.num_outs = 2u;
         out.total_cols = N;
@@ -551,6 +580,20 @@ void test_dense_split() {
                 std::vector<float> f;
                 db.download(b);
                 df.download(f);
+                if (mx) {
+                    auto native = out;
+                    native.prepacked = true;
+                    S16_CUDA_OK(cudaMemset(db.ptr, 0xff, M * left * sizeof(s16::bf16_t)));
+                    S16_CUDA_OK(cudaMemset(df.ptr, 0xff, M * right * sizeof(float)));
+                    S16_CUDA_OK(s16::kernels::launch_dense_split_sm121(
+                        qa.ptr, sa.ptr, packed.ptr, packed_sc.ptr, native, M, K, nullptr));
+                    std::vector<s16::bf16_t> bb;
+                    std::vector<float> ff;
+                    db.download(bb);
+                    df.download(ff);
+                    S16_GPU_CHECK(bb == b && !std::memcmp(ff.data(), f.data(), f.size() * sizeof(float)),
+                                  "native B preserves mixed split outputs and FP32 addends");
+                }
                 bool exact = true;
                 for (uint32_t m = 0; m < M; ++m) {
                     for (uint32_t n = 0; n < N; ++n) {
@@ -568,13 +611,171 @@ void test_dense_split() {
     }
 }
 
+// Run the actual projection with padded MX scale rows. Check every rank's
+// contiguous RS input against its own slice of the unsplit wire, including
+// the zero rows on the last rank of a ragged batch.
+void test_prefill_projection_strips() {
+    constexpr uint32_t H = 7168u, ranks = 16u;
+    uint64_t rng = 0x121a7168u;
+    const auto random = [&](size_t n) {
+        std::vector<s16::bf16_t> x(n);
+        for (auto& v : x) v = s16::bf16_t::from_float(rand_uniform(rng, -0.1f, 0.1f));
+        return x;
+    };
+    for (auto [rows, k] : {std::pair{513u, 768u}, {1025u, 224u}, {1024u, 1536u}}) {
+        const uint32_t local = (rows + ranks - 1u) / ranks, wire = ranks * local;
+        const uint32_t stride = ((k / 32u) + 3u) & ~3u;
+        DevBuf<s16::bf16_t> a(random(rows * k)), w(random(H * k)), result(wire * H);
+        DevBuf<s16::fp8_e4m3_t> qa(rows * k), qw(H * k);
+        DevBuf<s16::ue8m0_t> sa(rows * stride), sw(H * stride);
+        S16_CUDA_OK(s16::kernels::launch_quantize_bf16_weight_to_mxfp8_rowmajor(
+            a.ptr, qa.ptr, sa.ptr, rows, k));
+        S16_CUDA_OK(s16::kernels::launch_quantize_bf16_weight_to_mxfp8_rowmajor(
+            w.ptr, qw.ptr, sw.ptr, H, k));
+        std::vector<float> shared(k == 224u ? rows * H : 0u);
+        for (float& v : shared) v = rand_uniform(rng, -0.5f, 0.5f);
+        DevBuf<float> add(shared);
+        std::vector<s16::bf16_t> ref, got;
+        const uint32_t cut = s16::prefill_split_rows(rows, s16::PrefillMode::Hybrid, true, false, false, 1u);
+        for (uint32_t run = 0u; run < (cut ? 6u : 3u); ++run) {
+            const uint32_t slices = 1u << (run % 3u);
+            const uint32_t split = run < 3u ? 0u : cut;
+            const uint32_t width = H / slices;
+            S16_CUDA_OK(cudaMemset(result.ptr, 0xff, result.count * sizeof(s16::bf16_t)));
+            for (uint32_t s = 0; s < slices; ++s) {
+                const size_t first = s * width;
+                auto* dst = result.ptr + first * wire;
+                s16::kernels::FusedSplitOutDesc out{};
+                out.num_outs = 1u;
+                out.total_cols = out.cols[0] = width;
+                out.dst[0] = dst;
+                out.add_f32 = add.ptr ? add.ptr + first : nullptr;
+                out.add_stride = slices == 1u ? 0u : H;
+                out.sp_split_rows = split;
+                S16_CUDA_OK(s16::kernels::launch_dense_split_sm121(qa.ptr, sa.ptr,
+                    qw.ptr + first * k, sw.ptr + first * stride, out, rows, k, nullptr, false, H));
+                if (wire > rows)
+                    S16_CUDA_OK(cudaMemsetAsync(dst + rows * width, 0,
+                        (wire - rows) * width * sizeof(s16::bf16_t), nullptr));
+            }
+            result.download(got);
+            if (!run) {
+                ref.swap(got);
+                continue;
+            }
+            bool exact = true;
+            for (uint32_t rank = 0; rank < ranks; ++rank)
+                for (uint32_t s = 0; s < slices; ++s)
+                    for (uint32_t row = 0; row < local; ++row) {
+                        const size_t src = ((s * ranks + rank) * local + row) * width;
+                        // The strip must land on the rank that owns the
+                        // attention residual, including the padding after B.
+                        const uint32_t a = split / ranks;
+                        const uint32_t prompt_row = row < a ? rank * a + row :
+                            split + rank * (local - a) + row - a;
+                        const size_t dst = prompt_row * H + s * width;
+                        exact &= std::memcmp(got.data() + src, ref.data() + dst,
+                                             width * sizeof(s16::bf16_t)) == 0;
+                    }
+            S16_GPU_CHECK(exact, "SP16 MX projection strips preserve BF16 wire bytes and row order");
+        }
+    }
+}
+
+// Compare each shape to its own original schedule. Decode and prefill
+// deliberately have different K reduction trees for long projections.
+void test_prepacked_dense() {
+    using namespace s16;
+    using namespace s16::kernels;
+    constexpr uint32_t rows = 128u;
+    uint64_t seed = 0x8b121au;
+    for (auto [n, k] : {std::pair{224u, 7168u}, {768u, 7168u}, {1152u, 1536u},
+                        {1504u, 7168u}, {1536u, 7168u}, {3206u, 7168u},
+                        {7168u, 224u}, {7168u, 1536u}, {10240u, 7168u}, {9u, 96u}}) {
+        const uint32_t stride = (k / 32u + 3u) & ~3u;
+        const auto input = [&](uint32_t count) {
+            std::vector<bf16_t> v(size_t(count) * k);
+            for (size_t i = 0; i < v.size(); ++i)
+                v[i] = bf16_t::from_float(std::ldexp(rand_uniform(seed), int((i / 32u) % 13u) - 9));
+            return v;
+        };
+        DevBuf<bf16_t> a(input(rows)), w(input(n));
+        DevBuf<fp8_e4m3_t> qa(rows * k), plain(n * k), packed(n * k);
+        DevBuf<ue8m0_t> sa(rows * stride), sw(n * stride), sp(n * stride);
+        DevBuf<float> output(rows * n);
+        S16_CUDA_OK(launch_quantize_bf16_weight_to_mxfp8_rowmajor(a.ptr, qa.ptr, sa.ptr, rows, k));
+        S16_CUDA_OK(launch_quantize_bf16_weight_to_mxfp8_rowmajor(w.ptr, plain.ptr, sw.ptr, n, k));
+        S16_CUDA_OK(launch_quantize_bf16_weight_to_mxfp8_rowmajor(w.ptr, packed.ptr, sp.ptr, n, k, nullptr, true));
+        std::vector<ue8m0_t> scales, original;
+        sp.download(scales);
+        sw.download(original);
+        S16_GPU_CHECK(!std::memcmp(scales.data(), original.data(), scales.size()), "B scales unchanged");
+        // Rows=32 keeps the original CTA shape. Compare every common row
+        // against that plain-B reference across the narrower decode tiles.
+        std::vector<float> decode32;
+        for (uint32_t m : {32u, 1u, 4u, 8u, 16u, 17u, 24u, 64u, 128u}) {
+            const auto project = [&](bool native, bool wavebal) {
+                const auto* b = native ? packed.ptr : plain.ptr;
+                const auto* sb = native ? sp.ptr : sw.ptr;
+                std::vector<float> values(m * n);
+                const size_t bytes = values.size() * sizeof(float);
+                S16_CUDA_OK(cudaMemset(output.ptr, native ? 0xff : 0, bytes));
+                if (wavebal) {
+                    S16_CUDA_OK(launch_gemm_dense_mxfp8_sm121_f32(
+                        a.ptr, b, sb, output.ptr, m, n, k, nullptr, native));
+                } else {
+                    FusedSplitOutDesc out{};
+                    out.num_outs = 1u;
+                    out.total_cols = out.cols[0] = n;
+                    out.dst[0] = output.ptr;
+                    out.dst_is_f32[0] = 1u;
+                    out.prepacked = native;
+                    S16_CUDA_OK(launch_dense_split_sm121(qa.ptr, sa.ptr, b, sb, out, m, k, nullptr));
+                }
+                S16_CUDA_OK(cudaMemcpy(values.data(), output.ptr, bytes, cudaMemcpyDeviceToHost));
+                return values;
+            };
+            for (bool wavebal : {false, true}) {
+                const auto ref = project(false, wavebal), got = project(true, wavebal);
+                S16_GPU_CHECK(!std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)),
+                              "native B must preserve every decode, draft and prefill FP32 bit");
+                if (!wavebal && m <= 32u) {
+                    if (m == 32u) decode32 = ref;
+                    S16_GPU_CHECK(!std::memcmp(decode32.data(), got.data(), got.size() * sizeof(float)),
+                                  "narrow prepacked decode preserves the full-width reduction tree");
+                }
+            }
+            if (n == 1536u) {
+                const auto ref = project(false, false);
+                for (uint32_t rank = 0; rank < 16u; ++rank) {
+                    constexpr uint32_t width = 96u;
+                    const uint32_t first = rank * width;
+                    FusedSplitOutDesc out{};
+                    out.num_outs = 1u;
+                    out.total_cols = out.cols[0] = width;
+                    out.dst[0] = output.ptr;
+                    out.dst_is_f32[0] = 1u;
+                    out.prepacked = true;
+                    S16_CUDA_OK(launch_dense_split_sm121(qa.ptr, sa.ptr, packed.ptr + first * k,
+                        sp.ptr + first * stride, out, m, k, nullptr, false, n));
+                    std::vector<float> shard(m * width);
+                    S16_CUDA_OK(cudaMemcpy(shard.data(), output.ptr, shard.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                    for (uint32_t r = 0; r < m; ++r)
+                        S16_GPU_CHECK(!std::memcmp(ref.data() + r * n + first, shard.data() + r * width,
+                                                  width * sizeof(float)), "Q-A shard preserves full projection tree");
+                }
+            }
+        }
+    }
+}
+
 // Check the same first row through different m16 fragments and split-K
 // paths using nonuniform exponents, where a changed sum order is visible.
 void test_dense_verify_widths() {
     uint64_t rng = 0x121a030f;
-    constexpr uint32_t rows = 32u;
+    constexpr uint32_t rows = 65u;
     for (auto [n, k] : {std::pair{224u, 7168u}, {768u, 1536u}, {1536u, 7168u},
-                         {3462u, 7168u}, {7168u, 224u}}) {
+                         {1504u, 7168u}, {1408u, 1536u}, {3462u, 7168u}, {7168u, 224u}}) {
         auto inputs = [&](size_t size) {
             std::vector<s16::bf16_t> v(size);
             for (size_t i = 0; i < size; ++i) {
@@ -583,7 +784,10 @@ void test_dense_verify_widths() {
             }
             return v;
         };
-        DevBuf<s16::bf16_t> a(inputs(rows * k)), w(inputs(n * k)), rounded(rows * n);
+        auto acts = inputs(rows * k);
+        for (uint32_t row : {16u, 32u, 64u})
+            std::copy_n(acts.begin(), k, acts.begin() + row * k);
+        DevBuf<s16::bf16_t> a(acts), w(inputs(n * k)), rounded(rows * n);
         DevBuf<s16::fp8_e4m3_t> qa(rows * k), qw(n * k);
         const uint32_t stride = ((k / 32u) + 3u) & ~3u;
         DevBuf<s16::ue8m0_t> sa(rows * stride), sw(n * stride);
@@ -597,7 +801,7 @@ void test_dense_verify_widths() {
         residual.upload(shared);
         for (bool mx : {false, true}) {
             std::vector<float> ref;
-            for (uint32_t m : {1u, 4u, 8u, 12u, 16u, 17u, 24u, 32u}) {
+            for (uint32_t m : {1u, 4u, 8u, 12u, 16u, 17u, 24u, 32u, 33u, 65u}) {
                 s16::kernels::FusedSplitOutDesc out{};
                 out.num_outs = 1u;
                 out.total_cols = out.cols[0] = n;
@@ -607,13 +811,35 @@ void test_dense_verify_widths() {
                     return s16::kernels::launch_dense_split_sm121(
                         mx ? static_cast<const void*>(qa.ptr) : a.ptr, mx ? sa.ptr : nullptr,
                         mx ? static_cast<const void*>(qw.ptr) : w.ptr, mx ? sw.ptr : nullptr,
-                        out, m, k, nullptr);
+                        out, m, k, nullptr, true);
                 };
                 S16_CUDA_OK(run());
                 std::vector<float> values(n);
                 S16_CUDA_OK(cudaMemcpy(values.data(), output.ptr, n * sizeof(float), cudaMemcpyDeviceToHost));
                 if (m == 1u) ref = values;
-                S16_GPU_CHECK(values == ref, "first dense row must be invariant across tree widths");
+                S16_GPU_CHECK(std::memcmp(values.data(), ref.data(), n * sizeof(float)) == 0,
+                              "first dense row must be invariant across tree widths");
+                if (m == 17u || m == 33u || m == 65u) {
+                    S16_CUDA_OK(cudaMemcpy(values.data(), output.ptr + (m - 1u) * n,
+                                           n * sizeof(float), cudaMemcpyDeviceToHost));
+                    S16_GPU_CHECK(std::memcmp(values.data(), ref.data(), n * sizeof(float)) == 0,
+                                  "the last decode tile must retain the W=1 reduction order");
+                }
+                // Compare the actual owner's [index,gate,KV-A] schedule
+                // with a scoring peer's [index] slice. Check short Q-B
+                // against the long fused Q-B and WQ-B projection as well.
+                if (mx && (n == 1504u || n == 1408u)) {
+                    const auto plan = s16::kernels::mla_front_plan(928u, 1504u, k);
+                    auto slice = out;
+                    slice.total_cols = slice.cols[0] = n == 1504u ? 160u : 1152u;
+                    S16_CUDA_OK(s16::kernels::launch_dense_split_sm121(
+                        qa.ptr, sa.ptr, qw.ptr, sw.ptr, slice, m, k, nullptr, true,
+                        n == 1504u ? plan.index_cols : 1152u));
+                    const size_t bytes = slice.total_cols * sizeof(float);
+                    S16_CUDA_OK(cudaMemcpy(values.data(), output.ptr, bytes, cudaMemcpyDeviceToHost));
+                    S16_GPU_CHECK(std::memcmp(values.data(), ref.data(), bytes) == 0,
+                                  "DSA replica and short Q-B projections match the fused owner bitwise");
+                }
                 out.dst[0] = rounded.ptr;
                 out.dst_is_f32[0] = 0u;
                 out.add_f32 = residual.ptr;
@@ -951,6 +1177,55 @@ void test_03_kda_conv_tree_verify_commit_and_chunk_wy() {
     DevBuf<float>       d_qcw(q_cw), d_kcw(k_cw), d_vcw(v_cw), d_alog(a_log), d_dtb(dt_bias);
     DevBuf<float>       d_qh(W * P), d_kh(W * P), d_vc(W * P), d_gl(W * P), d_bt(W * H_loc);
 
+    // Compare the fused gate against the actual row-major K128 GEMM,
+    // including its BF16 output rounding and distinct block-32 scales.
+    {
+        uint64_t seed = 0xfa00fb00u;
+        const auto values = [&](uint32_t rows) {
+            std::vector<s16::bf16_t> x(rows * D);
+            for (size_t i = 0; i < x.size(); ++i) {
+                const float scale = float(1u << ((i / 32u + i / D) % 4u)) / 16.0f;
+                x[i] = s16::bf16_t::from_float(rand_uniform(seed) * scale);
+            }
+            return x;
+        };
+        DevBuf<s16::bf16_t> fa(values(W)), fb(values(P)), projected(W * P);
+        DevBuf<s16::fp8_e4m3_t> qa(W * D), qb(P * D), packed(P * D);
+        DevBuf<s16::ue8m0_t> sa(W * 4u), sb(P * 4u);
+        S16_CUDA_OK(s16::kernels::launch_quantize_bf16_weight_to_mxfp8_rowmajor(fa.ptr, qa.ptr, sa.ptr, W, D));
+        S16_CUDA_OK(s16::kernels::launch_quantize_bf16_weight_to_mxfp8_rowmajor(fb.ptr, qb.ptr, sb.ptr, P, D));
+        S16_CUDA_OK(s16::kernels::launch_quantize_bf16_weight_to_mxfp8_rowmajor(
+            fb.ptr, packed.ptr, sb.ptr, P, D, nullptr, true));
+        s16::kernels::FusedSplitOutDesc out{};
+        out.num_outs = 1u;
+        out.total_cols = out.cols[0] = P;
+        out.dst[0] = projected.ptr;
+        for (uint32_t rows : {1u, W}) {
+            S16_CUDA_OK(s16::kernels::launch_dense_split_sm121(
+                qa.ptr, sa.ptr, qb.ptr, sb.ptr, out, rows, D, nullptr, true));
+            const auto gate = [&](bool fused, bool native = false) {
+                S16_CUDA_OK(s16::kernels::launch_kda_fused_conv_silu_l2_gate(
+                    d_qr.ptr, d_kr.ptr, d_vr.ptr, d_par.ptr,
+                    d_qcw.ptr, d_kcw.ptr, d_vcw.ptr, d_hist.ptr,
+                    fused ? nullptr : projected.ptr, d_alog.ptr, d_dtb.ptr, d_br.ptr,
+                    d_qh.ptr, d_kh.ptr, d_vc.ptr, d_gl.ptr, d_bt.ptr,
+                    rows, H_loc, D, S16_K31_KDA_L2_NORM_EPS, S16_K31_KDA_GATE_LOWER_BOUND,
+                    nullptr, nullptr, nullptr, fused ? fa.ptr : nullptr,
+                    native ? packed.ptr : fused ? qb.ptr : nullptr, fused ? sb.ptr : nullptr, native));
+                std::vector<float> g(rows * P);
+                S16_CUDA_OK(cudaMemcpy(g.data(), d_gl.ptr, g.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                return g;
+            };
+            const auto separate = gate(false);
+            const auto fused = gate(true);
+            const auto native = gate(true, true);
+            S16_GPU_CHECK(!std::memcmp(native.data(), fused.data(), native.size() * sizeof(float)),
+                          "packed KDA f_b must match the original fused gate");
+            S16_GPU_CHECK(std::memcmp(separate.data(), fused.data(), separate.size() * sizeof(float)) == 0,
+                          "fused KDA f_b must reproduce all 768 gate channels bitwise");
+        }
+    }
+
     S16_CUDA_OK(s16::kernels::launch_kda_fused_conv_silu_l2_gate(
         d_qr.ptr, d_kr.ptr, d_vr.ptr, d_par.ptr,
         d_qcw.ptr, d_kcw.ptr, d_vcw.ptr, d_hist.ptr,
@@ -1105,7 +1380,7 @@ void test_03_kda_conv_tree_verify_commit_and_chunk_wy() {
         DevBuf<s16::WireRowMeta> d_rows(rows);
         DevBuf<int16_t> d_local(std::vector<int16_t>(local, local + W));
         DevBuf<float> d_state(state), d_packed(W * P), d_isolated(W * P);
-        DevBuf<s16::bf16_t> d_history(hist);
+        DevBuf<s16::bf16_t> d_history(hist), d_raw_qkv(W * 3u * P);
         auto run = [&](uint32_t rb, uint32_t n, uint32_t slot, bool packed) {
             const size_t vo = rb * P, so = rb * H_loc;
             const auto* meta = packed ? d_rows.ptr : nullptr;
@@ -1115,16 +1390,21 @@ void test_03_kda_conv_tree_verify_commit_and_chunk_wy() {
                 d_qcw.ptr, d_kcw.ptr, d_vcw.ptr, d_history.ptr + slot * 9u * P,
                 d_ar.ptr + vo, d_alog.ptr, d_dtb.ptr, d_br.ptr + so,
                 d_qh.ptr + vo, d_kh.ptr + vo, d_vc.ptr + vo, d_gl.ptr + vo, d_bt.ptr + so,
-                n, H_loc, D, S16_K31_KDA_L2_NORM_EPS, S16_K31_KDA_GATE_LOWER_BOUND, nullptr, meta));
+                n, H_loc, D, S16_K31_KDA_L2_NORM_EPS, S16_K31_KDA_GATE_LOWER_BOUND, nullptr,
+                meta, packed ? d_raw_qkv.ptr : nullptr));
             S16_CUDA_OK(s16::kernels::launch_kda_delta_log_tree_verify(
                 d_qh.ptr + vo, d_kh.ptr + vo, d_vc.ptr + vo, d_gl.ptr + vo, d_bt.ptr + so, parent,
                 d_state.ptr + slot * H_loc * D * D, packed ? d_packed.ptr : d_isolated.ptr + vo,
                 packed ? d_dk.ptr : nullptr, packed ? d_dv.ptr : nullptr,
                 packed ? d_dg.ptr : nullptr, packed ? d_db.ptr : nullptr,
                 packed ? 2u : 1u, n, H_loc, D, nullptr,
-                packed ? d_spans.ptr : nullptr, meta));
+                packed ? d_spans.ptr : nullptr, meta, packed ? 6u : n));
         };
         run(0u, W, 0u, true);
+        std::vector<s16::bf16_t> packed_qkv;
+        d_raw_qkv.download(packed_qkv);
+        S16_GPU_CHECK(std::equal(packed_qkv.begin(), packed_qkv.end(), all69_qkv.begin()),
+                      "fused verify packing retains raw Q,K,V in packed row order");
         for (const auto& span : spans) run(span.first, span.count, span.slot, false);
         std::vector<float> packed, isolated, after;
         d_packed.download(packed);
@@ -1181,13 +1461,16 @@ void test_03_kda_conv_tree_verify_commit_and_chunk_wy() {
         const std::vector<s16::kernels::TreeCommit> items = {
             {{2u, 0u, 0x5u}, 63u, 65u, 2u}, {ragged, 62u, 66u, 1u}
         };
-        const std::vector<uint32_t> pages{4u, 1u, 3u, 2u, 0u, 5u};
+        // Slot 0 crosses from hot into cold, slot 2 crosses two hot
+        // pages. Keep guard entries beyond the two dense replica planes.
+        const std::vector<uint32_t> pages{1u, 4u, 3u, 5u, 0u, 2u};
+        constexpr uint32_t hot = 3u * s16::kKvPageTokens;
         DevBuf<s16::kernels::TreeCommit> d_items(items);
         DevBuf<uint32_t> d_pages(pages), d_lengths(std::vector<uint32_t>{62u, 19u, 63u});
         DevBuf<float> d_batch_state(state);
         DevBuf<s16::bf16_t> d_batch_hist(hist);
         std::vector<s16::MlaFp8TokenEntry> mla(2u * layer_size);
-        std::vector<s16::DsaIndexKTokenEntry> dsa(3u * layer_size);
+        std::vector<s16::DsaIndexKTokenEntry> dsa(4u * layer_size);
         std::vector<s16::bf16_t> taps(W * tap_stride), pending(3u * s16::kMaxWireTreeNodes * width);
         for (size_t i = 0; i < mla.size(); ++i) {
             mla[i].c_kv[0].bits = static_cast<uint8_t>(i);
@@ -1199,12 +1482,13 @@ void test_03_kda_conv_tree_verify_commit_and_chunk_wy() {
             dsa[i].k_idx_scale = static_cast<float>(i);
         }
         for (size_t i = 0; i < taps.size(); ++i) taps[i].bits = static_cast<uint16_t>(i);
-        DevBuf<s16::MlaFp8TokenEntry> d_mla(mla);
+        std::vector<s16::MlaFp8TokenEntry> replica = mla;
+        DevBuf<s16::MlaFp8TokenEntry> d_mla(mla), d_replica(replica);
         DevBuf<s16::DsaIndexKTokenEntry> d_dsa(dsa);
         DevBuf<s16::bf16_t> d_taps(taps), d_pending(pending);
         const s16::kernels::TreeCommitBatch batch{
             d_items.ptr, d_pages.ptr, d_lengths.ptr, d_mla.ptr, d_dsa.ptr, d_taps.ptr, d_pending.ptr,
-            2u, 2u, page_count, 2u, 3u, tap_stride, width, width};
+            2u, 2u, page_count, 2u, 4u, tap_stride, width, width, d_replica.ptr, hot};
         S16_CUDA_OK(s16::kernels::launch_kda_delta_log_commit(
             d_batch_state.ptr, d_batch_hist.ptr, d_dk.ptr, d_dv.ptr, d_dg.ptr, d_db.ptr, d_69_qkv.ptr,
             {}, 1u, 3u, W, H_loc, D, nullptr, nullptr, batch));
@@ -1222,7 +1506,9 @@ void test_03_kda_conv_tree_verify_commit_and_chunk_wy() {
                 const uint32_t node = std::countr_zero(path);
                 const uint32_t src = index(node), dst = index(accepted);
                 for (uint32_t l = 0; l < 2u; ++l) mla[l * layer_size + dst] = mla[l * layer_size + src];
-                for (uint32_t l = 0; l < 3u; ++l) dsa[l * layer_size + dst] = dsa[l * layer_size + src];
+                for (uint32_t l = 0; l < 4u; ++l) dsa[l * layer_size + dst] = dsa[l * layer_size + src];
+                if (src < hot && dst < hot)
+                    for (uint32_t l = 0; l < 2u; ++l) replica[l * hot + dst] = replica[l * hot + src];
                 const size_t pos = item.kda.slot * s16::kMaxWireTreeNodes + item.pending_offset + accepted;
                 std::copy_n(taps.begin() + (item.kda.first + node) * tap_stride + width,
                             width, pending.begin() + pos * width);
@@ -1246,6 +1532,9 @@ void test_03_kda_conv_tree_verify_commit_and_chunk_wy() {
         S16_GPU_CHECK(got_pending == pending, "batch appends accepted DSpark columns in order");
         S16_GPU_CHECK(std::memcmp(mla.data(), got_mla.data(), mla.size() * sizeof(mla[0])) == 0,
                       "batched MLA page compaction preserves source order");
+        d_replica.download(got_mla);
+        S16_GPU_CHECK(std::memcmp(replica.data(), got_mla.data(), replica.size() * sizeof(replica[0])) == 0,
+                      "only hot-to-hot MLA moves touch the dense replica planes");
         S16_GPU_CHECK(std::memcmp(dsa.data(), got_dsa.data(), dsa.size() * sizeof(dsa[0])) == 0,
                       "batched DSA page compaction preserves source order");
     }
@@ -1353,6 +1642,132 @@ void test_03_kda_conv_tree_verify_commit_and_chunk_wy() {
             S16_GPU_CHECK(std::fabs(readout[i] - linear_out[i]) <= 2e-6f, "WY readout");
     }
 
+    // Use the production ragged lengths and repeat the normalized fixture
+    // to cover many pages. Check the WY checkpoint, a checkpoint one token
+    // into the suffix, and the final state in disjoint snapshot slots.
+    for (uint32_t rows : {3395u, 996u, 3971u}) {
+        const uint32_t aligned = rows & ~63u;
+        const s16::PrefillSpan desc{1u, 0u, rows, {aligned, aligned + 1u, rows}, {2u, 0u, 1u}};
+        const uint32_t interior = s16::kda_wy_rows(rows, desc.snap_rows);
+        S16_GPU_CHECK(interior == aligned, "ragged WY consumes every complete page");
+        const auto repeat = [&](const std::vector<float>& data) {
+            std::vector<float> result(size_t(rows) * (data.size() / T_wy));
+            for (size_t i = 0; i < result.size(); i += data.size())
+                std::copy_n(data.begin(), std::min(data.size(), result.size() - i), result.begin() + i);
+            return result;
+        };
+        const size_t stride = ssm_init.size();
+        DevBuf<float> q(repeat(wy_q)), k(repeat(wy_k)), v(repeat(wy_v)), g(repeat(wy_g)), beta(repeat(wy_b));
+        DevBuf<s16::PrefillSpan> span(std::vector<s16::PrefillSpan>{desc});
+        DevBuf<float> scratch(rows * 7168u), output(rows * P), ref_out(rows * P);
+        DevBuf<float> slots(2u * stride), state(stride), snaps(6u * stride), expected(6u * stride);
+        S16_CUDA_OK(cudaMemcpy(slots.ptr + stride, ssm_init.data(), stride * sizeof(float),
+                               cudaMemcpyHostToDevice));
+        S16_CUDA_OK(s16::kernels::launch_kda_chunk64_sm121(q.ptr, k.ptr, v.ptr, g.ptr, beta.ptr,
+            slots.ptr, output.ptr, interior, H_loc, nullptr, scratch.ptr, scratch.count * sizeof(float),
+            span.ptr, snaps.ptr + stride, 2u));
+        // Preserve the actual WY prefix, then compute a reference suffix
+        // with two independent register scans using explicit row offsets.
+        S16_CUDA_OK(cudaMemcpy(state.ptr, slots.ptr + stride, stride * sizeof(float), cudaMemcpyDeviceToDevice));
+        S16_CUDA_OK(cudaMemcpy(ref_out.ptr, output.ptr, interior * P * sizeof(float), cudaMemcpyDeviceToDevice));
+        uint32_t begin = interior;
+        for (uint32_t i = 0; i < 3u; ++i) {
+            const uint32_t end = desc.snap_rows[i];
+            if (end > begin) {
+                const size_t off = begin * P;
+                S16_CUDA_OK(s16::kernels::launch_kda_linear_prefill(q.ptr + off, k.ptr + off, v.ptr + off,
+                    g.ptr + off, beta.ptr + begin * H_loc, state.ptr, ref_out.ptr + off,
+                    end - begin, H_loc, D, nullptr));
+            }
+            S16_CUDA_OK(cudaMemcpy(expected.ptr + (2u * desc.snap_ids[i] + 1u) * stride, state.ptr,
+                                   stride * sizeof(float), cudaMemcpyDeviceToDevice));
+            begin = end;
+        }
+        S16_CUDA_OK(s16::kernels::launch_kda_linear_prefill(q.ptr, k.ptr, v.ptr, g.ptr, beta.ptr,
+            slots.ptr, output.ptr, rows, H_loc, D, nullptr, span.ptr, 1u, snaps.ptr + stride, 2u, interior));
+        std::vector<float> got, wanted;
+        snaps.download(got);
+        expected.download(wanted);
+        S16_GPU_CHECK(std::memcmp(got.data(), wanted.data(), got.size() * sizeof(float)) == 0,
+                      "resumed KDA preserves WY snapshots and takes exact suffix snapshots");
+        slots.download(got);
+        state.download(wanted);
+        S16_GPU_CHECK(std::all_of(got.begin(), got.begin() + stride, [](float x) { return x == 0.f; }) &&
+                      std::memcmp(got.data() + stride, wanted.data(), stride * sizeof(float)) == 0,
+                      "resumed KDA updates only its slot and matches independent suffix scans");
+        output.download(got);
+        ref_out.download(wanted);
+        S16_GPU_CHECK(std::memcmp(got.data(), wanted.data(), got.size() * sizeof(float)) == 0,
+                      "resumed KDA leaves the WY readout intact and appends the exact linear tail");
+        // WY and the register scan use different FP32 reduction orders.
+        // Apply the same tolerance as the aligned-page test above.
+        S16_CUDA_OK(cudaMemcpy(slots.ptr + stride, ssm_init.data(), stride * sizeof(float),
+                               cudaMemcpyHostToDevice));
+        S16_CUDA_OK(cudaMemset(snaps.ptr, 0, snaps.count * sizeof(float)));
+        S16_CUDA_OK(s16::kernels::launch_kda_linear_prefill(q.ptr, k.ptr, v.ptr, g.ptr, beta.ptr,
+            slots.ptr, ref_out.ptr, rows, H_loc, D, nullptr, span.ptr, 1u, snaps.ptr + stride, 2u));
+        ref_out.download(wanted);
+        const auto close = [](float x, float y) { return std::fabs(x - y) <= 2e-6f; };
+        S16_GPU_CHECK(std::equal(got.begin(), got.end(), wanted.begin(), close), "ragged WY readout vs register scan");
+        expected.download(got);
+        snaps.download(wanted);
+        S16_GPU_CHECK(std::equal(got.begin(), got.end(), wanted.begin(), close),
+                      "ragged WY boundary, tail and final snapshots vs register scan");
+
+        if (rows != 3395u) continue;
+        const auto split = [&](bool enabled) {
+            const auto mode = enabled ? s16::PrefillMode::Hybrid : s16::PrefillMode::Unsplit;
+            return s16::prefill_split_rows(rows, mode, true, false, false, 1u);
+        };
+        S16_GPU_CHECK(!split(false) && split(true) == 1664u, "production ragged KDA split");
+        // Snapshot A's last state, a WY block in B and B's linear tail.
+        // Moving the first checkpoint back one step must disable WY on
+        // both slices, including the one with only aligned checkpoints.
+        for (uint32_t checkpoint : {1664u, 1663u}) {
+            const s16::PrefillSpan whole{1u, 0u, rows, {checkpoint, 1728u, rows}, {2u, 0u, 1u}};
+            const uint32_t wy_end = s16::kda_wy_rows(rows, whole.snap_rows);
+            const auto run = [&](bool enabled, DevBuf<float>& out, DevBuf<float>& saved,
+                                 std::vector<float>& final_slots) {
+                const uint32_t cut = split(enabled);
+                std::vector<s16::PrefillSpan> parts{whole};
+                if (cut) parts = {s16::prefill_slice(whole, 0u, cut),
+                                  s16::prefill_slice(whole, cut, rows - cut)};
+                DevBuf<s16::PrefillSpan> metadata(parts);
+                S16_CUDA_OK(cudaMemcpy(slots.ptr + stride, ssm_init.data(), stride * sizeof(float),
+                                       cudaMemcpyHostToDevice));
+                S16_CUDA_OK(cudaMemset(out.ptr, enabled ? 0xff : 0, out.count * sizeof(float)));
+                S16_CUDA_OK(cudaMemset(saved.ptr, 0, saved.count * sizeof(float)));
+                // No synchronization or state reset between A and B.
+                for (size_t i = 0; i < parts.size(); ++i) {
+                    const uint32_t first = i ? cut : 0u, count = parts[i].count;
+                    const uint32_t wy = wy_end > first ? std::min(count, wy_end - first) : 0u;
+                    const size_t off = size_t(first) * P;
+                    if (wy) S16_CUDA_OK(s16::kernels::launch_kda_chunk64_sm121(
+                        q.ptr + off, k.ptr + off, v.ptr + off, g.ptr + off, beta.ptr + first * H_loc,
+                        slots.ptr, out.ptr + off, wy, H_loc, nullptr, scratch.ptr,
+                        size_t(count) * 7168u * sizeof(float), metadata.ptr + i, saved.ptr + stride, 2u));
+                    if (wy < count) S16_CUDA_OK(s16::kernels::launch_kda_linear_prefill(
+                        q.ptr + off, k.ptr + off, v.ptr + off, g.ptr + off, beta.ptr + first * H_loc,
+                        slots.ptr, out.ptr + off, count, H_loc, D, nullptr,
+                        metadata.ptr + i, 1u, saved.ptr + stride, 2u, wy));
+                }
+                slots.download(final_slots);
+            };
+            run(false, ref_out, expected, wanted);
+            run(true, output, snaps, got);
+            S16_GPU_CHECK(std::memcmp(got.data(), wanted.data(), got.size() * sizeof(float)) == 0,
+                          "dual KDA retains bitwise state across the split and leaves other slots untouched");
+            output.download(got);
+            ref_out.download(wanted);
+            S16_GPU_CHECK(std::memcmp(got.data(), wanted.data(), got.size() * sizeof(float)) == 0,
+                          "dual KDA matches all 3395 unsplit readouts bitwise");
+            snaps.download(got);
+            expected.download(wanted);
+            S16_GPU_CHECK(std::memcmp(got.data(), wanted.data(), got.size() * sizeof(float)) == 0,
+                          "dual KDA matches snapshots from A and B bitwise");
+        }
+    }
+
     // Compare a single packed launch to independent row ranges. Each
     // snapshot allocation also contains an untouched sentinel layer.
     auto verify_packed = [&](const std::vector<s16::PrefillSpan>& spans) {
@@ -1428,8 +1843,110 @@ void test_03_kda_conv_tree_verify_commit_and_chunk_wy() {
         }
     }
     S16_GPU_CHECK(max_gnorm_diff <= 1e-2f, "KDA FusedRMSNormGated matches reference");
+    // Compare both fused output modes to the original two launches. The
+    // narrower case covers scale padding, a mixed NaN block and an all-NaN block.
+    for (uint32_t dim : {D, 96u}) {
+        const uint32_t width = H_loc * dim;
+        const uint32_t stride = (width / 32u + 3u) & ~3u;
+        if (dim != D) {
+            g_gate[0] = s16::bf16_t::from_bits(0x7fc0u);
+            std::fill_n(g_gate.begin() + 32, 32, s16::bf16_t::from_bits(0x7fc0u));
+            d_ggate.upload(g_gate);
+            S16_CUDA_OK(s16::kernels::launch_kda_fused_rmsnorm_gated(
+                d_tree_out.ptr, d_ggate.ptr, d_onw.ptr, d_gnorm_out.ptr,
+                W, H_loc, dim, S16_K31_RMS_NORM_EPS, nullptr));
+            d_gnorm_out.download(h_gnorm_out);
+        }
+        DevBuf<s16::fp8_e4m3_t> ref_q(W * width);
+        DevBuf<s16::ue8m0_t> ref_sc(W * stride);
+        S16_CUDA_OK(s16::kernels::launch_quantize_bf16_weight_to_mxfp8_rowmajor(
+            d_gnorm_out.ptr, ref_q.ptr, ref_sc.ptr, W, width, nullptr));
+        std::vector<s16::fp8_e4m3_t> expected_q;
+        std::vector<s16::ue8m0_t> expected_sc;
+        ref_q.download(expected_q);
+        ref_sc.download(expected_sc);
+        for (bool keep_bf16 : {false, true}) {
+            DevBuf<s16::bf16_t> bf(W * width);
+            DevBuf<s16::fp8_e4m3_t> mx(W * width);
+            DevBuf<s16::ue8m0_t> sc(W * stride);
+            S16_CUDA_OK(s16::kernels::launch_kda_fused_rmsnorm_gated(
+                d_tree_out.ptr, d_ggate.ptr, d_onw.ptr, keep_bf16 ? bf.ptr : nullptr,
+                W, H_loc, dim, S16_K31_RMS_NORM_EPS, nullptr, mx.ptr, sc.ptr));
+            std::vector<s16::fp8_e4m3_t> got_q;
+            std::vector<s16::ue8m0_t> got_sc;
+            mx.download(got_q);
+            sc.download(got_sc);
+            S16_GPU_CHECK(got_q == expected_q && got_sc == expected_sc,
+                          "KDA gated RMSNorm MXFP8 and padded scales match standalone quantization");
+            if (keep_bf16) {
+                std::vector<s16::bf16_t> got_bf;
+                bf.download(got_bf);
+                S16_GPU_CHECK(std::equal(got_bf.begin(), got_bf.end(), h_gnorm_out.begin()),
+                              "KDA gated RMSNorm retains the BF16 output when emitting MXFP8");
+            }
+        }
+    }
     std::printf("  [PASS] KDA (Conv+Gate=%.2e, TreeVerify=%.2e, Commit=%.2e, ChunkWY=%.2e)\n",
                 max_conv_diff, max_tree_diff, max_comm_diff, max_wy_diff);
+}
+
+void check_local_mla(const s16::bf16_t* queries, const s16::MlaFp8TokenEntry* pool,
+                     const int32_t* indices, uint32_t rows, uint32_t topk,
+                     const s16::bf16_t* expected, bool packed_decode) {
+    constexpr uint32_t ways = 8u, heads = 6u, rank = 512u, guard = 16u;
+    const size_t q_stride = rows * heads * (rank + 64u), out_stride = rows * heads * rank;
+    const auto sentinel = s16::bf16_t::from_bits(0x7fc1u);
+    std::vector<s16::bf16_t> result(ways * (out_stride + guard), sentinel);
+    DevBuf<s16::bf16_t> output(result);
+    for (uint32_t way = 0; way < ways; ++way) {
+        S16_CUDA_OK(s16::kernels::launch_local_sparse_mla_bf16(
+            queries + way * q_stride, pool, indices, output.ptr + way * (out_stride + guard),
+            rows, topk, nullptr, packed_decode));
+    }
+    output.download(result);
+    for (uint32_t way = 0; way < ways; ++way) {
+        auto* got = result.data() + way * (out_stride + guard);
+        S16_GPU_CHECK(std::memcmp(got, expected + way * out_stride, out_stride * sizeof(*got)) == 0,
+                      "replica sparse MLA matches the BF16 owner on every way");
+        for (uint32_t i = 0; i < guard; ++i)
+            S16_GPU_CHECK(got[out_stride + i].bits == sentinel.bits, "masked heads leave guard bytes intact");
+    }
+}
+
+// An exactly widened finite BF16 query makes every Q residual zero in
+// the FP32 kernel. Exercise direct output and two different split merges.
+void test_owner_mla_finite_bf16_queries(const s16::MlaFp8TokenEntry* pool) {
+    constexpr uint32_t ways = 8u, heads = 6u, rows = 2u, rank = 512u;
+    constexpr size_t n = ways * heads * rows;
+    std::vector<s16::bf16_t> q(n * (rank + 64u));
+    std::vector<float> expanded(q.size());
+    uint64_t rng = 0xbf160121u;
+    constexpr uint16_t edges[] = {0x0000, 0x8000, 0x0001, 0x807f, 0x0080, 0x8080};
+    for (size_t i = 0; i < q.size(); ++i) {
+        q[i] = i % 32u < 6u ? s16::bf16_t::from_bits(edges[i % 32u])
+                            : s16::bf16_t::from_float(rand_uniform(rng, -0.5f, 0.5f));
+        expanded[i] = q[i].to_float();
+    }
+    DevBuf<s16::bf16_t> wire(q), got(n * rank);
+    DevBuf<float> full(expanded), ref(n * rank);
+    for (uint32_t topk : {1u, 16u, 17u, 129u}) {
+        std::vector<int32_t> indices(rows * topk);
+        std::iota(indices.begin(), indices.end(), 0);
+        if (topk == 1u) indices.back() = -1;
+        DevBuf<int32_t> ids(indices);
+        S16_CUDA_OK(s16::kernels::launch_owner_sparse_mla(
+            full.ptr, pool, ids.ptr, ref.ptr, ways, rows, heads, rank, 128u, 64u, topk, nullptr));
+        S16_CUDA_OK(s16::kernels::launch_owner_sparse_mla_bf16(
+            wire.ptr, pool, ids.ptr, got.ptr, rows, topk, nullptr, true));
+        std::vector<float> latent;
+        std::vector<s16::bf16_t> result, expected(n * rank);
+        ref.download(latent);
+        got.download(result);
+        std::transform(latent.begin(), latent.end(), expected.begin(), s16::bf16_t::from_float);
+        S16_GPU_CHECK(std::memcmp(result.data(), expected.data(), n * rank * sizeof(s16::bf16_t)) == 0,
+                      "finite BF16 Q gives byte-identical MLA with and without Q residuals");
+        check_local_mla(wire.ptr, pool, ids.ptr, rows, topk, result.data(), true);
+    }
 }
 
 /* 4. Strict-NoPE DsaIndexer (LayerNorm(128), MQA m16n8k32 FP8 ReLU, Radix Top-2048) & Sparse-MLA Split-K=8 */
@@ -1602,6 +2119,61 @@ void test_04_strict_nope_dsa_indexer_and_sparse_mla_splitk8(bool profile = false
         S16_GPU_CHECK(got == contiguous, "DSA packed prefill keeps every contiguous prefix key");
     }
 
+    // Cross the real short/long boundary on a fork. Monotonically
+    // increasing scores make a leaked sibling beat almost every prefix
+    // token. Reverse the page order so raw positions cannot pass as IDs.
+    {
+        constexpr uint32_t n = 24u, prefix = 2047u, pages = 33u, stride = 4096u;
+        std::vector<s16::WireRowMeta> rows(n);
+        std::vector<uint32_t> lens(n), table(pages);
+        for (uint32_t i = 0; i < n; ++i) {
+            const int32_t parent = !i ? -1 : i == 16u ? 2 : i == 23u ? 16 : 0;
+            rows[i] = {0, static_cast<int32_t>(prefix + i), 0, parent};
+            lens[i] = parent < 0 ? prefix + 1u : lens[parent] + 1u;
+        }
+        lens[0] = 0; // Short-path output must survive both pack and select.
+        std::iota(table.rbegin(), table.rend(), 0u);
+        auto physical = [&](uint32_t i) { return table[i / 64u] * 64u + i % 64u; };
+        std::vector<s16::DsaIndexKTokenEntry> keys(pages * 64u);
+        for (uint32_t i = 0; i < keys.size(); ++i) {
+            auto& key = keys[physical(i)];
+            key.k_idx[0] = s16::fp8_e4m3_t::from_float_sat(1.f);
+            key.k_idx_scale = static_cast<float>(i + 1u);
+        }
+        DevBuf<s16::WireRowMeta> meta(rows);
+        DevBuf<uint32_t> lengths(lens), bases(std::vector<uint32_t>{prefix}), pt(table);
+        DevBuf<s16::DsaIndexKTokenEntry> pool(keys);
+        DevBuf<s16::bf16_t> queries(std::vector<s16::bf16_t>(n * H_idx * D_idx, s16::bf16_t::from_float(1.f)));
+        DevBuf<s16::bf16_t> gates(std::vector<s16::bf16_t>(n * H_idx, s16::bf16_t::from_float(1.f)));
+        DevBuf<int32_t> selected(std::vector<int32_t>(n * TopK, -7));
+        DevBuf<float> scores(n * stride);
+        auto scan = [&](uint32_t first) {
+            const s16::kernels::DsaPagedBatch batch{meta.ptr, lengths.ptr, bases.ptr, pages, first};
+            S16_CUDA_OK(s16::kernels::launch_dsa_paged_batch(
+                queries.ptr + first * H_idx * D_idx, gates.ptr + first * H_idx, pool.ptr, pt.ptr,
+                batch, scores.ptr, selected.ptr, n - first, stride, H_idx, D_idx, TopK, nullptr));
+        };
+        scan(0);
+        std::vector<int32_t> ids;
+        std::vector<float> packed_scores, single_scores;
+        selected.download(ids);
+        scores.download(packed_scores);
+        S16_GPU_CHECK(std::all_of(ids.begin(), ids.begin() + TopK, [](int32_t x) { return x == -7; }),
+                      "2048-token root retains its short selection");
+        std::vector<int32_t> want;
+        for (uint32_t i = lens.back() - TopK; i < prefix; ++i) want.push_back(physical(i));
+        for (uint32_t i : {0u, 2u, 16u, 23u}) want.push_back(physical(prefix + i));
+        S16_GPU_CHECK(std::equal(want.begin(), want.end(), ids.end() - TopK),
+                      "long DSA emits only the accepted branch in chronological order");
+        scan(n - 1u);
+        selected.download(ids);
+        scores.download(single_scores);
+        S16_GPU_CHECK(std::equal(want.begin(), want.end(), ids.begin()) &&
+                      std::memcmp(single_scores.data(), packed_scores.data() + (n - 1u) * stride,
+                                  lens.back() * sizeof(float)) == 0,
+                      "one-row DSA tile and full W=24 tree agree on scores and addresses");
+    }
+
     /* 4B: Matrix-Absorbed Strict-NoPE Sparse-MLA Split-K=8 (656B fp8_ds_mla + sigmoid(g_proj)) */
     const uint32_t H_loc = 6u; /* 96 MLA heads / 16 GPUs */
     const uint32_t R_kv  = S16_K31_KV_LORA_RANK;     /* 512 */
@@ -1768,6 +2340,45 @@ void test_04_strict_nope_dsa_indexer_and_sparse_mla_splitk8(bool profile = false
                 S16_GPU_CHECK(std::fabs(gated[i].to_float() - owner_projected[i % owner_projected.size()]) <= 1e-2f,
                               "OwnerCache transposed V projection and sigmoid gate match CPU");
             }
+            DevBuf<s16::bf16_t> d_wire_q(absorbed.size());
+            S16_CUDA_OK(s16::kernels::launch_owner_mla_absorb(
+                d_raw.ptr, d_wc.ptr, nullptr, count, H_loc, D_no, D_pe, R_kv, nullptr, d_wire_q.ptr));
+            std::vector<s16::bf16_t> wire_q;
+            d_wire_q.download(wire_q);
+            S16_GPU_CHECK(std::equal(wire_q.begin(), wire_q.end(), absorbed.begin(),
+                          [](s16::bf16_t q, float x) { return q == s16::bf16_t::from_float(x); }),
+                          "fused BF16 absorb preserves the query and PE bytes");
+
+            // Compare against round-trip BF16 inputs and a separate row quantizer.
+            // A smaller V dimension exercises scale padding in the last warp.
+            std::vector<s16::bf16_t> wire_ctx(context.size());
+            for (size_t i = 0; i < context.size(); ++i) {
+                wire_ctx[i] = s16::bf16_t::from_float(context[i]);
+                context[i] = wire_ctx[i].to_float();
+            }
+            DevBuf<s16::bf16_t> d_wire_ctx(wire_ctx);
+            DevBuf<float> d_expanded_ctx(context);
+            for (uint32_t v : {D_v, 96u}) {
+                const uint32_t width = H_loc * v;
+                const uint32_t stride = (width / 32u + 3u) & ~3u;
+                DevBuf<s16::fp8_e4m3_t> mx(count * width), mx_ref(count * width);
+                DevBuf<s16::ue8m0_t> sc(count * stride), sc_ref(count * stride);
+                S16_CUDA_OK(s16::kernels::launch_owner_mla_project(
+                    d_expanded_ctx.ptr, d_vt.ptr, d_gates.ptr, d_gated.ptr, count, H_loc, R_kv, v, nullptr));
+                S16_CUDA_OK(s16::kernels::launch_quantize_bf16_weight_to_mxfp8_rowmajor(
+                    d_gated.ptr, mx_ref.ptr, sc_ref.ptr, count, width, nullptr));
+                S16_CUDA_OK(s16::kernels::launch_owner_mla_project(
+                    nullptr, d_vt.ptr, d_gates.ptr, nullptr, count, H_loc, R_kv, v,
+                    nullptr, d_wire_ctx.ptr, mx.ptr, sc.ptr));
+                std::vector<s16::fp8_e4m3_t> actual, expected;
+                std::vector<s16::ue8m0_t> scales, expected_scales;
+                mx.download(actual);
+                mx_ref.download(expected);
+                sc.download(scales);
+                sc_ref.download(expected_scales);
+                S16_GPU_CHECK(actual == expected && scales == expected_scales,
+                              "fused BF16 input and quantized MLA projection match standalone casts and MX");
+            }
             if (profile) {
                 cudaEvent_t begin, end;
                 S16_CUDA_OK(cudaEventCreate(&begin));
@@ -1801,9 +2412,10 @@ void test_04_strict_nope_dsa_indexer_and_sparse_mla_splitk8(bool profile = false
         S16_GPU_CHECK(max_diff <= 5e-5f, "OwnerCache latent output matches independent CPU attention");
         std::printf("  [MLA] OwnerCache full selection, max latent diff %.2e\n", max_diff);
     }
+    test_owner_mla_finite_bf16_queries(d_mlapool.ptr);
     // Compare the mapped owner wire against the original expanded-query
     // and rounded-result path, including split merges and single-key rows.
-    for (uint32_t rows : {1u, 8u, 32u, 33u, 96u, 256u}) {
+    for (uint32_t rows : {1u, 8u, 32u, 33u, 83u, 96u, 141u, 256u}) {
         constexpr uint32_t ways = 8u;
         const size_t n = static_cast<size_t>(ways) * rows * H_loc;
         const size_t qn = n * D_kva, on = n * R_kv;
@@ -1843,6 +2455,32 @@ void test_04_strict_nope_dsa_indexer_and_sparse_mla_splitk8(bool profile = false
             S16_GPU_CHECK(false, "OwnerCache BF16 wire matches FP32 path rounded to BF16");
             break;
         }
+        if (rows == 33u) {
+            // The one-row tail must still load all eight ways using
+            // the full packed stride and merge the same eight splits.
+            std::vector<s16::bf16_t> last(ways * H_loc * D_kva), expected;
+            for (uint32_t w = 0; w < ways; ++w)
+                std::copy_n(q + (w * rows + rows - 1u) * H_loc * D_kva, H_loc * D_kva,
+                            last.data() + w * H_loc * D_kva);
+            DevBuf<s16::bf16_t> single(last), result(ways * H_loc * R_kv);
+            S16_CUDA_OK(s16::kernels::launch_owner_sparse_mla_bf16(
+                single.ptr, d_mlapool.ptr, d_indices.ptr + (rows - 1u) * TopK,
+                result.ptr, 1u, TopK, nullptr, true));
+            result.download(expected);
+            S16_CUDA_OK(s16::kernels::launch_owner_sparse_mla_bf16(
+                d_q, d_mlapool.ptr, d_indices.ptr, d_q + qn, rows, TopK, nullptr, true));
+            S16_CUDA_OK(cudaDeviceSynchronize());
+            for (uint32_t w = 0; w < ways; ++w)
+                S16_GPU_CHECK(std::memcmp(out + (w * rows + rows - 1u) * H_loc * R_kv,
+                                          expected.data() + w * H_loc * R_kv,
+                                          H_loc * R_kv * sizeof(s16::bf16_t)) == 0,
+                              "packed owner MLA tail matches W=1 on every way");
+        }
+        // The 33-row case just switched to the packed owner path for
+        // its final partial tile. Warm 83/141-row prefills must keep
+        // the owner's prefill split order for both full and masked top-k.
+        if (rows < 256u)
+            check_local_mla(d_q, d_mlapool.ptr, d_indices.ptr, rows, TopK, out, rows <= 33u);
         if (rows == 256u) {
             // Exercise sparse physical slots, repeated references, masks,
             // exact packet length, and all eight independently projected ways.
@@ -1961,7 +2599,7 @@ void test_05_latent_moe_router896_lpt144_mxfp4_and_rmsnorm3584() {
             d_ids.ptr, d_ws.ptr,
             d_offs.ptr, d_rows.ptr, d_kslots.ptr, d_csr_rw.ptr,
             d_lpt.ptr, d_nact.ptr,
-            M, H, E, K, 0u, 112u, cfg.routed_scaling_factor, nullptr));
+            M, H, E, K, {0u, 112u}, cfg.routed_scaling_factor, nullptr));
         S16_CUDA_OK(cudaDeviceSynchronize());
 
         std::vector<uint16_t> g_ids;
@@ -2003,7 +2641,7 @@ void test_05_latent_moe_router896_lpt144_mxfp4_and_rmsnorm3584() {
             S16_CUDA_OK(s16::kernels::launch_moe_router_topk16_from_logits_lpt_csr(
                 d_logits.ptr, d_bias.ptr, d_ids.ptr, d_w.ptr, d_offsets.ptr,
                 d_rows.ptr, d_slots.ptr, d_rw.ptr, d_lpt.ptr, d_nact.ptr,
-                M, E, K, begin, L, 1.0f, nullptr));
+                M, E, K, {begin, L}, 1.0f, nullptr));
         };
         run(L);
         std::vector<float> w, rw;
@@ -2134,7 +2772,7 @@ void test_05_latent_moe_router896_lpt144_mxfp4_and_rmsnorm3584() {
             d_ids.ptr, d_ws.ptr,
             d_offs.ptr, d_rows.ptr, d_kslots.ptr, d_csr_rw.ptr,
             d_lpt.ptr, d_nact.ptr,
-            M, 128u, E_loc, TopK, 0u, E_loc, S16_K31_ROUTED_SCALING_FACTOR, nullptr));
+            M, 128u, E_loc, TopK, {0u, E_loc}, S16_K31_ROUTED_SCALING_FACTOR, nullptr));
 
         S16_CUDA_OK(s16::kernels::launch_moe_lpt144_mxfp8_mxfp4_grouped(
             d_zfp8.ptr, d_zsc.ptr,
@@ -2388,12 +3026,39 @@ void test_06_certified_lmhead_dspark_moonvit_and_16way_sharded_verify() {
             S16_GPU_CHECK(std::equal(storage.begin(), storage.begin() + max_ctx * 2u * D, after.begin()),
                           "DSpark draft suffix preserves committed history");
         }
+        // Exercise four-line loads, scalar tails, wraparound and the
+        // large-angle branch of the exact device sincos implementation.
+        for (const uint32_t anchor : {31u, 2048u, 131071u}) {
+            constexpr uint32_t window = 2048u;
+            std::vector<s16::bf16_t> history((window + B) * 2u * D);
+            for (auto& x : history) x = s16::bf16_t::from_float(rand_uniform(rng));
+            DevBuf<s16::bf16_t> storage(history);
+            DevBuf<float> inv(D / 2u), angles(B * D);
+            S16_CUDA_OK(s16::kernels::launch_dspark_ring_frequencies(inv.ptr, D, 1000000.f, nullptr));
+            const auto run = [&](bool cached) {
+                storage.upload(history);
+                s16::kernels::DsparkRingView ring{storage.ptr, window, Hkv, D, 1000000.f, 1e-6f};
+                if (cached) {
+                    ring.inv_freq = inv.ptr;
+                    ring.draft_rope = angles.ptr;
+                }
+                S16_CUDA_OK(s16::kernels::launch_dspark_ring_store(
+                    d_k.ptr, d_v.ptr, d_knw.ptr, ring, anchor, B, D, true, nullptr));
+                S16_CUDA_OK(s16::kernels::launch_dspark_ring_attention(
+                    d_q.ptr, d_qnw.ptr, d_swa_out.ptr, ring, anchor, B, Hq, nullptr));
+                std::vector<s16::bf16_t> kv, out;
+                storage.download(kv);
+                d_swa_out.download(out);
+                return std::pair{kv, out};
+            };
+            S16_GPU_CHECK(run(false) == run(true), "cached RoPE and vector KV preserve ring and output bits");
+        }
         // Equal logits give a closed-form mean for each causal window. Use
         // fused [K|V] stride and wrap around the committed ring mid-chunk.
         {
             constexpr uint32_t window = 16u, anchor = 21u;
-            std::vector<s16::bf16_t> fused((window + 2u * B) * 2u * D, s16::bf16_t::from_float(0.0f));
-            for (uint32_t t = 0; t < window + 2u * B; ++t) {
+            std::vector<s16::bf16_t> fused((window + 3u * B) * 2u * D, s16::bf16_t::from_float(0.0f));
+            for (uint32_t t = 0; t < window + 3u * B; ++t) {
                 std::fill_n(fused.data() + t * 2u * D + D, D,
                             s16::bf16_t::from_float(static_cast<float>(anchor - window + t)));
             }
@@ -2417,30 +3082,33 @@ void test_06_certified_lmhead_dspark_moonvit_and_16way_sharded_verify() {
                                   "DSpark wraparound excludes evicted context and future draft keys");
                 }
             }
-            // Block two reads the first proposal suffix before its own
-            // positions. Rejection must leave the entire full ring intact.
-            std::vector<s16::kernels::DsparkRow> rows;
-            for (uint32_t t = 0; t < B; ++t) rows.push_back({0u, anchor + B + t, B + t, 0u});
-            DevBuf<s16::kernels::DsparkRow> d_rows(rows);
-            auto next = ring;
-            next.rows = d_rows.ptr;
-            next.slot_stride = fused.size();
-            draft += B * 2u * D;
-            S16_CUDA_OK(s16::kernels::launch_dspark_ring_store(
-                draft, draft + D, d_knw.ptr, next, 0u, B, 2u * D, true, nullptr));
-            S16_CUDA_OK(s16::kernels::launch_dspark_ring_attention(
-                d_q.ptr, d_qnw.ptr, d_swa_out.ptr, next, 0u, B, Hq, nullptr));
-            d_swa_out.download(via_ring);
-            for (uint32_t t = 0; t < B; ++t) {
-                const float expected = static_cast<float>(anchor + B + t) - 0.5f * (window - 1u);
-                for (uint32_t i = 0; i < Hq * D; ++i)
-                    S16_GPU_CHECK(via_ring[t * Hq * D + i].to_float() == expected,
-                                  "second DSpark proposal block sees both draft suffixes");
+            // Each continuation must see exactly the preceding suffixes,
+            // even once the proposal span exceeds the committed window.
+            for (uint32_t offset : {B, 2u * B}) {
+                std::vector<s16::kernels::DsparkRow> rows;
+                for (uint32_t t = 0; t < B; ++t)
+                    rows.push_back({0u, anchor + offset + t, offset + t, 0u});
+                DevBuf<s16::kernels::DsparkRow> d_rows(rows);
+                auto next = ring;
+                next.rows = d_rows.ptr;
+                next.slot_stride = fused.size();
+                draft += B * 2u * D;
+                S16_CUDA_OK(s16::kernels::launch_dspark_ring_store(
+                    draft, draft + D, d_knw.ptr, next, 0u, B, 2u * D, true, nullptr));
+                S16_CUDA_OK(s16::kernels::launch_dspark_ring_attention(
+                    d_q.ptr, d_qnw.ptr, d_swa_out.ptr, next, 0u, B, Hq, nullptr));
+                d_swa_out.download(via_ring);
+                for (uint32_t t = 0; t < B; ++t) {
+                    const float expected = static_cast<float>(anchor + offset + t) - 0.5f * (window - 1u);
+                    for (uint32_t i = 0; i < Hq * D; ++i)
+                        S16_GPU_CHECK(via_ring[t * Hq * D + i].to_float() == expected,
+                                      "DSpark continuation reads all visible draft suffixes");
+                }
             }
             std::vector<s16::bf16_t> after;
             d_storage.download(after);
             S16_GPU_CHECK(std::equal(committed.begin(), committed.begin() + window * 2u * D, after.begin()),
-                          "two DSpark proposal blocks preserve all committed ring positions");
+                          "three DSpark proposal blocks preserve all committed ring positions");
         }
 
         // Slots arrive out of order and own different context lengths,
@@ -2598,6 +3266,12 @@ void test_06_certified_lmhead_dspark_moonvit_and_16way_sharded_verify() {
             }
             DevBuf<uint64_t> d_seeds(seeds), d_steps(steps), d_pos(pos);
             DevBuf<float>    d_temps(temps);
+            std::vector<float> maxima(W);
+            for (uint32_t u = 0; u < W; ++u) {
+                const auto* row = full_logits.data() + size_t(u) * V;
+                maxima[u] = *std::max_element(row, row + V);
+            }
+            DevBuf<float> d_maxima(maxima);
 
             std::vector<s16::kernels::ShardedGumbelWinner> ag16(W * 16u);
             for (uint32_t r = 0u; r < 16u; ++r) {
@@ -2612,7 +3286,7 @@ void test_06_certified_lmhead_dspark_moonvit_and_16way_sharded_verify() {
                 S16_CUDA_OK(s16::kernels::launch_gpu_sharded_penalty_grammar_gumbel_max(
                     d_loc.ptr, nullptr, nullptr, nullptr, nullptr,
                     nullptr, nullptr, nullptr,
-                    d_seeds.ptr, d_steps.ptr, d_pos.ptr, d_temps.ptr, nullptr, nullptr,
+                    d_seeds.ptr, d_steps.ptr, d_pos.ptr, d_temps.ptr, d_maxima.ptr, nullptr, nullptr,
                     d_win.ptr, W, V_loc, r * V_loc, GWordsL, 0, nullptr));
                 std::vector<s16::kernels::ShardedGumbelWinner> rw;
                 d_win.download(rw);
@@ -2834,6 +3508,162 @@ void test_06_certified_lmhead_dspark_moonvit_and_16way_sharded_verify() {
     }
 }
 
+void test_batched_stochastic_tree_verify() {
+    using namespace s16;
+    using namespace s16::kernels;
+    using Winner = ShardedGumbelWinner;
+    constexpr uint32_t rows = 128, shards = 16, width = 10240, vocab = shards * width;
+    constexpr uint16_t widths[] = {1, 3, 8, 12, 16, 24, 32, 32};
+    for (uint32_t count : {8u, 32u}) {
+        std::vector<WireTreeCmd> trees(count);
+        std::vector<uint32_t> starts(count + 1u);
+        std::vector<NucleusSampling> params(rows);
+        std::vector<float> logits(rows * vocab, -INFINITY), maxima(rows, -INFINITY);
+        for (uint32_t t = 0; t < count; ++t) {
+            auto& tree = trees[t];
+            tree.slot = static_cast<int32_t>(count - t - 1u);
+            tree.base_pos = 4093 + 97 * t;
+            tree.num_nodes = count == 8 ? widths[t] : static_cast<uint16_t>(1 + 2 * (t % 4));
+            tree.verify_mode = static_cast<uint8_t>(SpecVerifyMode::kSharedGumbel);
+            tree.philox_seed = 0x124acefe998a00ffULL + t;
+            tree.philox_step = (1ULL << 33u) + 7u * t;
+            starts[t + 1u] = starts[t] + tree.num_nodes;
+            const float temp = t == 1 ? 1e-8f : 0.45f + 0.15f * (t % 6);
+            const int k = count == 32 && t % 3 != 1 ? 11 + int(t) : -1;
+            const float p = t == 1 || (k > 0 && !(t % 2)) ? 1.f : 0.61f + 0.07f * (t % 5);
+            tree.temperature = 1.f; // The radix kernel already centers and scales each row.
+            tree.top_p = p;
+            for (uint16_t i = 0; i < tree.num_nodes; ++i) {
+                const auto tok = static_cast<int32_t>((t * 3119u + i * 12347u) % vocab);
+                tree.nodes[i] = {tok, static_cast<int16_t>(i - 1), i, 0.7f, 0.8f};
+            }
+            S16_GPU_CHECK(tree.validate_topology(), "batched verification input tree");
+            for (uint16_t i = 0; i < tree.num_nodes; ++i) {
+                const uint32_t u = starts[t] + i;
+                params[u] = {temp, p, k};
+                // Input to the radix step is already masked and penalized. Include
+                // empty shards, score ties spanning ranks and forced accepted edges.
+                auto put = [&](uint32_t id, float z) {
+                    logits[((id / width) * rows + u) * width + id % width] = z;
+                    maxima[u] = std::max(maxima[u], z);
+                };
+                for (uint32_t j = 0; j < 137; ++j) {
+                    if ((j + u) % 5 == 0) continue;
+                    const auto id = (j * 11237u + 673u * u) % vocab;
+                    const float penalty = (id + t) % 7 == 0 ? 0.25f * (1u + (t % 3)) : 0.f;
+                    put(id, 0.125f * ((j + u) % 23) - penalty);
+                }
+                if (i < 2 && i + 1 < tree.num_nodes) put(tree.nodes[i + 1].token_id, 45.f);
+            }
+        }
+        S16_GPU_CHECK(starts.back() == rows, "batched trees fill the 128-row tile");
+
+        DevBuf<WireTreeCmd> d_cmd(trees);
+        DevBuf<NucleusSampling> d_params(params);
+        DevBuf<NucleusRadixBins> d_bins(shards * rows);
+        DevBuf<NucleusRadixRow> d_state(rows);
+        DevBuf<float> d_max(maxima), d_scores(logits.size()), d_tau(rows);
+        DevBuf<int32_t> d_tie(rows);
+        DevBuf<Winner> d_local(shards * rows), d_gathered(shards * rows);
+        DevBuf<GpuTreeVerifyOutcome> d_out(count);
+        struct Results {
+            std::vector<float> tau;
+            std::vector<int32_t> tie;
+            std::vector<Winner> winners;
+            std::vector<GpuTreeVerifyOutcome> outcomes;
+        };
+        auto verify = [&](bool packed) {
+            Results result;
+            result.tau.resize(rows);
+            result.tie.resize(rows);
+            result.winners.resize(shards * rows);
+            d_scores.upload(logits);
+            S16_CUDA_OK(cudaMemset(d_out.ptr, packed ? 0xff : 0, count * sizeof(GpuTreeVerifyOutcome)));
+            S16_CUDA_OK(cudaMemset(d_local.ptr, packed ? 0xff : 0, rows * shards * sizeof(Winner)));
+            const uint32_t group = packed ? count : 1u;
+            for (uint32_t begin = 0; begin < count; begin += group) {
+                const uint32_t base = starts[begin], n = starts[begin + group] - base;
+                std::vector<NucleusRadixBins> bins(shards * n);
+                std::vector<NucleusRadixRow> state(n);
+                const auto cfg = params[base];
+                uint32_t rounds = 0;
+                auto launch = [&](uint32_t bits, uint32_t shift, bool mass, bool histogram) {
+                    d_state.upload(state);
+                    for (uint32_t r = 0; r < shards; ++r) {
+                        S16_CUDA_OK(launch_gpu_sharded_nucleus_radix(
+                            d_scores.ptr + (r * rows + base) * width, rounds ? nullptr : d_max.ptr + base,
+                            cfg.temperature, d_state.ptr, histogram ? d_bins.ptr + r * n : nullptr,
+                            n, width, r * width, bits, shift, mass, nullptr,
+                            packed ? d_params.ptr + base : nullptr));
+                    }
+                };
+                auto collect = [&](uint32_t bits, uint32_t shift, bool mass) {
+                    launch(bits, shift, mass, true);
+                    ++rounds;
+                    S16_CUDA_OK(cudaMemcpy(bins.data(), d_bins.ptr, bins.size() * sizeof(bins[0]),
+                                           cudaMemcpyDeviceToHost));
+                    return true;
+                };
+                S16_GPU_CHECK(select_nucleus_cutoff(n, shards, vocab, cfg.top_k, cfg.top_p,
+                              state.data(), bins.data(), collect, result.tau.data() + base,
+                              result.tie.data() + base, packed ? params.data() + base : nullptr),
+                              "GPU distributed nucleus selection");
+                if (!rounds) launch(0u, 0u, false, false); // Untruncated tiny temperature.
+                if (packed) {
+                    S16_GPU_CHECK(rounds == (count == 8 ? 7u : 14u), "one radix pass per active cutoff");
+                }
+                d_tau.upload(result.tau);
+                d_tie.upload(result.tie);
+                for (uint32_t t = begin; t < begin + group; ++t) {
+                    const uint32_t u = starts[t];
+                    for (uint32_t r = 0; r < shards; ++r) {
+                        S16_CUDA_OK(launch_gpu_sharded_nucleus_tree_verify(
+                            d_cmd.ptr + t, d_scores.ptr + (r * rows + u) * width, nullptr, nullptr,
+                            nullptr, nullptr, nullptr, nullptr, d_tau.ptr + u, d_tie.ptr + u,
+                            nullptr, nullptr, nullptr, nullptr, nullptr,
+                            d_local.ptr + r * n + (u - base), nullptr, nullptr,
+                            trees[t].num_nodes, width, r * width, width / 32, params[u].top_k,
+                            0, 0.f, 0.f, 0u, nullptr));
+                    }
+                }
+                std::vector<Winner> raw(shards * n);
+                S16_CUDA_OK(cudaMemcpy(raw.data(), d_local.ptr, raw.size() * sizeof(Winner),
+                                       cudaMemcpyDeviceToHost));
+                for (uint32_t u = 0; u < n; ++u)
+                    for (uint32_t r = 0; r < shards; ++r)
+                        result.winners[(base + u) * shards + r] = raw[r * n + u];
+                d_gathered.upload(result.winners);
+                for (uint32_t t = begin; t < begin + group; ++t) {
+                    const uint32_t u = starts[t];
+                    S16_CUDA_OK(launch_gpu_sharded_nucleus_tree_verify(
+                        d_cmd.ptr + t, nullptr, nullptr, nullptr, nullptr, nullptr,
+                        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                        d_gathered.ptr + u * shards, nullptr, nullptr, nullptr, nullptr, d_out.ptr + t,
+                        trees[t].num_nodes, width, 0u, width / 32, params[u].top_k, 0, 0.f, 0.f, 1u, nullptr));
+                }
+            }
+            d_out.download(result.outcomes);
+            return result;
+        };
+        const auto serial = verify(false);
+        const auto batch = verify(true);
+        const auto same = [](const auto& a, const auto& b) {
+            return a.size() == b.size() && !std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0]));
+        };
+        S16_GPU_CHECK(same(serial.tau, batch.tau) && same(serial.tie, batch.tie),
+                      "packed 128-row nucleus cutoffs equal per-tree cutoffs bit for bit");
+        S16_GPU_CHECK(same(serial.winners, batch.winners), "packed per-shard Philox winners match");
+        S16_GPU_CHECK(same(serial.outcomes, batch.outcomes), "packed GPU tree walks match per-tree walks");
+        for (uint32_t t = 0; t < count; ++t) {
+            const auto& out = batch.outcomes[t];
+            S16_GPU_CHECK(out.slot == trees[t].slot && out.philox_step_used == trees[t].philox_step &&
+                          out.committed_count >= std::min<uint16_t>(trees[t].num_nodes, 3u) &&
+                          out.bonus_token_id >= 0 && out.bonus_token_id < static_cast<int32_t>(vocab),
+                          "packed tree retains metadata and traverses forced edges");
+        }
+    }
+}
+
 double cosine_similarity_f32(const float* a, const float* b, size_t n) noexcept {
     double dot = 0.0, na = 0.0, nb = 0.0;
     for (size_t i = 0u; i < n; ++i) {
@@ -2863,9 +3693,9 @@ void test_07_production_tp16_bf16_shapes() {
     DevBuf<float>       d_out_f32(static_cast<size_t>(kMaxM) * kMaxN);
     DevBuf<s16::bf16_t> d_out_bf16(static_cast<size_t>(kMaxM) * kMaxN);
 
-    const std::array<uint32_t, 6> kNs = {224u, 384u, 768u, 1536u, 7168u, 10240u};
+    const std::array<uint32_t, 7> kNs = {56u, 224u, 384u, 768u, 1536u, 7168u, 10240u};
     const std::array<uint32_t, 5> kKs = {384u, 768u, 1536u, 3584u, 7168u};
-    const std::array<uint32_t, 7> kMs = {1u, 4u, 8u, 16u, 24u, 128u, 2048u};
+    const std::array<uint32_t, 8> kMs = {1u, 4u, 8u, 16u, 24u, 32u, 128u, 2048u};
 
     float max_f32_rel  = 0.0f;
     float max_bf16_rel = 0.0f;
@@ -2942,18 +3772,39 @@ void test_07_production_tp16_bf16_shapes() {
         }
     }
     S16_GPU_CHECK(max_f32_rel <= 5e-5f,
-                  "all 150 production TP=16 BF16 FP32-out GEMMs (M=1..2048) match s16::cpu_ref");
+                  "production TP=16 BF16 FP32-out GEMMs (M=1..2048) match s16::cpu_ref");
     S16_GPU_CHECK(max_bf16_rel <= 1.2e-2f,
-                  "all 150 production TP=16 BF16 BF16-out GEMMs (M=1..2048) match s16::cpu_ref");
-    std::printf("  [PASS] Production TP=16 BF16 Sweep (%u full GPU runs, N=224..10240, K=384..7168, M=1..2048): f32_rel=%.2e, bf16_rel=%.2e\n",
+                  "production TP=16 BF16 BF16-out GEMMs (M=1..2048) match s16::cpu_ref");
+    std::printf("  [PASS] Production TP=16 BF16 Sweep (%u full GPU runs, N=56..10240, K=384..7168, M=1..2048): f32_rel=%.2e, bf16_rel=%.2e\n",
                 total_runs, max_f32_rel, max_bf16_rel);
 }
 
 // Compare the same BF16 projection and router before and after partitioning
 // rows. Include empty ranks, one valid row on the last rank and M_loc > 32.
 void test_sp16_router(const s16::bf16_t* hidden, const s16::bf16_t* gate, const float* bias) {
-    constexpr uint32_t W = 16u, E = 896u, H = 7168u, K = 16u, L = 112u, first = 224u;
-    for (uint32_t m : {96u, 97u, 121u, 128u, 141u, 255u, 256u, 513u, 2048u}) {
+    constexpr uint32_t W = 16u, E = 896u, H = 7168u, K = 16u, first = 224u;
+    // The TP16 decode router owns 56 experts. Compare every output,
+    // including partial row tiles, with 32 independent W=1 launches.
+    {
+        constexpr uint32_t cols = E / W;
+        DevBuf<float> logits(32u * cols);
+        for (uint32_t row = 0; row < 32u; ++row)
+            S16_CUDA_OK(s16::kernels::launch_gemm_bf16_sm121_f32(hidden + row * H,
+                gate + first * H, logits.ptr + row * cols, 1u, cols, H, nullptr));
+        std::vector<float> ref, got;
+        logits.download(ref);
+        for (uint32_t rows = 2; rows <= 32u; ++rows) {
+            S16_CUDA_OK(cudaMemset(logits.ptr, 0xff, logits.count * sizeof(float)));
+            S16_CUDA_OK(s16::kernels::launch_gemm_bf16_sm121_f32(
+                hidden, gate + first * H, logits.ptr, rows, cols, H, nullptr));
+            logits.download(got);
+            S16_GPU_CHECK(std::memcmp(ref.data(), got.data(), rows * cols * sizeof(float)) == 0,
+                          "56-column router logits match W=1 bitwise for every tree width");
+        }
+    }
+    constexpr s16::MoeExpertRange ranges[] = {{first, 112u}, {0u, 112u, 560u, 336u}, {112u, 448u}};
+    const auto check_range = [&](s16::MoeExpertRange range, uint32_t m) {
+        const uint32_t L = range.size();
         DevBuf<float> logits(m * E), weights(m * K), rw(m * K);
         DevBuf<uint16_t> ids(m * K), active(L);
         DevBuf<int32_t> offsets(L + 1u), rows(m * K), slots(m * K);
@@ -2961,7 +3812,7 @@ void test_sp16_router(const s16::bf16_t* hidden, const s16::bf16_t* gate, const 
         S16_CUDA_OK(s16::kernels::launch_gemm_bf16_sm121_f32(hidden, gate, logits.ptr, m, E, H, nullptr));
         S16_CUDA_OK(s16::kernels::launch_moe_router_topk16_from_logits_lpt_csr(
             logits.ptr, bias, ids.ptr, weights.ptr, offsets.ptr, rows.ptr, slots.ptr, rw.ptr,
-            active.ptr, count.ptr, m, E, K, first, L, S16_K31_ROUTED_SCALING_FACTOR, nullptr));
+            active.ptr, count.ptr, m, E, K, range, S16_K31_ROUTED_SCALING_FACTOR, nullptr));
         std::vector<float> ref_logits, ref_weights, got;
         std::vector<uint16_t> ref_ids, got_ids;
         std::vector<int32_t> ref_offsets, got_offsets, got_rows, got_slots;
@@ -2987,7 +3838,7 @@ void test_sp16_router(const s16::bf16_t* hidden, const s16::bf16_t* gate, const 
                 valid, E, K, S16_K31_ROUTED_SCALING_FACTOR, nullptr));
         }
         S16_CUDA_OK(s16::kernels::launch_moe_router_index(ids.ptr, weights.ptr, offsets.ptr, rows.ptr,
-            slots.ptr, rw.ptr, active.ptr, count.ptr, m, K, first, L, nullptr));
+            slots.ptr, rw.ptr, active.ptr, count.ptr, m, K, range, nullptr));
         logits.download(got);
         ids.download(got_ids);
         bool ok = std::memcmp(got.data(), ref_logits.data(), got.size() * sizeof(float)) == 0 && got_ids == ref_ids;
@@ -3003,23 +3854,123 @@ void test_sp16_router(const s16::bf16_t* hidden, const s16::bf16_t* gate, const 
         for (uint32_t e = 0; ok && e < L; ++e) {
             for (int32_t p = got_offsets[e]; ok && p < got_offsets[e + 1u]; ++p) {
                 const uint32_t row = got_rows[p], slot = got_slots[p], i = row * K + slot;
-                ok = row < m && slot < K && !seen[i]++ && ref_ids[i] == first + e && ref_weights[i] == got[p];
+                const auto gid = e < range.count0 ? range.begin0 + e : range.begin1 + e - range.count0;
+                ok = row < m && slot < K && !seen[i]++ && ref_ids[i] == gid && ref_weights[i] == got[p];
             }
         }
+        for (uint32_t i = 0; ok && i < m * K; ++i) {
+            const uint32_t id = ref_ids[i];
+            const bool local_id = (id >= range.begin0 && id < range.begin0 + range.count0) ||
+                                  (id >= range.begin1 && id < range.begin1 + range.count1);
+            ok = seen[i] == local_id;
+        }
         S16_GPU_CHECK(ok, "SP16 router retains BF16 projection logits, exact Top-16 IDs, weights and CSR membership");
-        std::printf("  [%s] SP16 router M=%u local=%u\n", ok ? "PASS" : "FAIL", m, local);
+        std::printf("  [%s] SP16 router M=%u local=%u experts=%u+%u\n", ok ? "PASS" : "FAIL", m,
+                    local, range.count0, range.count1);
+    };
+    for (const auto range : ranges)
+        for (uint32_t m : {64u, 65u, 96u, 97u, 121u, 128u, 141u, 255u, 256u, 513u, 2048u, 4800u})
+            check_range(range, m);
+}
+
+// A split that accumulates atoms 0 and 2 before adding atom 1 loses the
+// small final term. Make this visible even after the BF16 pair rounding.
+template <uint32_t K>
+void test_nosplit_w2_order() {
+    using namespace s16;
+    static_assert(K == 192u || K == 384u);
+    constexpr uint32_t D = 3584u, blocks = K / 32u, M = 97u;
+    constexpr MoeExpertRange experts{0u, 2u};
+    constexpr ue8m0_t one{127u};
+
+    // Each W13 row selects the first input, so all intermediate blocks
+    // contain the same quantized SiTU(1,1). Rotate through all scale bytes.
+    DevBuf<fp8_e4m3_t> z(std::vector<fp8_e4m3_t>(M * D, fp8_e4m3_t::from_float_sat(1.0f)));
+    DevBuf<ue8m0_t> zsc(std::vector<ue8m0_t>(M * D / 32u, one));
+    std::vector<mxfp4_e2m1x2_t> w13(2u * 2u * K * (D / 2u));
+    for (size_t i = 0; i < w13.size(); i += D / 2u) w13[i] = mxfp4_e2m1x2_t::pack_pair_rne(1.f, 0.f);
+    DevBuf<mxfp4_e2m1x2_t> d_w13(w13);
+    DevBuf<ue8m0_t> d_w13sf(std::vector<ue8m0_t>(2u * 2u * K * (D / 32u), one));
+    std::array<float, 32> situ;
+    situ.fill(cpu_ref::situ_scalar_f32(1.f, 1.f));
+    fp8_e4m3_t iq[32];
+    ue8m0_t isc;
+    quantize_mxfp8_block32(situ.data(), iq, isc);
+
+    std::vector<mxfp4_e2m1x2_t> w2(2u * D * (K / 2u));
+    std::vector<ue8m0_t> scales(2u * D * blocks, one), sf(scales.size());
+    std::vector<float> ref(2u * D);
+    for (uint32_t d = 0; d < 2u * D; ++d) {
+        const size_t b = d * blocks + d % 4u;
+        w2[b * 16u] = mxfp4_e2m1x2_t::pack_pair_rne(1.f, 0.f);
+        // At K192 a split after block 3 would lose the last term
+        // when adding it to the large negative value in block 4.
+        const size_t cancel = K == 192u ? d * blocks + 4u : b + 4u;
+        const size_t tail = K == 192u ? d * blocks + 5u : b + 8u;
+        w2[cancel * 16u] = mxfp4_e2m1x2_t::pack_pair_rne(-1.f, 0.f);
+        // Opposite signs in the two halves of each N128 tile catch a
+        // duplicated x panel as well as an omitted or misaddressed y store.
+        const bool negative = (d >= D) != ((d & 64u) != 0u);
+        w2[tail * 16u] = mxfp4_e2m1x2_t::pack_pair_rne(negative ? -1.f : 1.f, 0.f);
+        scales[b] = scales[cancel] = ue8m0_t{127u + 30u};
+        scales[tail].bits = static_cast<uint8_t>(123u + d % 9u);
+        for (uint32_t kb = 0; kb < blocks; ++kb) {
+            const size_t i = d * blocks + kb;
+            ref[d] += dot_mxfp8_mxfp4_block32(iq, isc, w2.data() + i * 16u, scales[i]);
+        }
+    }
+    if constexpr (K == 192u) sf = scales;
+    else SfAtom32x4::swizzle_scales(scales.data(), 2u * D, blocks, sf.data());
+    DevBuf<mxfp4_e2m1x2_t> d_w2(w2);
+    DevBuf<ue8m0_t> d_w2sf(sf), inter_sc(M * blocks);
+    DevBuf<fp8_e4m3_t> inter(M * K);
+    DevBuf<bf16_t> pairs(M * D);
+    DevBuf<float> out(M * D), rw(M);
+    DevBuf<int32_t> offsets(3u), rows(M), slots(M);
+    DevBuf<uint32_t> active(1u), work(kernels::kMoeWorkWords);
+    std::vector<uint16_t> ids(M);
+    std::vector<float> weights(M), expected(M * D);
+    for (uint32_t m = 0; m < M; ++m) {
+        ids[m] = m < 32u ? 0u : 1u;
+        weights[m] = (m + 1u) / 128.f;
+        for (uint32_t d = 0; d < D; ++d)
+            expected[m * D + d] = bf16_t::from_float(ref[ids[m] * D + d] * weights[m]).to_float();
+    }
+    DevBuf<uint16_t> d_ids(ids), lpt(2u);
+    DevBuf<float> d_weights(weights);
+    // At M=17 auto changes the row tile from 16 to 32. At M=97
+    // the 65-row wide expert runs beside a 32-row tail.
+    for (uint32_t m : {1u, 16u, 17u, 32u, 33u, 63u, 64u, 65u, 96u, M}) {
+        S16_CUDA_OK(kernels::launch_moe_router_index(
+            d_ids.ptr, d_weights.ptr, offsets.ptr, rows.ptr, slots.ptr, rw.ptr,
+            lpt.ptr, active.ptr, m, 1u, experts, nullptr, work.ptr));
+        S16_CUDA_OK(cudaMemset(inter.ptr, 0xff, m * K));
+        S16_CUDA_OK(cudaMemset(inter_sc.ptr, 0xff, m * blocks));
+        S16_CUDA_OK(cudaMemset(pairs.ptr, 0xff, m * D * sizeof(bf16_t)));
+        S16_CUDA_OK(cudaMemset(out.ptr, 0xff, m * D * sizeof(float)));
+        S16_CUDA_OK(kernels::launch_moe_lpt144_mxfp8_mxfp4_grouped(
+            z.ptr, zsc.ptr, offsets.ptr, rows.ptr, slots.ptr, rw.ptr, lpt.ptr, active.ptr,
+            d_w13.ptr, d_w13sf.ptr, nullptr, nullptr, d_w2.ptr, d_w2sf.ptr, nullptr, nullptr, nullptr,
+            inter.ptr, inter_sc.ptr, pairs.ptr, work.ptr, out.ptr, m, 1u, D, K, nullptr,
+            nullptr, d_ids.ptr, experts, kernels::MoeTilePolicy::Auto, true));
+        std::vector<float> got(m * D);
+        S16_CUDA_OK(cudaMemcpy(got.data(), out.ptr, got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        S16_GPU_CHECK(std::memcmp(got.data(), expected.data(), got.size() * sizeof(float)) == 0,
+                      "K192/K384 W2 must accumulate all K32 blocks in CPU order for decode and mixed prefill");
     }
 }
 
-/* 8. Production TopK=16, E=896 Latent MoE, EP=8xTP=2 and EP=16 */
-void test_08_production_topk16_moe896_ep8_ep16() {
+/* 8. Production TopK=16, E=896 Latent MoE across all four layouts. */
+void test_08_production_topk16_moe896() {
+    test_nosplit_w2_order<192u>();
+    test_nosplit_w2_order<384u>();
     uint64_t rng = 0x896163584ULL;
     constexpr uint32_t E_glob = S16_K31_NUM_EXPERTS;           /* 896 */
     constexpr uint32_t TopK   = S16_K31_NUM_EXPERTS_PER_TOKEN; /* 16 (NEVER 4 or 10!) */
     constexpr uint32_t H      = S16_K31_HIDDEN_SIZE;           /* 7168 */
     constexpr uint32_t D_lat  = 3584u;                      /* 3584 */
     constexpr uint32_t kb_lat = D_lat >> 5u;                   /* 112 */
-    constexpr uint32_t kMaxM  = 2048u;
+    constexpr uint32_t kMaxM  = 4800u;
 
     auto cfg = S16ModelConfig::kimi_k31_pro();
 
@@ -3055,17 +4006,37 @@ void test_08_production_topk16_moe896_ep8_ep16() {
 
     struct ShardingCase {
         const char* label;
-        uint32_t    e_local;
-        uint32_t    i_local;
+        s16::MoeExpertRange experts;
+        uint32_t i_local;
     };
-    const std::array<ShardingCase, 2> cases = {{
-        {"EP=8xMoE-TP=2 (E_loc=112, I_loc=1536)", 112u, 1536u},
-        {"EP=16         (E_loc=56,  I_loc=3072)",  56u, 3072u},
-    }};
-    const std::array<uint32_t, 13> kMs = {1u, 4u, 8u, 16u, 24u, 64u, 96u, 128u, 141u, 256u, 512u, 1024u, 2048u};
+    constexpr ShardingCase cases[] = {
+        {"EP8/TP2",   {0u, 112u},            1536u},
+        {"EP16",      {0u, 56u},             3072u},
+        {"EP2/TP8 A", {0u, 112u, 560u, 336u}, 384u},
+        {"EP2/TP8 B", {112u, 448u},           384u},
+        {"EP1/TP16",  {0u, 896u},             192u},
+    };
+    constexpr uint32_t kMs[] = {1u, 4u, 8u, 12u, 16u, 17u, 24u, 32u, 33u, 64u, 96u, 128u, 141u,
+                                256u, 512u, 1024u, 2048u, kMaxM};
 
     for (const auto& sc : cases) {
-        const uint32_t E_loc  = sc.e_local;
+        const auto experts = sc.experts;
+        const uint32_t E_loc = experts.size();
+        // Cover both endpoints and the discontinuity at local IDs 111/112.
+        const auto local_test_id = [&](uint32_t e) {
+            return e < 2u ? e : e < 6u ? (experts.count1 ? experts.count0 : E_loc / 2u) + e - 4u
+                                       : E_loc - 8u + e;
+        };
+        const auto global_id = [&](uint32_t lid) -> uint16_t {
+            return lid < experts.count0 ? experts.begin0 + lid : experts.begin1 + lid - experts.count0;
+        };
+        // EP1 has no remote slots. Use distinct filler IDs below the
+        // midpoint group and include them in both CSR oracles.
+        const uint16_t remote = E_loc == E_glob ? 32u : experts.begin0 + experts.count0;
+        const auto finish_row = [&](uint16_t* dst, uint32_t k) {
+            for (; k < TopK; ++k) dst[k] = static_cast<uint16_t>(remote + k);
+            std::sort(dst, dst + TopK);
+        };
         const uint32_t I_loc  = sc.i_local;
         const uint32_t kb_int = I_loc >> 5u;
 
@@ -3078,7 +4049,8 @@ void test_08_production_topk16_moe896_ep8_ep16() {
 
         const size_t w2_exp_pk_sz  = static_cast<size_t>(D_lat) * (I_loc >> 1u);
         const size_t w2_exp_sc_sz  = static_cast<size_t>(D_lat) * kb_int;
-        const size_t w2_exp_sf_sz  = s16::SfAtom32x4::swizzled_size_bytes(D_lat, kb_int);
+        const size_t w2_exp_sf_sz  = I_loc == 192u ? w2_exp_sc_sz :
+            s16::SfAtom32x4::swizzled_size_bytes(D_lat, kb_int);
 
         std::vector<s16::mxfp4_e2m1x2_t> tpl_w13_pk(kNumTpls * w13_exp_pk_sz);
         std::vector<s16::ue8m0_t>        tpl_w13_sc(kNumTpls * w13_exp_sc_sz);
@@ -3109,9 +4081,10 @@ void test_08_production_topk16_moe896_ep8_ep16() {
             for (size_t i = 0u; i < w2_exp_sc_sz; ++i) {
                 tpl_w2_sc[t * w2_exp_sc_sz + i].bits = static_cast<uint8_t>(120u + (splitmix32(rng) % 4u));
             }
-            s16::SfAtom32x4::swizzle_scales(
-                tpl_w2_sc.data() + t * w2_exp_sc_sz, D_lat, kb_int,
-                tpl_w2_sf.data() + t * w2_exp_sf_sz);
+            const auto* raw = tpl_w2_sc.data() + t * w2_exp_sc_sz;
+            auto* dst = tpl_w2_sf.data() + t * w2_exp_sf_sz;
+            if (I_loc == 192u) std::copy_n(raw, w2_exp_sc_sz, dst);
+            else s16::SfAtom32x4::swizzle_scales(raw, D_lat, kb_int, dst);
         }
 
         DevBuf<s16::mxfp4_e2m1x2_t> d_w13(E_loc * w13_exp_pk_sz);
@@ -3148,8 +4121,180 @@ void test_08_production_topk16_moe896_ep8_ep16() {
         DevBuf<float>           d_lat_f32(static_cast<size_t>(kMaxM) * D_lat);
         DevBuf<s16::bf16_t>     d_norm_out(static_cast<size_t>(kMaxM) * D_lat);
 
+        const int failures_before = g_failures;
         double min_cos = 1.0;
+        size_t scale_ties = 0, lane_ties = 0, bf16_ties = 0;
+        uint32_t worst_row = 0, worst_col = 0;
         float  max_lat_rel = 0.0f;
+        std::vector<float> prefix;
+
+        using Policy = s16::kernels::MoeTilePolicy;
+        const auto grouped = [&](uint32_t M, Policy policy, bool prepared = false) {
+            S16_CUDA_OK(s16::kernels::launch_moe_lpt144_mxfp8_mxfp4_grouped(
+                d_zfp8.ptr, d_zsc.ptr, d_offs.ptr, d_rows.ptr, d_kslots.ptr, d_csr_rw.ptr,
+                d_lpt.ptr, d_nact.ptr, d_w13.ptr, d_w13sf.ptr, nullptr, nullptr,
+                d_w2.ptr, d_w2sf.ptr, nullptr, nullptr, nullptr,
+                d_ifp8.ptr, d_isc.ptr, d_pair.ptr, d_wcnt.ptr, d_lat_f32.ptr,
+                M, TopK, D_lat, I_loc, nullptr, nullptr, d_ids.ptr, experts, policy, prepared));
+        };
+        const auto check_remote_slots = [&](const std::vector<uint16_t>& ids) {
+            std::vector<s16::bf16_t> pairs(ids.size() * D_lat);
+            S16_CUDA_OK(cudaMemcpy(pairs.data(), d_pair.ptr, pairs.size() * sizeof(s16::bf16_t),
+                                   cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < ids.size(); ++i) {
+                if (experts.local(ids[i]) != UINT32_MAX) continue;
+                const auto* slot = pairs.data() + i * D_lat;
+                S16_GPU_CHECK(std::all_of(slot, slot + D_lat, [](s16::bf16_t v) { return v.bits == 0xffffu; }),
+                              "W13, W2 and combine must leave nonlocal pair slots untouched");
+            }
+        };
+
+        // Compare the actual block-32 bytes and W2 outputs for paired
+        // EP8 decode and EP2's unpaired W13 with 128-column W2.
+        if (I_loc <= 1536u) for (uint32_t rows : {1u, 4u, 8u, 9u, 12u, 16u}) {
+            constexpr uint32_t counts[] = {16u, 9u, 8u, 5u, 4u, 3u, 2u, 1u};
+            std::vector<uint16_t> ids(rows * TopK);
+            size_t pairs = 0u;
+            for (uint32_t m = 0; m < rows; ++m) {
+                auto* dst = ids.data() + m * TopK;
+                uint32_t k = 0u;
+                for (uint32_t e = 0; e < (rows == 1u && I_loc == 1536u ? 1u : std::size(counts)); ++e)
+                    if (m < counts[e]) dst[k++] = global_id(local_test_id(e));
+                // Force a second persistent iteration on the capped singleton grid.
+                if (rows == 1u && I_loc == 384u)
+                    for (k = 0u; k < TopK; ++k) dst[k] = global_id(k);
+                pairs += E_loc == E_glob ? TopK : k;
+                finish_row(dst, k);
+            }
+            d_ids.upload(ids);
+            std::vector<float> weights(ids.size());
+            for (size_t i = 0; i < ids.size(); ++i) weights[i] = (1u + i % 37u) / 512.f;
+            d_ws.upload(weights);
+            uint32_t tickets[s16::kernels::kMoeWorkWords];
+            const auto index = [&](bool compact) {
+                S16_CUDA_OK(cudaMemset(d_wcnt.ptr, 0xff, sizeof(tickets)));
+                S16_CUDA_OK(s16::kernels::launch_moe_router_index(
+                    d_ids.ptr, d_ws.ptr, d_offs.ptr, d_rows.ptr, d_kslots.ptr, d_csr_rw.ptr,
+                    d_lpt.ptr, d_nact.ptr, rows, TopK, experts, nullptr, d_wcnt.ptr, compact));
+                std::vector<int32_t> offsets, tokens, slots;
+                std::vector<float> routed;
+                std::vector<uint32_t> count;
+                std::vector<uint16_t> active;
+                d_offs.download(offsets);
+                d_rows.download(tokens);
+                d_kslots.download(slots);
+                d_csr_rw.download(routed);
+                d_lpt.download(active);
+                d_nact.download(count);
+                std::vector<uint16_t> expected;
+                bool exact = offsets[0] == 0 && size_t(offsets.back()) == pairs;
+                for (uint32_t e = 0; exact && e < E_loc; ++e) {
+                    if (offsets[e] != offsets[e + 1u]) expected.push_back(e);
+                    int32_t prev = -1;
+                    for (int32_t i = offsets[e]; i < offsets[e + 1u]; ++i) {
+                        const size_t slot = size_t(tokens[i]) * TopK + slots[i];
+                        exact &= slot < ids.size() && experts.local(ids[slot]) == e && routed[i] == weights[slot];
+                        if (compact) exact &= tokens[i] > prev;
+                        prev = tokens[i];
+                    }
+                }
+                if (!compact) std::sort(active.begin(), active.begin() + expected.size());
+                S16_GPU_CHECK(exact && count[0] == expected.size() &&
+                              std::equal(expected.begin(), expected.end(), active.begin()),
+                              "CSR retains local IDs, weights, slots and stable tiny row order");
+                return offsets;
+            };
+            const auto tiny_offsets = index(true);
+            const auto run = [&](Policy policy) {
+                S16_CUDA_OK(cudaMemset(d_pair.ptr, 0xff, rows * TopK * D_lat * sizeof(s16::bf16_t)));
+                S16_CUDA_OK(cudaMemset(d_ifp8.ptr, 0xff, pairs * I_loc));
+                S16_CUDA_OK(cudaMemset(d_isc.ptr, 0xff, pairs * kb_int));
+                grouped(rows, policy, policy == Policy::Auto);
+                check_remote_slots(ids);
+                const size_t pair_bytes = ids.size() * D_lat * sizeof(s16::bf16_t);
+                const size_t combined = rows * D_lat * sizeof(float);
+                std::vector<uint8_t> bytes(pairs * (I_loc + kb_int) + combined + pair_bytes);
+                S16_CUDA_OK(cudaMemcpy(bytes.data(), d_ifp8.ptr, pairs * I_loc, cudaMemcpyDeviceToHost));
+                S16_CUDA_OK(cudaMemcpy(bytes.data() + pairs * I_loc, d_isc.ptr, pairs * kb_int, cudaMemcpyDeviceToHost));
+                auto* dst = bytes.data() + pairs * (I_loc + kb_int);
+                S16_CUDA_OK(cudaMemcpy(dst, d_lat_f32.ptr, combined, cudaMemcpyDeviceToHost));
+                S16_CUDA_OK(cudaMemcpy(dst + combined, d_pair.ptr, pair_bytes, cudaMemcpyDeviceToHost));
+                return bytes;
+            };
+            const auto narrow = run(Policy::Auto);
+            S16_CUDA_OK(cudaMemcpy(tickets, d_wcnt.ptr, sizeof(tickets), cudaMemcpyDeviceToHost));
+            S16_GPU_CHECK(std::all_of(std::begin(tickets), std::end(tickets), [](uint32_t x) { return x == 0u; }),
+                          "decode must leave all work counters and W13 arrival bits clear");
+            S16_GPU_CHECK(narrow == run(Policy::Narrow), "prepared decode preserves FP8 blocks and scales");
+            S16_GPU_CHECK(narrow == run(Policy::Wide), "decode W13 and W2 match the wide path bitwise");
+            S16_GPU_CHECK(index(false) == tiny_offsets, "tiny and general CSR offsets match");
+            // The original atomic scatter can permute rows inside a bucket.
+            // Pair slots and the final ascending combine must still match.
+            const auto general = run(Policy::Narrow);
+            const size_t skip = pairs * (I_loc + kb_int);
+            S16_GPU_CHECK(std::equal(narrow.begin() + skip, narrow.end(), general.begin() + skip),
+                          "tiny CSR plus singleton paths preserve weighted pairs and FP32 combine");
+        }
+
+        // Force both sides of the cut even on small test batches. Each
+        // expert gets a different prefix of the 65 tokens. Other slots
+        // route off-rank, keeping the Top-16 inputs in ascending ID order.
+        {
+            constexpr uint32_t m = 65u;
+            constexpr uint32_t counts[] = {1u, 33u, 32u, 0u, 65u, 16u, 17u, 33u};
+            std::vector<uint32_t> hits(E_loc);
+            std::vector<uint16_t> order;
+            std::vector<uint16_t> ids(m * TopK);
+            for (uint32_t row = 0; row < m; ++row) {
+                auto* dst = ids.data() + row * TopK;
+                uint32_t k = 0u;
+                for (uint32_t e = 0; e < std::size(counts); ++e)
+                    if (row < counts[e]) dst[k++] = global_id(local_test_id(e));
+                finish_row(dst, k);
+            }
+            for (uint16_t id : ids)
+                if (auto lid = experts.local(id); lid < E_loc) ++hits[lid];
+            for (uint32_t e = 0; e < E_loc; ++e)
+                if (hits[e]) order.push_back(static_cast<uint16_t>(e));
+            std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) { return hits[a] > hits[b]; });
+            const auto wide_experts = std::count_if(hits.begin(), hits.end(),
+                [](uint32_t n) { return n >= 33u; });
+            d_ids.upload(ids);
+            d_ws.upload(std::vector<float>(ids.size(), 1.0f / TopK));
+            uint32_t tickets[s16::kernels::kMoeWorkWords];
+            S16_CUDA_OK(cudaMemset(d_wcnt.ptr, 0xff, sizeof(tickets)));
+            S16_CUDA_OK(s16::kernels::launch_moe_router_index(
+                d_ids.ptr, d_ws.ptr, d_offs.ptr, d_rows.ptr, d_kslots.ptr, d_csr_rw.ptr,
+                d_lpt.ptr, d_nact.ptr, m, TopK, experts, nullptr, d_wcnt.ptr));
+            std::vector<uint16_t> active;
+            std::vector<uint32_t> nact;
+            d_lpt.download(active);
+            d_nact.download(nact);
+            S16_CUDA_OK(cudaMemcpy(tickets, d_wcnt.ptr, sizeof(tickets), cudaMemcpyDeviceToHost));
+            S16_GPU_CHECK(nact[0] == order.size() &&
+                          std::equal(order.begin(), order.end(), active.begin()),
+                          "mixed LPT order resolves tied counts by ascending expert ID");
+            S16_GPU_CHECK(tickets[0] == 0u && tickets[1] == 0u && tickets[2] == 0u && tickets[3] == 0u &&
+                          tickets[s16::kernels::kMoeWideCount] == uint32_t(wide_experts), "CSR resets all tickets and splits at 33 rows");
+            const size_t elems = m * D_lat;
+            std::vector<float> expected(elems), actual(elems);
+            for (const auto policy : {Policy::Auto, Policy::Wide, Policy::Narrow}) {
+                S16_CUDA_OK(cudaMemset(d_pair.ptr, 0xff, elems * TopK * sizeof(s16::bf16_t)));
+                S16_CUDA_OK(cudaMemset(d_ifp8.ptr, 0xff, m * TopK * I_loc));
+                S16_CUDA_OK(cudaMemset(d_isc.ptr, 0xff, m * TopK * kb_int));
+                grouped(m, policy, policy == Policy::Auto);
+                check_remote_slots(ids);
+                S16_CUDA_OK(cudaMemcpy(actual.data(), d_lat_f32.ptr, elems * sizeof(float), cudaMemcpyDeviceToHost));
+                if (policy == Policy::Auto) {
+                    S16_GPU_CHECK(std::all_of(actual.begin(), actual.end(), [](float x) { return std::isfinite(x); }),
+                                  "both density queues overwrite their poisoned destinations");
+                    expected = actual;
+                } else {
+                    S16_GPU_CHECK(std::memcmp(expected.data(), actual.data(), elems * sizeof(float)) == 0,
+                                  "mixed, narrow and wide MoE agree on 1/16/17/32/33/65-row experts");
+                }
+            }
+        }
 
         for (uint32_t M : kMs) {
             S16_CUDA_OK(s16::kernels::launch_moe_router_topk16_lpt_csr(
@@ -3157,20 +4302,25 @@ void test_08_production_topk16_moe896_ep8_ep16() {
                 d_ids.ptr, d_ws.ptr,
                 d_offs.ptr, d_rows.ptr, d_kslots.ptr, d_csr_rw.ptr,
                 d_lpt.ptr, d_nact.ptr,
-                M, H, E_glob, TopK, 0u, E_loc, S16_K31_ROUTED_SCALING_FACTOR, nullptr));
+                M, H, E_glob, TopK, experts, S16_K31_ROUTED_SCALING_FACTOR, nullptr, d_wcnt.ptr));
 
-            using Policy = s16::kernels::MoeTilePolicy;
-            const auto grouped = [&](Policy policy) {
-                S16_CUDA_OK(s16::kernels::launch_moe_lpt144_mxfp8_mxfp4_grouped(
-                    d_zfp8.ptr, d_zsc.ptr, d_offs.ptr, d_rows.ptr, d_kslots.ptr, d_csr_rw.ptr,
-                    d_lpt.ptr, d_nact.ptr, d_w13.ptr, d_w13sf.ptr, nullptr, nullptr,
-                    d_w2.ptr, d_w2sf.ptr, nullptr, nullptr, nullptr,
-                    d_ifp8.ptr, d_isc.ptr, d_pair.ptr, d_wcnt.ptr, d_lat_f32.ptr,
-                    M, TopK, D_lat, I_loc, nullptr, nullptr, d_ids.ptr, 0u, E_loc, policy));
-            };
-            grouped(Policy::Auto);
+            grouped(M, Policy::Auto, true);
 
-            if (M >= 64u) {
+            if (M <= 128u) {
+                // A single row can miss every local expert. Compare the
+                // entire overlap across the 16/17 boundary in each layout.
+                std::vector<float> got(std::min(M, 16u) * D_lat);
+                S16_CUDA_OK(cudaMemcpy(got.data(), d_lat_f32.ptr, got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                if (M == 16u)
+                    S16_GPU_CHECK(std::any_of(got.begin(), got.end(), [](float x) { return x != 0.f; }),
+                                  "MoE width regression must include a local expert contribution");
+                S16_GPU_CHECK(prefix.empty() ||
+                              std::memcmp(prefix.data(), got.data(), prefix.size() * sizeof(float)) == 0,
+                              "grouped MoE shared rows must match bitwise across narrow and wide tiles");
+                prefix.swap(got);
+            }
+
+            if (M >= 64u || I_loc <= 384u) {
                 // Poison every destination before each forced path so a
                 // skipped task cannot inherit a previous launch's outputs.
                 const size_t elems = static_cast<size_t>(M) * D_lat;
@@ -3181,12 +4331,12 @@ void test_08_production_topk16_moe896_ep8_ep16() {
                     S16_CUDA_OK(cudaMemset(d_pair.ptr, 0xff, elems * TopK * sizeof(s16::bf16_t)));
                     S16_CUDA_OK(cudaMemset(d_ifp8.ptr, 0xff, static_cast<size_t>(M) * TopK * I_loc));
                     S16_CUDA_OK(cudaMemset(d_isc.ptr, 0xff, static_cast<size_t>(M) * TopK * kb_int));
-                    grouped(policy);
+                    grouped(M, policy);
                     S16_CUDA_OK(cudaMemcpy(got.data(), d_lat_f32.ptr, elems * sizeof(float), cudaMemcpyDeviceToHost));
                     S16_GPU_CHECK(std::memcmp(expected.data(), got.data(), elems * sizeof(float)) == 0,
                                   "adaptive and forced MoE outputs match bitwise for the same CSR");
                 }
-                if (E_loc == 112u) {
+                if (E_loc == E_glob || E_loc == 112u || experts.count1) {
                     // Rotate the order across rounds. Include queue resets,
                     // W13, W2 and combine, excluding input creation and router.
                     constexpr uint32_t rounds = 6u, reps = 4u;
@@ -3194,14 +4344,18 @@ void test_08_production_topk16_moe896_ep8_ep16() {
                     cudaEvent_t start{}, stop{};
                     S16_CUDA_OK(cudaEventCreate(&start));
                     S16_CUDA_OK(cudaEventCreate(&stop));
+                    // Auto reuses the prepared CSR at decode widths.
+                    const auto measure = [&](Policy mode) {
+                        grouped(M, mode, M <= 16u && mode == Policy::Auto);
+                    };
                     for (uint32_t i = 0u; i < 3u; ++i)
-                        for (auto mode : modes) grouped(mode);
+                        for (auto mode : modes) measure(mode);
                     float total_ms[3]{};
                     for (uint32_t round = 0u; round < rounds; ++round) {
                         for (uint32_t i = 0u; i < 3u; ++i) {
                             const uint32_t mode = (round + i) % 3u;
                             S16_CUDA_OK(cudaEventRecord(start));
-                            for (uint32_t j = 0u; j < reps; ++j) grouped(modes[mode]);
+                            for (uint32_t j = 0u; j < reps; ++j) measure(modes[mode]);
                             S16_CUDA_OK(cudaEventRecord(stop));
                             S16_CUDA_OK(cudaEventSynchronize(stop));
                             float ms = 0.0f;
@@ -3216,18 +4370,18 @@ void test_08_production_topk16_moe896_ep8_ep16() {
                     S16_CUDA_OK(cudaMemcpy(&active, d_nact.ptr, sizeof(active), cudaMemcpyDeviceToHost));
                     S16_CUDA_OK(cudaMemcpy(&pairs, d_offs.ptr + E_loc, sizeof(pairs), cudaMemcpyDeviceToHost));
                     constexpr float us = 1000.0f / (rounds * reps);
-                    std::printf("  [MoE] EP8/TP2 M=%u active=%u pairs=%d reps=%u "
+                    std::printf("  [MoE] %s M=%u active=%u pairs=%d reps=%u "
                                 "narrow_queue_us=%.2f wide_queue_us=%.2f auto_queue_us=%.2f\n",
-                                M, active, pairs, rounds * reps, total_ms[0] * us, total_ms[1] * us, total_ms[2] * us);
+                                sc.label, M, active, pairs, rounds * reps, total_ms[0] * us, total_ms[1] * us, total_ms[2] * us);
                 }
-                grouped(Policy::Auto);
+                grouped(M, Policy::Auto);
             }
 
             S16_CUDA_OK(s16::kernels::launch_moe_post_combine_rmsnorm3584(
                 d_lat_f32.ptr, d_nw.ptr, d_norm_out.ptr, M, D_lat, S16_K31_RMS_NORM_EPS, nullptr));
             S16_CUDA_OK(cudaDeviceSynchronize());
 
-            /* Verify CSR offsets & LPT 4-bucket ordering at up to M=2048 (32,768 pairs!) */
+            /* Verify compact IDs for tiny batches and LPT order through M=4800. */
             std::vector<int32_t>  h_offs(E_loc + 1u);
             std::vector<uint16_t> h_lpt(E_loc);
             uint32_t              h_nact = 0u;
@@ -3238,14 +4392,30 @@ void test_08_production_topk16_moe896_ep8_ep16() {
             S16_GPU_CHECK(h_offs[0] == 0 && h_offs[E_loc] >= 0 &&
                           static_cast<uint32_t>(h_offs[E_loc]) <= M * TopK,
                           "MoE TopK=16 CSR total pairs within M*16 bound");
-            uint32_t prev_bkt = 0u;
+            if (E_loc == E_glob)
+                S16_GPU_CHECK(h_offs[E_loc] == int32_t(M * TopK), "EP1 must retain all 16 expert slots");
+            int32_t prev_cnt = static_cast<int32_t>(M);
             for (uint32_t a = 0u; a < h_nact; ++a) {
                 const uint16_t lid = h_lpt[a];
-                const int32_t cnt  = h_offs[lid + 1u] - h_offs[lid];
-                S16_GPU_CHECK(cnt > 0, "LPT active expert must have cnt > 0");
-                const uint32_t bkt = (cnt >= 9) ? 0u : (cnt >= 5) ? 1u : (cnt >= 2) ? 2u : 3u;
-                S16_GPU_CHECK(bkt >= prev_bkt, "LPT active list must be ordered Bucket 0->1->2->3");
-                prev_bkt = bkt;
+                const int32_t cnt = h_offs[lid + 1u] - h_offs[lid];
+                if (M <= 16u) {
+                    S16_GPU_CHECK(cnt > 0 && cnt <= int32_t(M) && (!a || h_lpt[a - 1u] < lid),
+                                  "tiny CSR compacts active IDs in ascending order");
+                } else {
+                    S16_GPU_CHECK(cnt > 0 && cnt <= prev_cnt, "LPT counts must be positive and descending");
+                }
+                prev_cnt = cnt;
+            }
+
+            // General CSR scatter may permute tokens within an expert. Fused
+            // combine leaves the FP8 intermediate intact but discards pair scratch.
+            std::vector<int32_t> tokens, slots;
+            d_rows.download(tokens);
+            d_kslots.download(slots);
+            if (!std::is_sorted(h_offs.begin(), h_offs.end()) || h_offs.front() != 0 ||
+                size_t(h_offs.back()) > M * TopK) {
+                S16_GPU_CHECK(false, "invalid MoE CSR offsets");
+                continue;
             }
 
             /* Verify router Top-16 IDs + grouped expert output on sampled & boundary rows vs s16::cpu_ref */
@@ -3272,11 +4442,12 @@ void test_08_production_topk16_moe896_ep8_ep16() {
                                   "896-expert Top-16 router ID exact match vs s16::cpu_ref");
                 }
 
-                std::vector<float> ref_lat_row(D_lat, 0.0f);
+                std::vector<s16::test::MoeChannel> channels(D_lat);
                 for (uint32_t k = 0u; k < TopK; ++k) {
                     const uint16_t gid = g_row_ids[k];
-                    if (gid >= E_loc) continue;
-                    const uint32_t t  = gid % kNumTpls;
+                    const uint32_t lid = experts.local(gid);
+                    if (lid == UINT32_MAX) continue;
+                    const uint32_t t  = lid % kNumTpls;
                     const float    rw = g_row_ws[k];
 
                     std::vector<float> gu(2u * I_loc, 0.0f);
@@ -3286,27 +4457,64 @@ void test_08_production_topk16_moe896_ep8_ep16() {
                         tpl_w13_sc.data() + t * w13_exp_sc_sz,
                         gu.data(), 1u, 2u * I_loc, D_lat);
 
+                    int32_t p = h_offs[lid];
+                    const int32_t end = h_offs[lid + 1u];
+                    while (p < end && (tokens[p] != int32_t(m) || slots[p] != int32_t(k))) ++p;
+                    S16_GPU_CHECK(p < end, "sampled top-k slot must have a CSR row");
+                    if (p == end) continue;
                     std::vector<s16::fp8_e4m3_t> iq(I_loc);
-                    std::vector<s16::ue8m0_t>    isc(kb_int);
+                    std::vector<s16::ue8m0_t> isc(kb_int);
+                    S16_CUDA_OK(cudaMemcpy(iq.data(), d_ifp8.ptr + size_t(p) * I_loc, I_loc, cudaMemcpyDeviceToHost));
+                    S16_CUDA_OK(cudaMemcpy(isc.data(), d_isc.ptr + size_t(p) * kb_int, kb_int, cudaMemcpyDeviceToHost));
                     for (uint32_t b = 0u; b < kb_int; ++b) {
                         float s32[32];
                         for (uint32_t j = 0u; j < 32u; ++j) {
                             s32[j] = s16::cpu_ref::situ_scalar_f32(gu[b * 32u + j], gu[I_loc + b * 32u + j]);
                         }
-                        s16::quantize_mxfp8_block32(s32, iq.data() + b * 32u, isc[b]);
+                        // Check the actual W13 result before using it as W2's
+                        // input. Permit a different code only at a rounding
+                        // boundary reachable by a small FP32 SiTU perturbation.
+                        float amax = 0.f;
+                        for (float v : s32) amax = std::max(amax, std::fabs(v));
+                        constexpr float eps = 32.f * std::numeric_limits<float>::epsilon();
+                        const auto scale = [](float v) { return s16::ue8m0_t::from_amax_for_e4m3(v).bits; };
+                        if (isc[b].bits != scale(amax)) {
+                            ++scale_ties;
+                            S16_GPU_CHECK(isc[b].bits == scale(amax * (1.f - eps)) ||
+                                          isc[b].bits == scale(amax * (1.f + eps)), "W13 UE8M0 scale mismatch");
+                        }
+                        const auto encode = [&](float v) {
+                            return s16::fp8_e4m3_t::from_float_sat(v / isc[b].to_float()).bits;
+                        };
+                        for (uint32_t j = 0; j < 32u; ++j) {
+                            const uint8_t got = iq[b * 32u + j].bits;
+                            if (got == encode(s32[j])) continue;
+                            ++lane_ties;
+                            const float err = eps * std::max(1.f, std::fabs(s32[j]));
+                            S16_GPU_CHECK(got == encode(s32[j] - err) || got == encode(s32[j] + err),
+                                          "W13 SiTU E4M3 value outside FP32 rounding boundary");
+                        }
                     }
 
                     const auto* w2p = tpl_w2_pk.data() + t * w2_exp_pk_sz;
                     const auto* w2s = tpl_w2_sc.data() + t * w2_exp_sc_sz;
                     for (uint32_t d = 0u; d < D_lat; ++d) {
-                        float acc = 0.0f;
+                        // Bound the FP32 accumulation error *before* BF16.
+                        // Away from a midpoint both bounds round to the same
+                        // bits. A fixed RMS-relative cutoff can reject a single
+                        // valid BF16 rounding or hide many wrong small values.
+                        float acc[2]{}, magnitude = 0.f;
                         for (uint32_t b = 0u; b < kb_int; ++b) {
-                            acc += s16::dot_mxfp8_mxfp4_block32(
+                            const float dot = s16::dot_mxfp8_mxfp4_block32(
                                 iq.data() + b * 32u, isc[b],
                                 w2p + static_cast<size_t>(d) * (I_loc >> 1u) + b * 16u,
                                 w2s[static_cast<size_t>(d) * kb_int + b]);
+                            // The larger split-K layouts alternate K128 stripes.
+                            float& partial = acc[I_loc <= 384u ? 0u : (b / 4u) % 2u];
+                            partial += dot;
+                            magnitude += std::fabs(partial) + std::fabs(dot);
                         }
-                        ref_lat_row[d] += s16::bf16_t::from_float(acc * rw).to_float();
+                        channels[d].add((acc[0] + acc[1]) * rw, magnitude * std::fabs(rw));
                     }
                 }
 
@@ -3315,14 +4523,30 @@ void test_08_production_topk16_moe896_ep8_ep16() {
                                        D_lat * sizeof(float), cudaMemcpyDeviceToHost));
 
                 double ref_rms_sq = 0.0;
+                std::vector<float> ref_lat_row(D_lat);
+                bool in_bounds = true;
                 for (uint32_t d = 0u; d < D_lat; ++d) {
+                    const float got = g_lat_row[d];
+                    ref_lat_row[d] = channels[d].ref;
+                    if (in_bounds && !channels[d].contains(got)) {
+                        std::fprintf(stderr, "%s M=%u row=%u d=%u W2=%a expected [%a, %a]\n",
+                                     sc.label, M, m, d, got, channels[d].lo, channels[d].hi);
+                        in_bounds = false;
+                    }
+                    bf16_ties += got != ref_lat_row[d];
                     ref_rms_sq += static_cast<double>(ref_lat_row[d]) * static_cast<double>(ref_lat_row[d]);
                 }
+                S16_GPU_CHECK(in_bounds, "W2 and ascending top-k combine outside per-element BF16 bounds");
                 if (ref_rms_sq > 1e-12) {
                     min_cos = std::min(min_cos, cosine_similarity_f32(g_lat_row.data(), ref_lat_row.data(), D_lat));
                     const float rms = static_cast<float>(std::sqrt(ref_rms_sq / static_cast<double>(D_lat)));
                     for (uint32_t d = 0u; d < D_lat; ++d) {
-                        max_lat_rel = std::max(max_lat_rel, std::fabs(g_lat_row[d] - ref_lat_row[d]) / std::max(1.0f, rms));
+                        const float rel = std::fabs(g_lat_row[d] - ref_lat_row[d]) / std::max(1.0f, rms);
+                        if (rel > max_lat_rel) {
+                            max_lat_rel = rel;
+                            worst_row = m;
+                            worst_col = d;
+                        }
                     }
                 } else {
                     for (uint32_t d = 0u; d < D_lat; ++d) {
@@ -3356,7 +4580,7 @@ void test_08_production_topk16_moe896_ep8_ep16() {
                 d_lpt.ptr, d_nact.ptr, d_w13.ptr, d_w13sf.ptr, nullptr, nullptr,
                 d_w2.ptr, d_w2sf.ptr, nullptr, nullptr, nullptr,
                 d_ifp8.ptr, d_isc.ptr, d_pair.ptr, d_wcnt.ptr, d_lat_f32.ptr,
-                M, TopK, D_lat, I_loc, nullptr, nullptr, d_ids.ptr, kFirst, E_loc));
+                M, TopK, D_lat, I_loc, nullptr, nullptr, d_ids.ptr, {kFirst, 1u}));
             std::vector<float> result(M * D_lat);
             S16_CUDA_OK(cudaMemcpy(result.data(), d_lat_f32.ptr, result.size() * sizeof(float),
                                    cudaMemcpyDeviceToHost));
@@ -3369,10 +4593,11 @@ void test_08_production_topk16_moe896_ep8_ep16() {
             S16_GPU_CHECK(std::equal(result.begin(), result.end(), ref_hot.begin()),
                           "hot expert output must be identical across M tiles");
         }
-        S16_GPU_CHECK(min_cos >= 0.9999 && max_lat_rel <= 2e-3f,
-                      "production TopK=16 E=896 Latent MoE matches s16::cpu_ref across M=1..2048");
-        std::printf("  [PASS] Production Latent MoE %s (TopK=16, E=896, M=1..2048): min_cos=%.6f, rel=%.2e\n",
-                    sc.label, min_cos, max_lat_rel);
+        S16_GPU_CHECK(min_cos >= 0.99999, "production TopK=16 E=896 Latent MoE cosine vs CPU across M=1..4800");
+        std::printf("  [%s] Production Latent MoE %s (TopK=16, E=896, M=1..4800): min_cos=%.7f, rel=%.2e "
+                    "worst=(%u,%u) scale_diffs=%zu fp8_diffs=%zu weighted_sum_diffs=%zu\n",
+                    failures_before == g_failures ? "PASS" : "FAIL", sc.label, min_cos, max_lat_rel,
+                    worst_row, worst_col, scale_ties, lane_ties, bf16_ties);
     }
 }
 
@@ -3771,7 +4996,7 @@ void run_real_part16_layer1_parity(const std::string& part16_dir) {
             d_ids.ptr, d_ws.ptr,
             d_offs.ptr, d_rows.ptr, d_kslots.ptr, d_csr_rw.ptr,
             d_lpt.ptr, d_nact.ptr,
-            M, H, E_glob, TopK, 0u, E_loc, S16_K31_ROUTED_SCALING_FACTOR, nullptr));
+            M, H, E_glob, TopK, {0u, E_loc}, S16_K31_ROUTED_SCALING_FACTOR, nullptr));
 
         S16_CUDA_OK(s16::kernels::launch_moe_lpt144_mxfp8_mxfp4_grouped(
             d_zfp8.ptr, d_zsc.ptr,
@@ -3991,9 +5216,13 @@ void run_cold_dram_bandwidth_benchmark() {
 
     /* 3. Grouped LPT MoE (TopK = 16, E = 896) rotating across cold 982 MiB expert slab! */
     std::printf("--- 3. launch_moe_lpt144_mxfp8_mxfp4_grouped (TopK=16, E=896, 982 MiB Cold Slab) ---\n");
-    for (uint32_t mode = 0u; mode < 2u; ++mode) {
-        const uint32_t E_loc  = (mode == 0u) ? 112u : 56u;
-        const uint32_t I_loc  = (mode == 0u) ? 1536u : 3072u;
+    const Shape layouts[] = {
+        {"GroupedMoE EP8/TP2 (112e)", 112u, 1536u},
+        {"GroupedMoE EP16 (56e)", 56u, 3072u},
+        {"GroupedMoE EP2/TP8 (448e)", 448u, 384u},
+        {"GroupedMoE EP1/TP16 (896e)", 896u, 192u},
+    };
+    for (const auto& [label, E_loc, I_loc] : layouts) {
         const uint32_t D_lat  = 3584u;
         const uint32_t TopK   = 16u;
         const uint32_t kb_lat = D_lat >> 5u;
@@ -4002,7 +5231,8 @@ void run_cold_dram_bandwidth_benchmark() {
         const size_t w13_exp_pk = static_cast<size_t>(2u * I_loc) * (D_lat >> 1u);
         const size_t w13_exp_sf = s16::SfAtom32x4::swizzled_size_bytes(2u * I_loc, kb_lat);
         const size_t w2_exp_pk  = static_cast<size_t>(D_lat) * (I_loc >> 1u);
-        const size_t w2_exp_sf  = s16::SfAtom32x4::swizzled_size_bytes(D_lat, kb_int);
+        const size_t w2_exp_sf = I_loc == 192u ? D_lat * kb_int :
+            s16::SfAtom32x4::swizzled_size_bytes(D_lat, kb_int);
         const double bytes_per_active_exp =
             static_cast<double>(w13_exp_pk + static_cast<size_t>(2u * I_loc) * kb_lat +
                                 w2_exp_pk  + static_cast<size_t>(D_lat) * kb_int);
@@ -4020,7 +5250,9 @@ void run_cold_dram_bandwidth_benchmark() {
         DevBuf<uint32_t>        d_wcnt(2u);
         DevBuf<float>           d_lat_out(24u * D_lat);
 
-        std::printf("  %-25s:", (mode == 0u) ? "GroupedMoE EP8xTP2 (112e)" : "GroupedMoE EP16    ( 56e)");
+        S16_CUDA_OK(cudaMemset(d_zfp8.ptr, 0x38, d_zfp8.count));
+        S16_CUDA_OK(cudaMemset(d_zsc.ptr, 0x7f, d_zsc.count));
+        std::printf("  %-27s:", label);
         for (uint32_t M : {1u, 8u, 24u}) {
             /* Rotate distinct local active experts across steps so every step streams cold experts from 982 MiB! */
             const uint32_t active_per_step =
@@ -4029,7 +5261,7 @@ void run_cold_dram_bandwidth_benchmark() {
 
             std::vector<DevBuf<int32_t>>  rot_offs(num_rot), rot_rows(num_rot), rot_kslots(num_rot);
             std::vector<DevBuf<float>>    rot_rw(num_rot);
-            std::vector<DevBuf<uint16_t>> rot_lpt(num_rot);
+            std::vector<DevBuf<uint16_t>> rot_lpt(num_rot), rot_ids(num_rot);
             std::vector<DevBuf<uint32_t>> rot_nact(num_rot);
 
             for (uint32_t r = 0u; r < num_rot; ++r) {
@@ -4057,6 +5289,14 @@ void run_cold_dram_bandwidth_benchmark() {
                     h_rows[static_cast<size_t>(p)]   = p % static_cast<int32_t>(M);
                     h_kslots[static_cast<size_t>(p)] = (p / static_cast<int32_t>(M)) % static_cast<int32_t>(TopK);
                 }
+                // Exercise the same fused combine as the runner. Remote
+                // IDs map outside [0,E_loc). EP1 fills all sixteen slots.
+                std::vector<uint16_t> ids(M * TopK, static_cast<uint16_t>(E_loc));
+                for (int32_t p = 0; p < pref; ++p)
+                    ids[h_rows[p] * TopK + h_kslots[p]] = h_lpt[p];
+                rot_ids[r].count = ids.size();
+                S16_CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&rot_ids[r].ptr), ids.size() * sizeof(uint16_t)));
+                rot_ids[r].upload(ids);
                 std::vector<uint32_t> h_na = {static_cast<uint32_t>(h_lpt.size())};
                 h_lpt.resize(E_loc, 0u);
 
@@ -4076,7 +5316,7 @@ void run_cold_dram_bandwidth_benchmark() {
                     rot_lpt[r].ptr, rot_nact[r].ptr, d_w13.ptr, d_w13sf.ptr, nullptr, nullptr,
                     d_w2.ptr, d_w2sf.ptr, nullptr, nullptr, nullptr,
                     d_ifp8.ptr, d_isc.ptr, d_pair.ptr, d_wcnt.ptr, d_lat_out.ptr,
-                    M, TopK, D_lat, I_loc, nullptr));
+                    M, TopK, D_lat, I_loc, nullptr, nullptr, rot_ids[r].ptr, {0u, E_loc}));
             }
             S16_CUDA_OK(cudaDeviceSynchronize());
             S16_CUDA_OK(cudaEventRecord(ev0));
@@ -4087,24 +5327,231 @@ void run_cold_dram_bandwidth_benchmark() {
                     rot_lpt[r].ptr, rot_nact[r].ptr, d_w13.ptr, d_w13sf.ptr, nullptr, nullptr,
                     d_w2.ptr, d_w2sf.ptr, nullptr, nullptr, nullptr,
                     d_ifp8.ptr, d_isc.ptr, d_pair.ptr, d_wcnt.ptr, d_lat_out.ptr,
-                    M, TopK, D_lat, I_loc, nullptr));
+                    M, TopK, D_lat, I_loc, nullptr, nullptr, rot_ids[r].ptr, {0u, E_loc}));
             }
             S16_CUDA_OK(cudaEventRecord(ev1));
             S16_CUDA_OK(cudaEventSynchronize(ev1));
             float ms = 0.0f;
             S16_CUDA_OK(cudaEventElapsedTime(&ms, ev0, ev1));
-            const double step_bytes = active_per_step * bytes_per_active_exp +
-                                      static_cast<double>(M) * TopK * D_lat * 2.0 +
-                                      static_cast<double>(M) * D_lat * 5.0;
+            // Each active expert in this fixture owns one routed row.
+            const double step_bytes = active_per_step * bytes_per_active_exp;
             const double gbs = (step_bytes * iters) / (ms * 1e6);
             std::printf("  M=%-2u (%2ue) %5.1f GB/s (%5.1f%%)", M, active_per_step, gbs, gbs / 2.45);
         }
         std::printf("\n");
     }
 
+    // Count unique streamed B data and scale bytes per call. The pool
+    // rotates both planes together, including for the 10,240-row head.
+    std::printf("--- 4. launch_dense_split_sm121 MXFP8 (cold weight + scale GB/s) ---\n");
+    const Shape mx_shapes[] = {
+        {"kda_qkvg", 3206u, 7168u}, {"kda_proj", 768u, 7168u},
+        {"kda_out", 7168u, 768u}, {"mla_front", 1152u, 7168u},
+        {"latent_down", 224u, 7168u}, {"shared_gu", 448u, 3584u},
+        {"lm_head", 10240u, 7168u},
+    };
+    DevBuf<s16::fp8_e4m3_t> act(128u * 7168u);
+    DevBuf<s16::ue8m0_t> act_sc(128u * 224u);
+    for (const auto& [name, n, k] : mx_shapes) {
+        const size_t data_bytes = size_t(n) * k;
+        const size_t scale_bytes = size_t(n) * ((k / 32u + 3u) & ~3u);
+        const size_t stride = (data_bytes + scale_bytes + 255u) & ~size_t(255u);
+        const size_t slots = kPoolBytes / stride;
+        const size_t iters = std::max<size_t>(64u, slots * 2u);
+        S16_CUDA_OK(s16::kernels::launch_quantize_bf16_weight_to_mxfp8_rowmajor(
+            d_a.ptr, act.ptr, act_sc.ptr, 128u, k));
+        S16_CUDA_OK(cudaMemset(d_pool, 0x38, kPoolBytes));
+        for (size_t slot = 0u; slot < slots; ++slot)
+            S16_CUDA_OK(cudaMemset(d_pool + slot * stride + data_bytes, 0x7f, scale_bytes));
+        s16::kernels::FusedSplitOutDesc out{};
+        out.num_outs = 1u;
+        out.total_cols = out.cols[0] = n;
+        out.dst[0] = d_c.ptr;
+        out.dst_is_f32[0] = 1u;
+        out.prepacked = true;
+        std::printf("  %-12s [%5u,%4u]", name, n, k);
+        for (uint32_t m : {1u, 8u, 24u, 128u}) {
+            const auto run = [&](size_t i) {
+                const auto* wt = d_pool + (i % slots) * stride;
+                const auto* sc = reinterpret_cast<const s16::ue8m0_t*>(wt + data_bytes);
+                S16_CUDA_OK(s16::kernels::launch_dense_split_sm121(
+                    act.ptr, act_sc.ptr, wt, sc, out, m, k, nullptr));
+            };
+            for (size_t i = 0; i < 8u; ++i) run(i);
+            S16_CUDA_OK(cudaEventRecord(ev0));
+            for (size_t i = 0; i < iters; ++i) run(i + 8u);
+            S16_CUDA_OK(cudaEventRecord(ev1));
+            S16_CUDA_OK(cudaEventSynchronize(ev1));
+            float ms = 0.f;
+            S16_CUDA_OK(cudaEventElapsedTime(&ms, ev0, ev1));
+            const double gbs = double(data_bytes + scale_bytes) * iters / (ms * 1e6);
+            std::printf("  M=%-3u %5.1f GB/s (%5.1f us)", m, gbs, 1000.0 * ms / iters);
+        }
+        std::printf("\n");
+    }
     S16_CUDA_OK(cudaEventDestroy(ev0));
     S16_CUDA_OK(cudaEventDestroy(ev1));
     S16_CUDA_OK(cudaFree(d_pool));
+}
+
+#ifdef S16_DIRECT
+// The Direct harness links the production runner. Replay the same graph
+// with changed inputs and compare against the original 256-lane reduction.
+void test_dspark_markov_tiles() {
+    using namespace s16;
+    constexpr uint32_t V = 10240u, off = 3u * V, H = 7168u, R = 512u, n = 3u;
+    std::vector<DsparkTransition> active{{1, 7}, {0, 8}, {1, 9}};
+    std::vector<kernels::DsparkRow> rows{{0, 121, 0, 0}, {1, 456, 0, 1}};
+    std::vector<WireDsparkDraft> drafts{{0, 121, 7, 1}, {1, 456, 8, 1}};
+    drafts[0].temperature = 1.0f;
+    drafts[0].philox_seed = 123456789u;
+    std::vector<float> base(2 * V, 1.0f), delta(n * V), mvec(n * R, -1.0f);
+    std::vector<bf16_t> hidden(2 * H, bf16_t::from_float(1.f)), weight(H + R, bf16_t::from_float(1.f));
+    // 7168 - 512 * 14 + bias = 0.
+    std::fill(weight.begin() + H, weight.end(), bf16_t::from_float(14.f));
+    DevBuf<DsparkTransition> da(active);
+    DevBuf<kernels::DsparkRow> dr(rows);
+    DevBuf<WireDsparkDraft> dd(drafts);
+    DevBuf<float> db(base), dl(delta), dm(mvec);
+    DevBuf<bf16_t> dh(hidden), dw(weight), scratch(n * H);
+    DevBuf<DsparkInlineTop2Pkt> packets(n);
+    cudaStream_t stream{};
+    cudaGraph_t graph{};
+    cudaGraphExec_t exec{};
+    S16_CUDA_OK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    S16_CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    S16_CUDA_OK(gpu_engine::launch_dspark_markov_top2(
+        da.ptr, dr.ptr, dd.ptr, db.ptr, dl.ptr, dh.ptr, dm.ptr, dw.ptr, nullptr,
+        scratch.ptr, scratch.count * sizeof(bf16_t), packets.ptr, n, V, off, H, R, stream));
+    S16_CUDA_OK(cudaStreamEndCapture(stream, &graph));
+    S16_CUDA_OK(cudaGraphInstantiate(&exec, graph, 0ULL));
+    for (uint32_t replay = 0; replay < 2u; ++replay) {
+        // Cross-tile ties, an inclusive 4.5 cutoff with all other tiles
+        // just outside it, and an unfiltered shared-Gumbel replay.
+        const uint32_t first = 37u + 256u * replay;
+        std::fill(delta.begin(), delta.end(), 0.0f);
+        delta[first] = delta[4096] = delta[V - 1] = 3.0f;
+        delta[V + 31] = 5.0f;
+        delta[V + 1023] = 0.5f;
+        drafts[0].top_p = replay ? 1.f : 0.95f;
+        dd.upload(drafts);
+        dl.upload(delta);
+        S16_CUDA_OK(cudaGraphLaunch(exec, stream));
+        S16_CUDA_OK(cudaStreamSynchronize(stream));
+        std::vector<DsparkInlineTop2Pkt> got;
+        packets.download(got);
+        for (uint32_t t = 0; t < n; ++t) {
+            const auto& row = rows[active[t].row];
+            const auto raw = [&](uint32_t v) { return delta[t * V + v] + base[active[t].row * V + v]; };
+            const float mx = t == 0u ? 4.f : t == 1u ? 6.f : 1.f;
+            float lanes[256]{};
+            int32_t id0 = -1, id1 = -1;
+            float best = -INFINITY, second = -INFINITY;
+            for (uint32_t v = 0; v < V; ++v) {
+                const float score = dspark_rank_logit(drafts[row.request], row.pos, off + v, raw(v), mx);
+                if (score > best) {
+                    id1 = id0; second = best;
+                    id0 = v; best = score;
+                } else if (score > second) {
+                    id1 = v; second = score;
+                }
+                lanes[v % 256u] += std::exp(raw(v) - mx);
+            }
+            float total = 0.0f;
+            for (uint32_t w = 0; w < 256u; w += 32u) {
+                for (uint32_t step = 16; step; step >>= 1)
+                    for (uint32_t i = 0; i < step; ++i) lanes[w + i] += lanes[w + i + step];
+                total += lanes[w];
+            }
+            const auto& p = got[t];
+            S16_GPU_CHECK(p.id0 == int32_t(off) + id0 && p.id1 == int32_t(off) + id1 &&
+                          p.raw0 == raw(id0) && p.raw1 == raw(id1), "Markov tile winners and raw logits");
+            S16_GPU_CHECK(p.conf == 0.5f && p.local_max == mx && f32_ulp_distance(p.local_exp_sum, total) <= 1u,
+                          "Markov tile confidence and unperturbed normalizer");
+        }
+    }
+    S16_CUDA_OK(cudaGraphExecDestroy(exec));
+    S16_CUDA_OK(cudaGraphDestroy(graph));
+    S16_CUDA_OK(cudaStreamDestroy(stream));
+}
+#endif
+
+// Reproduce the original aligned-vector or scalar RMSNorm reduction on
+// host. Sign-flipped rows have identical sums. Choose eps so the inverse
+// RMS is exactly 2, avoiding any host/device rsqrt approximation tolerance.
+void test_dspark_add_rmsnorm() {
+    using namespace s16;
+    constexpr uint32_t rows = 3u;
+    uint64_t rng = 20270101u;
+    for (uint32_t dim : {257u, 224u, S16_DSPARK_HIDDEN_SIZE}) {
+        const size_t count = rows * dim;
+        const bool mx = !(dim & 31u);
+        const uint32_t scale_stride = ((dim / 32u) + 3u) & ~3u;
+        std::vector<bf16_t> x(count), delta_b(count), w(dim);
+        std::vector<float> delta_f(count);
+        for (uint32_t c = 0; c < dim; ++c) {
+            w[c] = bf16_t::from_float(rand_uniform(rng));
+            const float a = rand_uniform(rng, -0.25f, 0.25f);
+            const float b = rand_uniform(rng, -0.25f, 0.25f);
+            for (uint32_t r = 0; r < rows; ++r) {
+                const float sign = ((c >> r) & 1u) ? -1.f : 1.f;
+                x[r * dim + c] = bf16_t::from_float(sign * a);
+                delta_b[r * dim + c] = bf16_t::from_float(sign * b);
+                delta_f[r * dim + c] = sign * b;
+            }
+        }
+        DevBuf<bf16_t> residual(count), weight(w), db(delta_b), norm(count);
+        DevBuf<float> df(delta_f);
+        for (uint32_t mode = 0; mode < 3u; ++mode) {
+            std::vector<bf16_t> added = x, expected(count), actual;
+            for (size_t i = 0; mode && i < count; ++i) {
+                const float delta = mode == 1u ? delta_b[i].to_float() : delta_f[i];
+                added[i] = bf16_t::from_float(x[i].to_float() + delta);
+            }
+            std::array<float, 256> sq{};
+            const uint32_t width = (dim & 7u) ? 1u : 8u;
+            for (uint32_t c = 0; c < dim; ++c) {
+                const float v = added[c].to_float();
+                sq[(c / width) & 255u] += v * v;
+            }
+            for (uint32_t step : {16u, 8u, 4u, 2u, 1u})
+                for (uint32_t warp = 0; warp < 256u; warp += 32u)
+                    for (uint32_t lane = 0; lane < step; ++lane)
+                        sq[warp + lane] += sq[warp + lane + step];
+            for (uint32_t step : {128u, 64u, 32u})
+                for (uint32_t i = 0; i < step; i += 32u) sq[i] += sq[i + step];
+            const float eps = 0.25f - sq[0] / dim;
+            for (size_t i = 0; i < count; ++i)
+                expected[i] = bf16_t::from_float(added[i].to_float() * 2.f * w[i % dim].to_float());
+
+            // Check the seed, MX-only projection input, and in-place final norm.
+            const bool inplace = mode == 2u;
+            const bool mx_only = mode == 1u && mx;
+            auto* out = inplace ? residual.ptr : mx_only ? nullptr : norm.ptr;
+            DevBuf<fp8_e4m3_t> fp8(mx ? count : 0u);
+            DevBuf<ue8m0_t> scales(mx ? rows * scale_stride : 0u);
+            residual.upload(x);
+            S16_CUDA_OK(kernels::launch_dspark_add_rmsnorm(residual.ptr, mode == 1u ? db.ptr : nullptr,
+                mode == 2u ? df.ptr : nullptr, weight.ptr, out, fp8.ptr, scales.ptr, rows, dim, eps, nullptr));
+            residual.download(actual);
+            S16_GPU_CHECK(actual == (inplace ? expected : added), "DSpark BF16 residual rounding or alias");
+            if (!inplace && !mx_only) {
+                norm.download(actual);
+                S16_GPU_CHECK(actual == expected, "DSpark normalized BF16 bytes");
+            }
+            if (mx) {
+                std::vector<fp8_e4m3_t> q, ref_q(count);
+                std::vector<ue8m0_t> sc, ref_sc(rows * scale_stride, ue8m0_t{0x7fu});
+                for (uint32_t r = 0; r < rows; ++r)
+                    for (uint32_t c = 0; c < dim; c += 32u)
+                        quantize_mxfp8_block32_bf16(expected.data() + r * dim + c, ref_q.data() + r * dim + c,
+                                                     ref_sc[r * scale_stride + c / 32u]);
+                fp8.download(q);
+                scales.download(sc);
+                S16_GPU_CHECK(q == ref_q && sc == ref_sc, "DSpark MXFP8 bytes and padded scales");
+            }
+        }
+    }
 }
 
 } // namespace
@@ -4134,20 +5581,27 @@ int main(int argc, char** argv) {
         return g_failures != 0;
     }
     if (moe_only) {
-        test_08_production_topk16_moe896_ep8_ep16();
+        test_08_production_topk16_moe896();
         return g_failures != 0;
     }
     test_01_attn_residual_9cand_rmsnorm_mxfp8_pdl();
     test_attn_res_packed_7168();
     test_dense_split();
+    test_prepacked_dense();
+    test_prefill_projection_strips();
     test_dense_verify_widths();
     test_02_sm121_mxf8f4_m16n8k32_and_bf16_m16n8k16_gemms();
     test_03_kda_conv_tree_verify_commit_and_chunk_wy();
     test_04_strict_nope_dsa_indexer_and_sparse_mla_splitk8();
     test_05_latent_moe_router896_lpt144_mxfp4_and_rmsnorm3584();
     test_06_certified_lmhead_dspark_moonvit_and_16way_sharded_verify();
+    test_batched_stochastic_tree_verify();
+    test_dspark_add_rmsnorm();
+#ifdef S16_DIRECT
+    test_dspark_markov_tiles();
+#endif
     test_07_production_tp16_bf16_shapes();
-    test_08_production_topk16_moe896_ep8_ep16();
+    test_08_production_topk16_moe896();
 
     if (!real_part16_dir.empty()) {
         run_real_part16_layer1_parity(real_part16_dir);

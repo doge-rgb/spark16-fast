@@ -6,7 +6,7 @@ GEN := $(BUILD_DIR)/generated
 DIRECT_OBJS := $(BUILD_DIR)/fast/src/direct/runtime.cpp.o $(GEN)/catalog.o $(GEN)/image.o
 FAST_OBJS += $(DIRECT_OBJS)
 FAST_CXXFLAGS += -DS16_DIRECT=1
-DIRECT_NVCCFLAGS := $(filter-out --cudart=static,$(NVCCFLAGS)) --cudart none --cubin -DS16_DIRECT_DEVICE=1
+DIRECT_NVCCFLAGS := $(filter-out --cudart=static,$(NVCCFLAGS)) --cudart none --cubin -Xptxas=--warning-as-error -DS16_DIRECT_DEVICE=1
 
 $(BUILD_DIR)/device/%.cubin: %.cu Makefile mk/direct.rules scripts/direct_host.py
 	@mkdir -p $(@D)
@@ -39,7 +39,8 @@ $(BUILD_DIR)/test_direct: $(BUILD_DIR)/fast/tests/test_direct.cpp.o $(DIRECT_OBJ
 .PHONY: test_direct check-direct audit
 test_direct: $(BUILD_DIR)/test_direct
 check-direct: test_direct
-	./$(BUILD_DIR)/test_direct
+	S16_DISABLE_PDL=0 ./$(BUILD_DIR)/test_direct
+	S16_DISABLE_PDL=1 ./$(BUILD_DIR)/test_direct
 
 audit: gpu test_direct
 	python3 -B scripts/direct_audit.py $(BUILD_DIR)

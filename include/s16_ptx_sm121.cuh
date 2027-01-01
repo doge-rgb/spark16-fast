@@ -631,6 +631,24 @@ __device__ __forceinline__ float warp_sum_f32(float v) {
     return v;
 }
 
+// All row RMSNorm producers use the same fixed 256-thread reduction tree.
+__device__ __forceinline__ float inv_rms_256(float sq, uint32_t dim, float eps) {
+    __shared__ float sm_wsq[8];
+    __shared__ float sm_inv_rms;
+    const uint32_t warp_id = threadIdx.x >> 5u;
+    const uint32_t lane    = threadIdx.x & 31u;
+    sq = warp_sum_f32(sq);
+    if (lane == 0u) sm_wsq[warp_id] = sq;
+    __syncthreads();
+    if (warp_id == 0u) {
+        float tot = (lane < 8u) ? sm_wsq[lane] : 0.0f;
+        tot = warp_sum_f32(tot);
+        if (lane == 0u) sm_inv_rms = rsqrtf((tot / static_cast<float>(dim)) + eps);
+    }
+    __syncthreads();
+    return sm_inv_rms;
+}
+
 __device__ __forceinline__ float warp_max_f32(float v) {
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -763,6 +781,39 @@ __device__ __forceinline__ void quad_quantize_8x_block32_bf16_to_mxfp8(
                       | (static_cast<uint32_t>(fp8_e4m3_t::from_float_sat(f7 * inv_s).bits) << 24u);
     out_e4m3x8 = make_uint2(w0, w1);
 #endif
+}
+
+// One contiguous block per full warp, starting at a multiple of 32.
+// Match quad_quantize_8x_block32_bf16_to_mxfp8 after the BF16 rounding
+// boundary. Its fmaxf tree ignores individual NaNs, unlike warp_amax_f32.
+__device__ __forceinline__ void warp_store_bf16_mxfp8_rm(
+    bf16_t value, fp8_e4m3_t* out_fp8, ue8m0_t* out_sc,
+    size_t row, uint32_t col, uint32_t width)
+{
+    const float x = value.to_float();
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    // NaN sorts below every magnitude. An all-NaN block reduces to -1,
+    // which reinterprets as NaN for the scale conversion.
+    const uint32_t mag = __float_as_uint(fabsf(x));
+    const uint32_t key = mag > 0x7f800000u ? 0xffffffffu : mag;
+    uint32_t bits;
+    asm("redux.sync.max.s32 %0, %1, 0xffffffff;" : "=r"(bits) : "r"(key));
+    const float amax = __uint_as_float(bits);
+#else
+    const float amax = warp_max_f32(fabsf(x));
+#endif
+    const uint8_t sc = ue8m0_from_amax_e4m3_ptx(amax);
+    const uint8_t q = sc == 0xffu ? uint8_t{0x7fu} :
+        f32_to_e4m3_rn_sat_ptx(x * ue8m0_inv_scale_f32(sc));
+    out_fp8[row * width + col] = dev_fp8_from_bits(q);
+    if ((col & 31u) == 0u) {
+        const uint32_t blocks = width >> 5u;
+        const size_t stride = dev_padded_k_blocks_4(blocks);
+        ue8m0_t* scales = out_sc + row * stride;
+        scales[col >> 5u] = dev_ue8m0_from_bits(sc);
+        if (col + 32u == width)
+            for (size_t i = blocks; i < stride; ++i) scales[i] = dev_ue8m0_from_bits(0x7fu);
+    }
 }
 
 /* 4.5 Programmatic Dependent Launch (PDL: griddepcontrol) */
@@ -1065,6 +1116,12 @@ __device__ __forceinline__ bool wait_host_numa_seq_or_latch(
                 break;
             }
             if ((read_globaltimer_ns() - t_start) > timeout_ns) {
+                // Share first-fault ownership with the CPU proxy and CQ pollers.
+#if defined(__CUDA_ARCH__)
+                if (atomicCAS_system(&ring_ctrl->fault.fault_claimed, 0u, 1u) != 0u) break;
+#else
+                if (__atomic_exchange_n(&ring_ctrl->fault.fault_claimed, 1u, __ATOMIC_ACQ_REL)) break;
+#endif
                 ring_ctrl->fault.fault_rank = peer_rank;
                 ring_ctrl->fault.fault_rail = rail_idx;
                 ring_ctrl->fault.fault_seq  = expected_seq;
@@ -1080,8 +1137,9 @@ __device__ __forceinline__ bool wait_host_numa_seq_or_latch(
         }
     }
     __syncthreads();
-    return (*reinterpret_cast<const volatile uint32_t*>(&ring_ctrl->fault.status) ==
-            static_cast<uint32_t>(RingFaultStatus::kOk));
+    return *reinterpret_cast<const volatile uint32_t*>(&ring_ctrl->fault.fault_claimed) == 0u &&
+           *reinterpret_cast<const volatile uint32_t*>(&ring_ctrl->fault.status) ==
+               static_cast<uint32_t>(RingFaultStatus::kOk);
 }
 
 #endif /* S16_CUDA_DEVICE_COMPILATION */

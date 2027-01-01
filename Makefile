@@ -62,9 +62,11 @@ NVCCFLAGS          := -std=c++20 -O3 --cudart=static --expt-relaxed-constexpr $(
 PUBLIC_HEADERS := \
     include/s16_config.h \
     include/s16_types.hpp \
+    include/s16_ep2_shuffle.hpp \
     include/s16_pack.h \
     include/s16_topo.hpp \
     include/s16_ctrl_wire.hpp \
+    include/s16_sampling.hpp \
     include/s16_rdma.hpp \
     include/s16_kv_state.hpp \
     include/s16_cpu_ref.hpp \
@@ -114,7 +116,7 @@ $(BUILD_DIR)/test_headers_abi_tsan: tests/test_headers_abi.cpp $(PUBLIC_HEADERS)
 test-abi-tsan: $(BUILD_DIR)/test_headers_abi_tsan
 	./$(BUILD_DIR)/test_headers_abi_tsan
 
-ALL_CPU_HEADERS := $(wildcard include/*.h include/*.hpp)
+ALL_CPU_HEADERS := $(wildcard include/*.h include/*.hpp) include/s16_gpu_engine.cuh
 
 # Host/CPU reference shared library target
 $(BUILD_DIR)/libs16_cpu.$(SHLIB_EXT): $(ALL_CPU_HEADERS) $(CPU_SRCS) | $(BUILD_DIR)
@@ -158,6 +160,17 @@ s16-parity-harness: $(BUILD_DIR)/s16-parity-harness
 -include $(wildcard mk/*.mk)
 
 test-all: test-abi $(MODULE_TESTS)
+
+# Each simulated cluster runs 16 lockstep ranks plus its NIC workers.
+# Running several at once on macOS can starve a peer long enough to
+# exceed the HTTP deadline. The builds can still proceed in parallel.
+ifeq ($(UNAME_S),Darwin)
+ifneq ($(filter test-all,$(MAKECMDGOALS)),)
+run-test-spec-tree: | test-rdma
+run-test-engine-16rank: | run-test-spec-tree
+run-test-http-e2e: | run-test-engine-16rank
+endif
+endif
 
 test-asan: test-abi-asan $(MODULE_ASAN_TESTS)
 

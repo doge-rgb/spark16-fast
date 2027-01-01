@@ -9,7 +9,13 @@
 #include <vector>
 
 #include "s16_cpu_ref.hpp"
+#include "s16_sampling.hpp"
+#include "moe_rounding.hpp"
 #include "s16_kernels.cuh"
+#include "s16_rdma.hpp"
+#include "s16_topo.hpp"
+#include "s16_decode_limits.hpp"
+#include "s16_boundary_profile.hpp"
 
 namespace {
 
@@ -208,6 +214,64 @@ void test_m16n8k32_mxfp8_mxfp4_and_scale_swizzles() {
     }
     S16_CHECK(max_diff_cpuref <= 1e-5f, "m16n8k32 emulator matches s16::cpu_ref::gemm_mxfp8_mxfp4_f32");
 #endif
+}
+
+void test_moe_rounding() {
+    // In the production fixture, changing FP32 accumulation rounding with
+    // identical FP8 inputs crosses these BF16 midpoints. Values below are
+    // from CPU replay, before pair conversion and the ascending combine.
+    struct Case { float nearest, toward_zero, rms, relative; };
+    for (auto c : {Case{-0x1.770002p+0f, -0x1.76fffep+0f, 1.58872f, 0.004917f}, // EP16 (255,3513)
+                   Case{-0x1.87p-1f, -0x1.86fffcp-1f, 1.18317f, 0.003302f}}) { // EP2 B (0,1672)
+        s16::test::MoeChannel channel;
+        channel.add(c.nearest, std::fabs(c.nearest));
+        const auto other = s16::bf16_t::from_float(c.toward_zero).to_float();
+        S16_CHECK(std::fabs(std::fabs(other - channel.ref) / c.rms - c.relative) < 1.e-6f,
+                  "one BF16 midpoint accounts for the observed relative error");
+        S16_CHECK(channel.contains(channel.ref) && channel.contains(other) &&
+                  !channel.contains((channel.ref + other) * 0.5f) &&
+                  !channel.contains(other + (other - channel.ref)),
+                  "single BF16 midpoint admits exactly two sums");
+    }
+    s16::test::MoeChannel exact;
+    exact.add(1.f, 1.f);
+    S16_CHECK(exact.contains(1.f) && !exact.contains(std::nextafter(1.f, 0.f)),
+              "even a one-ULP output change fails away from a midpoint");
+}
+
+void test_dense_layout_and_grids() {
+    using namespace s16::kernels;
+    // Decode takes two K64 vectors per lane. Prefill takes one, after a
+    // whole-vector cp.async swizzle. Check both against the four original
+    // row-major words delivered by each quad's transpose.
+    for (uint32_t k : {32u, 96u, 128u, 224u, 384u, 1536u, 7168u}) {
+        std::vector<uint32_t> words(k / 4u, UINT32_MAX);
+        for (uint32_t w = 0; w < words.size(); ++w)
+            words[w < (k / 64u) * 16u ? mx_b_word(w) : w] = w;
+        for (uint32_t b = 0; b < k / 32u; ++b) {
+            for (uint32_t lane = 0; lane < 32u; ++lane) {
+                const uint32_t t = lane & 3u;
+                const bool tail = (b | 1u) >= k / 32u;
+                const uint32_t i = tail ? b * 8u + t : b / 2u * 16u + 4u * t + 2u * (b & 1u);
+                S16_CHECK(words[i] == b * 8u + t && words[i + (tail ? 4u : 1u)] == b * 8u + t + 4u,
+                          "prepacked B words match both original MMA operands, including a K32 tail");
+            }
+        }
+    }
+    for (uint32_t m : {1u, 4u, 8u, 12u, 16u}) {
+        for (auto [n, grid] : {std::pair{224u, 28u}, {768u, 96u}, {1152u, 72u},
+                               {1504u, 94u}, {1536u, 96u}, {3206u, 201u}, {7168u, 224u}}) {
+            const auto splits = mx_projection_splits(n, n == 7168u ? 224u : 7168u);
+            const auto width = mx_decode_nwarps(m, splits) * 8u;
+            S16_CHECK((n + width - 1u) / width == grid, "decode grid coverage");
+        }
+        const auto cap = moe_grid_experts(m, 16u, 448u, true);
+        S16_CHECK(std::min(192u, cap * 12u) == (m == 1u ? 120u : 192u) &&
+                  std::min(384u, cap * 28u) == (m == 1u ? 280u : 384u), "EP2 persistent grids");
+    }
+    static_assert(moe_grid_experts(1u, 16u, 896u, false) * (192u / 32u) == 96u);
+    static_assert(mx_decode_nwarps(32u, 2u) == 4u && mx_decode_nwarps(32u, 4u) == 2u);
+    static_assert(mx_projection_splits(1536u, 7168u) == 2u);
 }
 
 /* 3. Test Lossless BF16 m16n8k16 & Opt-In MXFP8xMXFP8 m16n8k32 Emulators */
@@ -494,6 +558,67 @@ void test_moe_lpt_4bucket_scheduler() {
     const std::vector<uint16_t> expected = {3u, 6u, 4u, 2u, 7u, 1u};
     S16_CHECK(order == expected, "LPT schedule orders heaviest buckets first");
 
+    // EP2 route membership, singleton offsets and combine masks. Each
+    // group owns precisely half the candidates, including every endpoint.
+    {
+        using namespace s16;
+        constexpr uint32_t E = 896, K = 16;
+        constexpr std::array<uint16_t, K> selected{
+            0, 33, 111, 112, 146, 223, 254, 344, 417, 507, 559, 560, 567, 700, 821, 895};
+        constexpr MoeExpertRange ranges[] = {{0, 112, 560, 336}, {112, 448}};
+        static_assert(!MoeExpertRange{0, 112, 111, 20}.valid(E));
+        static_assert(!MoeExpertRange{0, 112, 560, 337}.valid(E));
+        static_assert(ranges[0].local(UINT32_MAX) == UINT32_MAX);
+        std::vector<bf16_t> gate(E), hidden(32, bf16_t::from_float(1.0f));
+        std::vector<float> bias(E);
+        for (auto id : selected) bias[id] = 1.0f; // equal, exactly representable unbiased p = 0.5
+        for (uint32_t group = 0; group < 2; ++group) {
+            const auto range = ranges[group];
+            uint32_t local = 0;
+            for (uint32_t e = 0; e < E; ++e) {
+                const bool on_b = e >= 112u && e < 560u;
+                const uint32_t expected_id = on_b == (group == 1u) ? local++ : UINT32_MAX;
+                S16_CHECK(range.local(e) == expected_id, "EP2 ranks sort disjoint expert intervals by ID");
+            }
+            S16_CHECK(local == 448u && range.size() == local, "EP2 expert count");
+            for (uint32_t m : {1u, 4u, 32u}) {
+                std::vector<uint16_t> ids(m * K), active;
+                std::vector<float> weights(m * K);
+                kernels::emulate_moe_router_topk16_lpt(
+                    hidden.data(), gate.data(), bias.data(), ids.data(), weights.data(), &active,
+                    m, 1, E, K, range, 1.0f);
+                std::vector<uint32_t> offsets(local + 1);
+                std::vector<float> pairs(m * K, std::numeric_limits<float>::quiet_NaN());
+                uint32_t mask = 0;
+                float expected_sum = 0;
+                for (uint32_t i = 0; i < m * K; ++i) {
+                    const auto e = selected[i % K];
+                    S16_CHECK(ids[i] == e, "EP2 router keeps the global top-k order");
+                    const auto lid = range.local(ids[i]);
+                    if (lid >= local) continue;
+                    offsets[lid + 1u]++;
+                    mask |= 1u << (i % K);
+                    pairs[i] = bf16_t::from_float(weights[i] * e).to_float();
+                    if (i < K) expected_sum += bf16_t::from_float(e * (1.0f / K)).to_float();
+                }
+                std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
+                S16_CHECK(active.size() == K / 2u && offsets.back() == m * K / 2u,
+                          "EP2 LPT and CSR pair count");
+                for (uint32_t i = 0; i < active.size(); ++i) {
+                    const uint32_t e = active[i];
+                    S16_CHECK(offsets[e] == m * i && offsets[e + 1u] == m * (i + 1u),
+                              "EP2 CSR offsets match ascending active IDs");
+                }
+                for (uint32_t row = 0; row < m; ++row) {
+                    float sum = 0;
+                    for (uint32_t bits = mask; bits; bits &= bits - 1u)
+                        sum += pairs[row * K + std::countr_zero(bits)];
+                    S16_CHECK(sum == expected_sum, "EP2 combine skips poisoned remote slots");
+                }
+            }
+        }
+    }
+
     /* 6b. Test AttnResidual mix-before-snapshot & canonical Top-K noaux_tc router against s16::cpu_ref */
     {
         uint64_t rng = 0xA7792E5ULL;
@@ -541,7 +666,7 @@ void test_moe_lpt_4bucket_scheduler() {
         s16::kernels::emulate_moe_router_topk16_lpt(
             h_emu.data(), gate_w.data(), corr_b.data(),
             topk_ids.data(), topk_w.data(), &lpt_active,
-            T, H, E, K_top, 0u, E, cfg.routed_scaling_factor);
+            T, H, E, K_top, {0u, E}, cfg.routed_scaling_factor);
 
         for (uint32_t m = 0u; m < T; ++m) {
             float w_sum = 0.0f;
@@ -873,7 +998,7 @@ void test_16way_sharded_gpu_sampling_and_tree_verify_parity() {
         }
     };
 
-    /* 7A. Fast Path (top_p = 1.0, top_k = -1): Unnormalized 16-shard Philox Gumbel-Max (8 B/row PAIR_AG16!) */
+    /* 7A. Fast Path (top_p = 1.0, top_k = -1): Unnormalized 16-shard Philox Gumbel-Max (maximum + winner) */
     std::vector<float> oracle_logits_fast;
     build_oracle_logits(tree, grammar_bits.data(), -1, oracle_logits_fast);
 
@@ -896,8 +1021,8 @@ void test_16way_sharded_gpu_sampling_and_tree_verify_parity() {
         const auto cpu_out =
             eval_cpu_oracle(t_oracle, oracle_logits_fast.data(), V);
 
-        S16_CHECK(ag16_bytes == W * 16u * sizeof(s16::kernels::ShardedGumbelWinner),
-                  "Fast-path PAIR_AG16 payload must be strictly 16 x 8 B/row");
+        S16_CHECK(ag16_bytes == W * 16u * (sizeof(float) + sizeof(s16::kernels::ShardedGumbelWinner)),
+                  "Fast-path PAIR_AG16 payload must be 16 x (4 + 8) B/row");
         S16_CHECK(gpu_out.accepted_leaf_idx == cpu_out.accepted_leaf_idx,
                   "16-way sharded unnormalized Gumbel-Max leaf matches s16::cpu_ref");
         S16_CHECK(gpu_out.committed_count == cpu_out.committed_count,
@@ -973,6 +1098,506 @@ void test_16way_sharded_gpu_sampling_and_tree_verify_parity() {
     }
 }
 
+void test_decode_invariants() {
+    using namespace s16;
+    using namespace s16::kernels;
+    static_assert(decode_pool_rows(1u, 0u) == 1u && decode_pool_rows(3u, 4u) == 12u);
+    static_assert(decode_pool_rows(2u, 99u) == 64u && decode_pool_rows(32u, 24u) == 256u);
+    static_assert(router_shard(16, 896, true, true) == RouterShard::Mxfp8);
+    static_assert(router_shard(16, 896, true, false) == RouterShard::Bf16);
+    static_assert(router_shard(16, 896, false, false) == RouterShard::Bf16);
+    static_assert(router_shard(8, 896, true, true) == RouterShard::None);
+    static_assert(router_shard(16, 895, true, true) == RouterShard::None);
+    static_assert(kda_verify_steps(0u) == 1u && kda_verify_steps(33u) == 32u);
+    static_assert(sizeof(KdaStep) * kda_verify_steps(4u) == 6304u);
+    static_assert(kMaxCachedWholeGraphs > 88u);
+    // Keep the difference before division, even near the bottom of FP32.
+    WireTreeCmd tiny{};
+    tiny.nodes[0].parent_idx = -1;
+    tiny.num_nodes = 1;
+    tiny.verify_mode = static_cast<uint8_t>(SpecVerifyMode::kSharedGumbel);
+    tiny.top_p = 1.f;
+    float logits[64]{};
+    logits[49] = 0.001f;
+    for (const float t : {1e-7f, 1e-9f, std::numeric_limits<float>::denorm_min()}) {
+        tiny.temperature = t;
+        GpuTreeVerifyOutcome outcome{};
+        emulate_16way_sharded_gpu_gumbel_max(tiny, logits, 64u, nullptr, nullptr, nullptr, {}, outcome);
+        S16_CHECK(outcome.bonus_token_id == 49, "tiny positive temperature uses centered logits");
+    }
+    // Equal maxima on different shards must follow Philox at T=2^-22.
+    // Rounding uncentered scores at 64/T would instead favor the lower ID.
+    tiny.temperature = 0x1p-22f;
+    logits[3] = logits[49] = 64.f;
+    unsigned high = 0;
+    for (uint64_t seed = 1; seed <= 64; ++seed) {
+        tiny.philox_seed = seed;
+        GpuTreeVerifyOutcome outcome{};
+        emulate_16way_sharded_gpu_gumbel_max(tiny, logits, 64u, nullptr, nullptr, nullptr, {}, outcome);
+        const auto key = dev_derive_philox_step_seed(seed, tiny.philox_step);
+        const bool pick_high = dev_philox4x32_uniform_f64(key, 0, 49, 0x53313647u) >
+                               dev_philox4x32_uniform_f64(key, 0, 3, 0x53313647u);
+        S16_CHECK(outcome.bonus_token_id == (pick_high ? 49 : 3), "tiny-T tie follows Philox");
+        high += pick_high;
+    }
+    S16_CHECK(high > 0 && high < 64, "both tied shards win");
+    static_assert(kPrewarmWidths == std::array<uint32_t, 23>{
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40});
+    static_assert(kPrewarmLongWidths == std::array<uint32_t, 5>{1, 8, 12, 16, 24});
+    static_assert(kPrewarmWidths.size() + kPrewarmLongWidths.size() == 28u);
+    static_assert(prewarm_spans(40u, 8u, 8u) == 8u);
+    static_assert(!distribute_dsa_scores(24, 16384, false) && distribute_dsa_scores(25, 16384, false));
+    static_assert(distribute_dsa_scores(32, 4096, true) && !distribute_dsa_scores(32, 4096, false));
+    static_assert(prewarm_spans(3u, 64u, 24u) == 1u && prewarm_spans(16u, 64u, 24u) == 1u);
+    static_assert(prewarm_spans(22u, 8u, 24u) == 8u && prewarm_spans(32u, 64u, 24u) == 8u);
+    static_assert(prewarm_spans(24u, 1u, 24u) == 1u && prewarm_spans(28u, 1u, 24u) == 0u);
+    static_assert(prewarm_spans(32u, 8u, 4u) == 8u && prewarm_spans(32u, 8u, 3u) == 0u);
+    for (uint32_t n = 1; n <= 32; ++n) {
+        const auto capacity = kda_verify_steps(n);
+        S16_CHECK(capacity == span_bucket(n) && n <= capacity && capacity <= 32u,
+                  "KDA launch and graph use the same safe capacity");
+        S16_CHECK(capacity == 1 || capacity == 4 || capacity == 8 || capacity == 16 ||
+                  capacity == 24 || capacity == 32, "KDA span ceiling");
+    }
+    const WholePassKey even{64, 16, 4, 4096, false, false, false, false};
+    auto ragged = even;
+    ragged.span_capacity = span_bucket(5);
+    auto equivalent = ragged;
+    equivalent.span_capacity = span_bucket(8);
+    S16_CHECK(!(equivalent < ragged) && !(ragged < equivalent), "ragged 5-8 share one graph");
+    S16_CHECK(even < ragged && !(ragged < even), "KDA graphs distinguish 16x4 and ragged 64-row launches");
+    auto local = even;
+    local.use_mla_replica = true;
+    S16_CHECK((local < even) != (even < local), "local and owner MLA require distinct collective schedules");
+
+    // Each stripe consists of four consecutive K32 blocks. The third
+    // stripe loses one unit in the two-way sum, but survives four-way.
+    constexpr uint32_t k = S16_K31_HIDDEN_SIZE;
+    static_assert(mx_projection_splits(224, k) == 8u && mx_projection_splits(512, 2048) == 8u);
+    static_assert(mx_projection_splits(512, 2016) == 4u && mx_projection_splits(1024, 512) == 4u);
+    static_assert(mx_projection_splits(1025, 1024) == 2u && mx_projection_splits(7168, k) == 2u);
+    static_assert(mx_projection_splits(7168, 224) == 1u && mx_projection_splits(512, 128) == 1u);
+    auto reduce = [](uint32_t cols) {
+        const uint32_t splits = mx_projection_splits(cols, k);
+        const float block[] = {16777216.f, 0.f, 1.f, 0.f, -16777216.f};
+        float partial[8]{};
+        for (size_t i = 0; i < std::size(block); ++i) partial[i % splits] += block[i];
+        return std::accumulate(partial, partial + splits, 0.f);
+    };
+    const auto owner = mla_front_plan(1504, 1504, k);
+    const auto peer = mla_front_plan(928, 1504, k);
+    S16_CHECK(reduce(928) != reduce(1504), "old DSA projection diverged with rank ownership");
+    S16_CHECK(!owner.separate_gate() && peer.separate_gate() &&
+              reduce(peer.index_cols) == reduce(owner.index_cols) && reduce(peer.gate_cols) == reduce(928),
+              "replicated DSA follows the owner's K order, while local gates keep their original order");
+    static_assert(mx_projection_splits(1152, 1536) == mx_projection_splits(1408, 1536));
+
+    // Place a 24-node fork after another slot, with the root on the last
+    // token of a page and the leaf in a different DSA scoring slice.
+    constexpr uint32_t base = 2047u, first = 3u, pages = 33u;
+    WireRowMeta rows[first + 24]{};
+    for (int i = 0; i < 24; ++i)
+        rows[first + i] = {1, int(base) + i, i, i ? int(first) : -1};
+    rows[first + 16].parent_row = first + 2;
+    rows[first + 23].parent_row = first + 16;
+    const uint32_t lengths[] = {7u, base};
+    uint32_t pt[2 * pages]{};
+    for (uint32_t i = 0; i < pages; ++i) pt[pages + i] = pages - 1u - i;
+    const DsaPagedBatch batch{rows, nullptr, lengths, pages, first + 16};
+    const auto physical = [&](uint32_t pos) { return pt[pages + pos / 64u] * 64u + pos % 64u; };
+    const uint32_t visible = decode_visible_length(rows, first, 24, base);
+    S16_CHECK(decode_visible_length(rows, first, 1, base) == 2048u && visible == 2051u,
+              "DSA crossover counts ancestors and excludes siblings");
+    const uint32_t path[] = {0u, 2u, 16u, 23u};
+    for (uint32_t i = 0; i < visible; ++i) {
+        const uint32_t pos = i < base ? i : base + path[i - base];
+        S16_CHECK(dsa_physical_token(pt, batch, 7, visible, i) == physical(pos),
+                  "paged DSA uses absolute parents across tiles and discontiguous pages");
+    }
+    rows[first + 16].parent_row = first - 1;
+    S16_CHECK(!decode_visible_length(rows, first, 24, base), "reject cross-slot parent");
+    rows[first + 16].parent_row = first + 2;
+    rows[first + 23].pos = base + 3;
+    S16_CHECK(!decode_visible_length(rows, first, 24, base), "reject aliased speculative KV write");
+}
+
+void test_mla_replica_coverage() {
+    using namespace s16;
+    MlaReplicaCoverage replica{};
+    constexpr uint32_t hot = MlaReplicaCoverage::max_pages - 1u;
+    constexpr uint32_t cold = hot + 1u;
+    static_assert(cold * kKvPageTokens == 32768u);
+    const uint32_t table[] = {hot, 2u, cold};
+    S16_CHECK(!replica.covers(table, 3, 0, 1), "disabled replica forces owner MLA");
+    replica.pages = cold;
+    S16_CHECK(!replica.covers(nullptr, 3, 0, 1) && !replica.covers(table, 0, 0, 1) &&
+              !replica.covers(table, 3, 0, 0), "missing table, empty table, and empty tree are ineligible");
+    S16_CHECK(replica.covers(table, 3, 0, 1) && !replica.covers(table, 3, 1, 1),
+              "fresh speculative writes need no prior contents, committed tokens do");
+
+    for (uint32_t i = 0; i < 64u; ++i) replica.write(hot, i);
+    S16_CHECK(replica.covers(table, 1, 63, 1) && !replica.covers(table, 1, 63, 2) &&
+              replica.covers(table, 2, 63, 2), "storage for every branch must fit across page boundaries");
+    replica.write(hot, 63, false);
+    S16_CHECK(replica.covers(table, 2, 63, 2) && !replica.covers(table, 2, 64, 1),
+              "a cold-to-hot tree commit leaves a hole until that token is rewritten");
+    replica.write(hot, 63);
+    for (uint32_t i = 64u; i < 128u; ++i) replica.write(2u, i);
+    S16_CHECK(replica.covers(table, 3, 104, 24) && !replica.covers(table, 3, 105, 24),
+              "ignore inactive pages, reject even one speculative sibling on page 512");
+    replica.copy_page(cold, 2u);
+    S16_CHECK(replica.covers(table, 2, 64, 1) && !replica.covers(table, 2, 65, 1),
+              "COW from an unreplicated page invalidates a previously warm destination");
+    replica.copy_page(hot, 2u);
+    replica.write(hot, 1, false);
+    S16_CHECK(replica.covers(table + 1, 1, 63, 1) && !replica.covers(table, 2, 65, 1),
+              "COW preserves the copied prefix independently of later source writes");
+    replica.copy_page(hot, 2u);
+    S16_CHECK(!replica.covers(table + 1, 1, 2, 1), "COW propagates holes in a hot prefix");
+    replica.write(cold, 1u);
+    replica.copy_page(hot, cold);
+    S16_CHECK(!replica.covers(table + 2, 1, 0, 1), "out-of-range writes never enable local reads");
+
+    std::array<uint32_t, cold> full{};
+    for (uint32_t page = 0; page < cold; ++page) {
+        full[page] = hot - page;
+        for (uint32_t i = 0; i < kKvPageTokens; ++i) replica.write(page, i);
+    }
+    for (uint32_t count : {83u, 141u}) {
+        constexpr uint32_t prefix = 8192u;
+        const uint32_t last = (prefix + count - 1u) / kKvPageTokens;
+        S16_CHECK(replica.covers(full.data(), full.size(), prefix, count), "warm prefill covers prefix and new pages");
+        replica.write(full[0], 13u, false);
+        S16_CHECK(!replica.covers(full.data(), full.size(), prefix, count), "reject incomplete long prefix");
+        replica.write(full[0], 13u);
+        const auto page = full[last];
+        full[last] = cold;
+        S16_CHECK(!replica.covers(full.data(), full.size(), prefix, count), "reject cold final write page");
+        full[last] = page;
+        const WholePassKey warm{count, 1, 0, 16384, true, true, count >= sp16_min_rows(nullptr), true};
+        auto owner = warm;
+        owner.use_mla_replica = false;
+        S16_CHECK((owner < warm) != (warm < owner), "warm local graph must not replay an owner exchange");
+    }
+    S16_CHECK(replica.covers(full.data(), full.size(), 32744u, 24u) &&
+              !replica.covers(full.data(), full.size(), 32745u, 24u),
+              "default hot pool includes exactly 32768 physical slots");
+}
+
+void test_ragged_prefill_plans() {
+    using namespace s16;
+    constexpr uint32_t automatic = UINT32_MAX;
+    static_assert(prefill_rs_slices(511, automatic) == 1 && prefill_rs_slices(511, 4) == 1);
+    static_assert(prefill_rs_slices(512, automatic) == 4 && prefill_rs_slices(1023, automatic) == 4);
+    using s16::kernels::MoeTilePolicy;
+    static_assert(!moe_mixed_tiles(MoeTilePolicy::Auto, 33u) && !moe_mixed_tiles(MoeTilePolicy::Auto, 63u));
+    static_assert(moe_mixed_tiles(MoeTilePolicy::Auto, 64u) && moe_mixed_tiles(MoeTilePolicy::Auto, 996u));
+    static_assert(!moe_mixed_tiles(MoeTilePolicy::Narrow, 996u));
+    static_assert(prefill_rs_slices(1024, automatic) == 4 && prefill_rs_slices(4800, automatic) == 4);
+    static_assert(prefill_rs_slices(4800, 0) == 1 && prefill_rs_slices(4800, 1) == 1);
+    static_assert(prefill_rs_slices(4800, 2) == 2 && prefill_rs_slices(996, 4) == 4);
+    static_assert(prefill_rs_slices(4800, 3) == 1 && prefill_rs_slices(4800, 8) == 1);
+    for (uint32_t rows : {996u, 3395u, 3971u, 4800u}) {
+        const uint32_t aligned = rows / 64u * 64u;
+        const uint32_t snaps[] = {16u, aligned - 16u, aligned};
+        const uint32_t bad[] = {16u, aligned - 1u, aligned};
+        S16_CHECK(kda_wy_rows(rows, snaps) == aligned && kda_wy_rows(rows, bad) == 0u,
+                  "WY requires 16-row checkpoints only inside the aligned prefix");
+        if (aligned < rows) {
+            const uint32_t tail[] = {aligned, aligned + 1u, rows};
+            S16_CHECK(kda_wy_rows(rows, tail) == aligned,
+                      "linear tail checkpoints leave the WY interior eligible");
+        }
+        const uint32_t width = S16_K31_HIDDEN_SIZE / prefill_rs_slices(rows, automatic);
+        S16_CHECK(width % 128u == 0u && width * prefill_rs_slices(rows, automatic) == S16_K31_HIDDEN_SIZE,
+                  "projection strips span H exactly in complete output tiles");
+    }
+    constexpr uint32_t no_snaps[3]{};
+    static_assert(kda_wy_rows(63, no_snaps) == 0 && kda_wy_rows(4800, no_snaps) == 4800);
+    static_assert(kda_wy_rows(3395, no_snaps) == 3392 && kda_wy_rows(996, no_snaps) == 960);
+    static_assert(kda_wy_rows(3971, no_snaps) == 3968);
+}
+
+// Fold the local attention result, gather A and B in prompt order and
+// exercise a small SiTU FFN with one intermediate channel per TP rank.
+// Return the next attention's hidden rows and saved prefixes in prompt order.
+std::vector<uint16_t> prefill_ffn_handoff(
+    s16::PrefillMode mode, uint32_t m, uint32_t split,
+    const std::vector<s16::bf16_t>& attention, std::vector<s16::bf16_t> bank,
+    uint32_t requested_strips = UINT32_MAX)
+{
+    using namespace s16;
+    constexpr uint32_t world = 16u, dim = 4u, blocks = 2u;
+    const uint32_t local = sp_rows(0u, m, 0u).local;
+    const uint32_t ffn_cut = mode == PrefillMode::Dual ? split : 0u;
+    std::vector<bf16_t> running(attention.size()), result(attention.size()), next(attention.size());
+    bf16_t norm[dim], proj[dim], weights[world][3][dim];
+    uint64_t seed = 5611u;
+    for (auto& x : norm) x = bf16_t::from_float(rand_uniform(seed, 0.7f, 1.2f));
+    for (auto& x : proj) x = bf16_t::from_float(rand_uniform(seed, -0.25f, 0.25f));
+    for (auto& tp : weights)
+        for (auto& row : tp)
+            for (auto& x : row) x = bf16_t::from_float(rand_uniform(seed, -0.5f, 0.5f));
+
+    auto aggregate = [&](const SpRows& shard, uint32_t rank, bool snapshot, bf16_t* dst) {
+        const size_t off = size_t(rank * local + shard.local_first) * dim;
+        uint32_t nvb = 1u;
+        kernels::emulate_attn_res_fused_aggregate(
+            (snapshot ? result : attention).data() + off, running.data() + off, bank.data() + off * blocks,
+            nvb, snapshot, norm, proj, norm, nullptr, dst, nullptr, nullptr, shard.valid, dim, blocks);
+        S16_CHECK(nvb == (snapshot ? 2u : 1u), "both parts enter FFN with matching residual history");
+    };
+    for (uint32_t first = 0u; first < m;) {
+        const uint32_t count = !first && ffn_cut ? ffn_cut : m - first;
+        std::vector<bf16_t> hidden(count * dim), act(count * world);
+        const uint32_t ffn_split = mode == PrefillMode::Hybrid ? split : 0u;
+        for (uint32_t offset = 0; offset < count;) {
+            const uint32_t part = !offset && ffn_split ? ffn_split : count - offset;
+            for (uint32_t rank = 0; rank < world; ++rank) {
+                const auto sh = sp_rows(first + offset, part, rank);
+                aggregate(sh, rank, false, hidden.data() + (offset + sh.base) * dim);
+                for (uint32_t i = 0; i < sh.valid; ++i) {
+                    const auto dst = kernels::sp_ffn_output_row(offset + sh.base + i, count, ffn_split);
+                    const auto expected = ffn_split ? rank * local + sh.local_first + i : sh.base + i;
+                    S16_CHECK(dst == expected,
+                              "projection returns each prompt row to its attention owner");
+                }
+            }
+            offset += part;
+        }
+        for (uint32_t row = 0; row < count; ++row) {
+            for (uint32_t rank = 0; rank < world; ++rank) {
+                float gate = 0.0f, up = 0.0f;
+                for (uint32_t d = 0; d < dim; ++d) {
+                    const float x = hidden[row * dim + d].to_float();
+                    gate += x * weights[rank][0][d].to_float();
+                    up += x * weights[rank][1][d].to_float();
+                }
+                act[row * world + rank] = bf16_t::from_float(cpu_ref::situ_scalar_f32(
+                    bf16_t::from_float(gate).to_float(), bf16_t::from_float(up).to_float()));
+            }
+        }
+        const uint32_t strips = ffn_cut ? 1u : prefill_rs_slices(count, requested_strips);
+        const uint32_t width = dim / strips;
+        const uint32_t padded = sp_rows(first, count, 0u).local * world;
+        std::vector<bf16_t> rx(padded * dim);
+        for (uint32_t row = 0; row < count; ++row) {
+            const auto packet = kernels::sp_ffn_output_row(row, count, ffn_split);
+            S16_CHECK(packet < count, "only the end of the last strip shard may be padding");
+            for (uint32_t s = 0; s < strips; ++s) {
+                for (uint32_t d = 0; d < width; ++d) {
+                    float partial[world];
+                    for (uint32_t tp = 0; tp < world; ++tp)
+                        partial[tp] = bf16_t::from_float(act[row * world + tp].to_float() *
+                            weights[tp][2][s * width + d].to_float()).to_float();
+                    rx[(s * padded + packet) * width + d] = bf16_t::from_float(canonical_tree_sum_f32_16(partial));
+                }
+            }
+        }
+        for (uint32_t rank = 0; rank < world; ++rank) {
+            const auto sh = sp_rows(first, count, rank);
+            for (uint32_t i = 0; i < sh.valid; ++i) {
+                const auto dst = (rank * local + sh.local_first + i) * dim;
+                for (uint32_t s = 0; s < strips; ++s)
+                    std::copy_n(rx.data() + (s * padded + sh.base + i) * width, width, result.data() + dst + s * width);
+            }
+        }
+        first += count;
+    }
+    std::vector<uint16_t> gathered(m * dim * 2u);
+    for (uint32_t first = 0u; first < m;) {
+        const uint32_t count = !first && split ? split : m - first;
+        for (uint32_t rank = 0; rank < world; ++rank) {
+            const auto sh = sp_rows(first, count, rank);
+            aggregate(sh, rank, true, next.data() + (rank * local + sh.local_first) * dim);
+        }
+        for (uint32_t row = first; row < first + count; ++row) {
+            const auto pos = sp_rows(first, count, 0u).packet_row(row, local);
+            for (uint32_t d = 0; d < dim; ++d) {
+                gathered[row * dim + d] = next[pos * dim + d].bits;
+                gathered[(m + row) * dim + d] = bank[(pos * blocks + 1u) * dim + d].bits;
+            }
+        }
+        first += count;
+    }
+    return gathered;
+}
+
+// Exercise the same partition, checkpoint mapping and row permutation used
+// by the runner, with real host WY arithmetic on all 16 rank shards.
+void test_dual_prefill_16rank() {
+    using namespace s16;
+    constexpr auto hybrid = PrefillMode::Hybrid;
+    static_assert(sp16_min_rows(nullptr) == 64u && sp16_min_rows("96") == 96u);
+    static_assert(sp16_min_rows("96x") == 64u && sp16_min_rows("257") == 64u);
+    static_assert(prefill_mode(nullptr) == hybrid && prefill_mode("1") == hybrid);
+    static_assert(prefill_mode("0") == PrefillMode::Unsplit && prefill_mode("2") == PrefillMode::Dual);
+    static_assert(prefill_mode("20") == hybrid && prefill_mode("") == hybrid);
+    static_assert(!prefill_split_rows(1023, hybrid, true, false, false, 1));
+    static_assert(!prefill_split_rows(1024, hybrid, true, false, true, 1));
+    static_assert(!prefill_split_rows(1024, hybrid, true, true, false, 1));
+    static_assert(!prefill_split_rows(1024, hybrid, true, false, false, 2));
+    static_assert(!prefill_split_rows(1024, hybrid, false, false, false, 1));
+    static_assert(prefill_split_rows(4800, hybrid, true, false, false, 1) == 2368u);
+    static_assert(prefill_split_rows(3395, hybrid, true, false, false, 1) == 1664u);
+
+    constexpr uint32_t world = 16u, dim = 4u;
+    uint64_t seed = 4701u;
+    for (uint32_t m : {1024u, 1025u, 3395u, 4800u}) {
+        const auto cut = prefill_split_rows(m, hybrid, true, false, false, 1u);
+        const uint32_t local = (m + 15u) / 16u;
+        const PrefillSpan span{3u, 0u, m, {cut - 16u, cut, m}, {2u, 0u, 1u}};
+        std::vector<float> q(m * dim), k(m * dim), v(m * dim), g(m * dim), beta(m, 0.25f);
+        for (size_t i = 0; i < q.size(); ++i) {
+            q[i] = rand_uniform(seed, -0.25f, 0.25f);
+            k[i] = rand_uniform(seed, -0.25f, 0.25f);
+            v[i] = rand_uniform(seed);
+            g[i] = rand_uniform(seed, -0.25f, -0.01f);
+        }
+        // Each TP rank carries its own recurrent state between launches.
+        auto run = [&](const char* setting) {
+            const auto mode = prefill_mode(setting);
+            const uint32_t a = prefill_split_rows(m, mode, true, false, false, 1u);
+            S16_CHECK(a == (mode == PrefillMode::Unsplit ? 0u : cut), "attention partition matches mode");
+            std::vector<float> state(world * dim * dim, 0.125f), output(world * m * dim);
+            for (uint32_t rank = 0; rank < world; ++rank)
+                state[rank * dim * dim] = float(rank + 1u) / 128.0f;
+            std::array<uint32_t, 3> checkpoints{};
+            std::vector<bf16_t> packets(local * world * dim, bf16_t::from_bits(0xffffu));
+            std::vector<bf16_t> bank(packets.size() * 2u);
+            for (uint32_t first = 0u; first < m;) {
+                const auto count = !first && a ? a : m - first;
+                const auto part = prefill_slice(span, first, count);
+                for (uint32_t j = 0; j < 3u && part.snap_rows[j]; ++j)
+                    checkpoints[part.snap_ids[j]] = first + part.snap_rows[j];
+                for (uint32_t rank = 0; rank < world; ++rank) {
+                    const size_t off = size_t(first) * dim;
+                    kernels::emulate_kda_chunk_wy_prefill(q.data() + off, k.data() + off, v.data() + off,
+                        g.data() + off, beta.data() + first, state.data() + rank * dim * dim,
+                        output.data() + rank * m * dim + off, count, 1u, dim);
+                }
+                for (uint32_t rank = 0; rank < world; ++rank) {
+                    const auto shard = sp_rows(first, count, rank);
+                    S16_CHECK(shard.local_first + shard.local <= local, "no additional residual bank rows");
+                    for (uint32_t i = 0; i < shard.valid; ++i) {
+                        const auto row = first + shard.base + i;
+                        const auto dest = rank * local + shard.local_first + i;
+                        for (uint32_t d = 0; d < dim; ++d) {
+                            float partial[world];
+                            for (uint32_t src = 0; src < world; ++src)
+                                partial[src] = bf16_t::from_float(output[(src * m + row) * dim + d]).to_float();
+                            packets[dest * dim + d] = bf16_t::from_float(canonical_tree_sum_f32_16(partial));
+                            bank[dest * dim * 2u + d] = bf16_t::from_float(v[row * dim + d]);
+                        }
+                    }
+                }
+                first += count;
+            }
+            auto gathered = prefill_ffn_handoff(mode, m, a, packets, bank);
+            if (mode == PrefillMode::Hybrid) {
+                for (const auto strips : {1u, 2u})
+                    S16_CHECK(gathered == prefill_ffn_handoff(mode, m, a, packets, bank, strips),
+                              "single RX and two or four projection strips preserve both attention inputs");
+            }
+            S16_CHECK((checkpoints == std::array<uint32_t, 3>{cut, m, cut - 16u}), "preserve snapshot ID and position");
+            output.insert(output.end(), state.begin(), state.end());
+            return std::make_pair(std::move(output), std::move(gathered));
+        };
+        const auto unsplit = run("0");
+        for (const auto* setting : {"1", "2"}) {
+            const auto split = run(setting);
+            S16_CHECK(std::memcmp(unsplit.first.data(), split.first.data(), unsplit.first.size() * sizeof(float)) == 0,
+                      "S16_PREFILL_DUAL_MB preserves all KDA rows and final state bits");
+            S16_CHECK(unsplit.second == split.second, "SP16 preserves all BF16 FFN residuals, taps and next hidden rows");
+        }
+    }
+}
+
+void test_dsa_scorer_routing() {
+    using namespace s16;
+    constexpr auto topo = S16ClusterTopology::default_spark16();
+    constexpr uint64_t positions = dsa_query_positions(topo);
+    const auto source = [](uint64_t map, uint32_t slice) { return (map >> (4u * slice)) & 15u; };
+    for (uint32_t rank = 0; rank < 16u; ++rank) {
+        const auto group = topo.entry(rank).island_group;
+        const auto scorers = dsa_scorer_ranks(topo, rank);
+        S16_CHECK(source(positions, rank) == topo.entry(rank).island_pos,
+                  "prefill sends each scorer only its own query rows");
+        for (uint32_t pos = 0; pos < 8u; ++pos) {
+            const auto scorer = source(scorers, pos);
+            S16_CHECK(topo.entry(scorer).island_group == group && source(positions, scorer) == pos,
+                      "each replica reads all eight top-k slices from its own island");
+        }
+    }
+}
+
+void test_sp_shard_layout() {
+    using namespace s16::kernels;
+    constexpr uint32_t h = S16_K31_HIDDEN_SIZE;
+    constexpr uint32_t shard = 5u * h / 16u;
+    static_assert(shard == 2240u && sp_latent_bytes(224u) == 232u);
+    static_assert(sp_latent_bytes(224u) - 224u == 8u);
+    for (uint32_t rows : {96u, 97u, 113u, 255u, 256u, 4800u}) {
+        const uint32_t local = (rows + 15u) / 16u;
+        // Follow the 224-column shard through the source/destination transpose.
+        std::vector<size_t> records(size_t(16u) * local * 16u, SIZE_MAX);
+        for (uint32_t r = 0; r < rows; ++r) {
+            for (uint32_t d = 0; d < 16u; ++d) {
+                const size_t packet = sp_packet_row(d, local, r % local);
+                records[size_t(r / local) * 16u * local + packet] = size_t(r) * 3584u + d * 224u;
+            }
+        }
+        for (uint32_t d = 0; d < 16u; ++d) {
+            for (uint32_t r = 0; r < 16u * local; ++r) {
+                const size_t index = (size_t(r / local) * 16u + d) * local + r % local;
+                S16_CHECK(records[index] == (r < rows ? size_t(r) * 3584u + d * 224u : SIZE_MAX),
+                          "SP receive preserves source rows and excludes padding");
+            }
+        }
+        // Every vector of a tap must map to the same FC column even when
+        // the shard crosses a plane boundary and the last rank is empty.
+        for (uint32_t tap = 0; tap < 5u; ++tap) {
+            for (uint32_t col = 0; col < h; col += 8u) {
+                const uint32_t flat = tap * h + col;
+                for (uint32_t row : {0u, local - 1u}) {
+                    const size_t src = sp_tap_element(rows, row, h, flat);
+                    S16_CHECK(src == (size_t(tap) * rows + row) * h + col,
+                              "SP tap uses the full planar stride");
+                    const size_t dst = sp_packet_row(flat / shard, local, row) * shard + flat % shard;
+                    S16_CHECK(dst / (shard * local) == flat / shard && dst % shard == flat % shard,
+                              "SP tap lands in its FC shard");
+                }
+            }
+        }
+    }
+}
+
+struct ProfileClock {
+    static inline std::chrono::microseconds time{};
+    static auto now() { return time; }
+};
+
+void test_boundary_profile() {
+    using namespace std::chrono_literals;
+    using namespace s16;
+    S16_CHECK(!profile_rank(0, nullptr, "1") && !profile_rank(0, "0", "1") &&
+              profile_rank(0, "1", nullptr) && !profile_rank(1, "1", "0") && profile_rank(15, "1", "1"),
+              "boundary profiling is opt-in and rank selective");
+    struct TestDoorbell {
+        bool wait_ready() { ProfileClock::time += 2us; return true; }
+        bool acknowledge() { ProfileClock::time += 3us; return true; }
+        bool finish() { ProfileClock::time += 7us; return true; }
+    } doorbell;
+    const uint32_t steps[] = {4, 5};
+    double stages = 0;
+    BoundaryProfile result;
+    const bool ok = result.measure<ProfileClock>(doorbell, steps,
+        [](uint32_t delay) { ProfileClock::time += std::chrono::microseconds(delay); return true; },
+        [&](uint32_t, double us) { stages += us; });
+    S16_CHECK(ok && result.gpu_wait_us == 4 && result.coll_us == 9 && result.ack_us == 6 &&
+              result.finish_us == 7 && stages == 19, "doorbell timers exclude the final signal from GPU wait");
+}
+
 /* 8. Run Static sm_121a SASS/PTX & Kernel Hygiene Auditor (+ Negative Selftests) */
 void test_static_sm121_kernel_auditor() {
     const int rc = std::system("python3 tools/audit_sm121_kernels.py --selftest");
@@ -984,17 +1609,26 @@ void test_static_sm121_kernel_auditor() {
 int main() {
     test_sm121_hardware_planners_and_smem_bounds();
     test_m16n8k32_mxfp8_mxfp4_and_scale_swizzles();
+    test_moe_rounding();
+    test_dense_layout_and_grids();
     test_bf16_m16n8k16_and_mxfp8_dense_emul();
     test_kda_delta_log_tree_and_chunk_wy();
     test_certified_lmhead_4bit_exactness();
     test_moe_lpt_4bucket_scheduler();
     test_16way_sharded_gpu_sampling_and_tree_verify_parity();
+    test_decode_invariants();
+    test_mla_replica_coverage();
+    test_ragged_prefill_plans();
+    test_dual_prefill_16rank();
+    test_dsa_scorer_routing();
+    test_sp_shard_layout();
+    test_boundary_profile();
     test_static_sm121_kernel_auditor();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_cuda_host_launchers FAILED with %d failure(s)\n", g_failures);
         return 1;
     }
-    std::printf("[PASS] test_cuda_host_launchers: all 8 sm_121a tile/swizzle/KDA/LM-head/sharded-sampling/auditor suites green!\n");
+    std::printf("[PASS] test_cuda_host_launchers: all 17 sm_121a, decode, profiling and auditor suites green!\n");
     return 0;
 }

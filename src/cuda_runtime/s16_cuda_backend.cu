@@ -67,7 +67,7 @@ struct CudaVmmApi {
 #endif
 
 /* ============================================================================
- * 2. GB10 LPDDR5x UMA Safety Floor Guard (/proc/meminfo MemAvailable >= 8 GiB)
+ * 2. GB10 LPDDR5x UMA Safety Floor Guard (/proc/meminfo MemAvailable > 10 GiB)
  * ============================================================================ */
 
 uint64_t query_linux_mem_available_bytes() noexcept {
@@ -525,13 +525,17 @@ bool S16CudaMultiStreamRuntime::begin_segment_capture(int32_t bucket_idx, uint32
     auto& vec = seg_graphs_[static_cast<size_t>(bucket_idx)];
     if (seg_idx >= vec.size()) vec.resize(static_cast<size_t>(seg_idx) + 1u);
     auto& sl = vec[seg_idx];
+    segment_bytes_ -= sl.pinned_bytes;
+    sl.pinned_bytes = 0u;
     if (sl.exec)  { (void)cudaGraphExecDestroy(sl.exec); sl.exec  = nullptr; }
     if (sl.graph) { (void)cudaGraphDestroy(sl.graph);    sl.graph = nullptr; }
     sl.valid = false;
     return cudaStreamBeginCapture(compute_stream_, cudaStreamCaptureModeThreadLocal) == cudaSuccess;
 }
 
-bool S16CudaMultiStreamRuntime::end_segment_capture(int32_t bucket_idx, uint32_t seg_idx) noexcept {
+bool S16CudaMultiStreamRuntime::end_segment_capture(int32_t bucket_idx, uint32_t seg_idx,
+                                                     size_t available_bytes, bool complete,
+                                                     uint64_t uma_floor) noexcept {
     if (!initialized_ || bucket_idx < 0 ||
         static_cast<size_t>(bucket_idx) >= sm121::kNumGraphBuckets) {
         return false;
@@ -543,11 +547,19 @@ bool S16CudaMultiStreamRuntime::end_segment_capture(int32_t bucket_idx, uint32_t
         sl.graph = nullptr;
         return false;
     }
-    if (cudaGraphInstantiate(&sl.exec, sl.graph, 0ULL) != cudaSuccess || !sl.exec) {
+#ifdef S16_DIRECT
+    const size_t bytes = direct::graph_pinned_bytes(sl.graph);
+#else
+    const size_t bytes = 0u;
+#endif
+    if (!complete || bytes > available_bytes || (bytes && !verify_uma_allocation_headroom(bytes, uma_floor)) ||
+        cudaGraphInstantiate(&sl.exec, sl.graph, 0ULL) != cudaSuccess || !sl.exec) {
         (void)cudaGraphDestroy(sl.graph);
         sl.graph = nullptr;
         return false;
     }
+    sl.pinned_bytes = bytes;
+    segment_bytes_ += bytes;
     sl.valid = true;
     return true;
 }
@@ -578,6 +590,7 @@ void S16CudaMultiStreamRuntime::destroy_bucket(size_t idx) noexcept {
     }
     bucket_valid_[idx] = false;
     for (auto& sl : seg_graphs_[idx]) {
+        segment_bytes_ -= sl.pinned_bytes;
         if (sl.exec)  { (void)cudaGraphExecDestroy(sl.exec); sl.exec  = nullptr; }
         if (sl.graph) { (void)cudaGraphDestroy(sl.graph);    sl.graph = nullptr; }
         sl.valid = false;

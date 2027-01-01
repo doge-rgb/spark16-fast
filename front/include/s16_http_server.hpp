@@ -189,7 +189,9 @@ private:
         bool smooth_sse,
         std::shared_ptr<PaceStreamHandle>& out_stream);
 
-    s16_metrics_t snapshot_metrics() const;
+    void refresh_metrics();
+    void latch_failure(s16_status_t status);
+    s16_metrics_t snapshot_metrics(uint64_t* sensor_ms = nullptr) const;
     uint64_t pending_requests();
 
     s16_api_table_t     api_{};
@@ -206,6 +208,7 @@ private:
     uint16_t            bound_port_ = 0u;
     std::atomic<bool>   running_{false};
     std::atomic<bool>   stop_flag_{false};
+    std::atomic<s16_status_t> fatal_status_{S16_OK};
 
     /* Engine Driver queue */
     mutable std::mutex                             driver_mu_;
@@ -219,6 +222,7 @@ private:
     /* Cached engine metrics refreshed exclusively by driver thread (0 TSan races!) */
     mutable std::mutex                             metrics_mu_;
     s16_metrics_t                                  cached_metrics_{};
+    uint64_t                                       cached_sensor_ms_ = 0u;
 
     /* Accept & HTTP worker pool */
     std::mutex                                     conn_mu_;

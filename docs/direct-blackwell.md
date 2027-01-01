@@ -35,6 +35,137 @@ weight-upload alias, asynchronous staging, elastic remapping, dependent grids,
 `/proc/<pid>/maps` separately. A static audit or a smoke test cannot establish
 which libraries were loaded into a serving process.
 
+### Decode parity
+
+Above 2,048 visible tokens, the DSA selector can run on a peer when the
+batch has at least eight rows and the row count times the bucketed score
+stride exceeds 393,216 during decode. Up to 24 rows at a stride of 16,384
+fit in one local score tile, avoiding an index gather per MLA layer.
+Prefill still splits at 131,072 scores. Each peer stores
+its own copy of the index keys, including keys created before the first
+long query. With replicated Q-A, the owner's 1,504-column front projection
+includes KV-A and selects two K partitions. Selecting four partitions
+from the peer's 928 physical columns would change the FP32 order and
+could change a rounded key or gate and thus the top-2,048 cutoff.
+
+All ranks use the owner's K order for the shared index projections.
+With replication enabled every peer also projects KV-A and its local
+gate using the owner schedule. With replication off a peer keeps its
+original separate gate reduction. The long scorer and the radix selector both
+walk the same ancestor path. Siblings occupy KV storage but have no
+position in the score array. Packed decode also keeps the eight owner
+attention splits above 32 rows, with a batch-wide stride between ways.
+
+On 16-rank K3.1 MXFP8 runs the two island owners broadcast packed KV-A,
+scales and layer norm into the other ranks' existing weight slabs. Each
+rank keeps its three authoritative layers and mirrors the first 512
+physical pages of the other 21 layers. The default pool uses
+21 × 32,768 × 656 = 451,411,968 bytes, rounded to 432 MiB by Direct. A
+640 MiB headroom vote and a second allocation vote must both succeed.
+The second vote follows prefill workspace provisioning.
+
+Decode and contiguous prefills below 256 rows check every span's active
+pages, including the new writes, and the committed prefix of each page.
+Copying or accepting data from outside the mirror invalidates the
+affected entries until rewritten. A covered batch runs six BF16 heads
+per rank, skipping 24 query gathers and 24 result scatters. Each rank
+scores short batches locally. Split scoring gathers the selected physical
+indices and reorders them by island position. Local prefill follows the
+owner's prefill reduction order. Larger prefills and uncovered batches
+use the authoritative owner path and refresh in-range writes.
+
+With replicated KDA F-A and a packed MXFP8 F-B matrix of rank 128,
+the convolution CTA quantizes one F-A row and performs four K32 MMA
+steps per output channel. It rounds to BF16 before applying the gate.
+Layer probes retain the separate projection.
+
+At startup, the MXFP8 packer permutes each full K64 section of a weight
+row in place. Lane `t` in a quad reads words `t, t+4, t+8, t+12` as a single
+16-byte vector. A trailing K32 retains its original order. Prefill stages
+those same vectors with `cp.async`. The activation and scale layouts stay
+unchanged. At decode each octet loads two 128-byte rows and prefetches
+the next pair before the current MMA. Four lane exchanges recover the
+prepacked fragments, preserving the row offsets of fused slices.
+
+The target LM head defaults to BF16 even with `--dense-mxfp8`. DSpark can
+use a separate MXFP8 proposal head. With `S16_LMHEAD_BF16=0` and
+`--dense-mxfp8`, the target and draft share a packed 10,240 × 7,168 head
+with 75,694,080 weight and scale bytes per rank. This changes target
+precision and can change tokens. Probe mode preserves the original weights.
+
+The default Q-A shard uses 96 physical columns and selects
+the same two K partitions as the 1,536-column projection. Ranks gather
+192 bytes per row while projecting the independent MLA front. RMSNorm
+uses the replicated path's eight consecutive BF16 values per thread.
+
+The first applicable row selects the decode layout. Each split processes
+four consecutive K32 blocks per iteration. FP32 partials are added in
+split order. Packed batches above 32 rows repeat the 32-row tile.
+
+| Projection width and reduction length | Column warps at M ≤ 16 | Column warps at M > 16 | K partitions |
+| --- | ---: | ---: | ---: |
+| N ≤ 512 and K ≥ 2,048 | 1 | 1 | 8 |
+| N ≤ 1,024 and K ≥ 512 | 1 | 2 | 4 |
+| K ≥ 1,024 | 2 | 4 | 2 |
+| Remaining shapes | 4 | 4 | 1 |
+
+Each warp reuses its register-resident weights across one or two 16-row
+fragments. Shared activation buffers are private to each split. Eight-way
+splits alternate K64 halves to keep the total, including FP32 partials,
+within 40,960 bytes per CTA. Fused activation producers retain the BF16
+rounding before computing block scales. The scale stride rounds up to
+four bytes with `0x7f` padding.
+
+For up to 16 tokens, a bit per token identifies each expert's rows.
+The CSR builder compacts active experts in local ID order and scatters
+rows in token order. Each expert fits one M tile. The automatic EP2 path
+reads singleton activations directly and prefetches two weight stripes
+ahead. At M=1 the persistent grids have at most 120 W13 and 280 W2 CTAs.
+
+Above 16 tokens, the CSR builder orders active experts by descending row
+count, breaking ties by local ID. It records the length of
+the prefix with at least 33 rows and clears independent W13 and W2 tickets
+for the wide prefix and narrow tail. The automatic policy runs only the
+narrow queue below 64 batch rows. Both queues write the original
+token and top-k slot. The final combine adds contributions in ascending
+expert order.
+
+For experimental EP1/TP16, each of the 16 active experts at M=1 has six W13 tiles.
+W2 loads three aligned 16-bit scale pairs from each 96-byte weight row's
+separate scale plane. Each warp accumulates two N8 panels through six
+K32 steps in ascending order. Singleton decode reads activations directly.
+Larger tiles alternate shared activation buffers without a split-K sum.
+
+For EP2/TP8, W13 quantizes each 32-column group within one CTA. W2
+assigns each output to one warp for all three 128-channel atoms. Each
+warp accumulates in ascending K order across all
+[tile sizes](kimi-k31-math.md#moe-tile-selection-on-gb10). For batches of
+up to 16 rows, two adjacent eight-column panels share one activation
+fragment. The narrow queue uses one panel per warp in larger batches.
+The wide queue pairs panels 64 columns apart for 128 columns per CTA.
+It prefetches both weight vectors and copies the next four activation
+blocks into alternate shared memory while computing the current four.
+Each 12-byte activation scale row uses three aligned 32-bit loads.
+
+Prepared EP8/TP2 decode batches of up to 16 rows retain paired W13
+CTAs. Each writes 16 FP32 SiTU values per row into W2 scratch. The last
+arrival quantizes both halves with one block-32 scale. The CSR counters
+hold the arrival bits.
+
+Finite BF16 queries have zero BF16 conversion residual. The owner and
+local prefill paths keep both terms of the scaled probability and use
+50 MMA instructions per 16-key step. The owner uses 45,312 bytes of
+shared memory per CTA and local prefill uses 39,424. The owner's register
+allocation still limits residency to one CTA per SM.
+
+`make BACKEND=direct test-direct-gpu-parity` exercises the projections,
+page-crossing fork, grouped experts and owner merge on the device. For
+the production `chinese_qa` comparison, hold the weights, prompt, prefill
+slices, prefix reuse, seed and sampling configuration fixed. Compare the
+generated token IDs at widths 1 and 24 through termination. Record the
+first unequal position as well as the final SHA-256. The local regression
+tests do not establish which token first differed in the archived run.
+
 ## Compiler and ABI
 
 [direct_host.py](../scripts/direct_host.py) generates a device-only source with
@@ -83,19 +214,20 @@ time and [device.hpp](../src/direct/device.hpp) dispatches by driver major.
   be registered with each RDMA protection domain. Only the CPU issues NIC
   doorbells. The GPU-ready and CPU-done words occupy a separate pinned page.
 - [queue.hpp](../src/direct/queue.hpp) waits for the executable's previous
-  ticket, patches its sequence numbers and fills the reserved GPFIFO slots.
-  Replay advances GPPut by one entry and rings the MMIO doorbell. A producer's
-  QMD `RELEASE0` publishes the ready sequence. Empty segments use a GPFIFO
-  release. After observing that sequence and completing the collective, the
-  CPU calls `advance_segment` to publish exactly one more entry and ring the
-  doorbell again. No GPU command polls the CPU acknowledgement word.
+  ticket, patches the ready and acknowledgement sequence numbers and
+  publishes the whole pass with one GPPut update and one MMIO doorbell.
+  A producer's QMD `RELEASE0` publishes the ready sequence. Empty segments
+  use a GPFIFO release. Each following segment begins with a low-word
+  semaphore acquire. The CPU releases it with a store after the collective.
+  The runner rebases both words before the sequence would wrap.
 - If the producer chains to independent work, the next entry waits on the
   tail's private completion word before launching its root. Otherwise the
-  ready signal already covers all work in that segment. During abort, the
-  queue replaces the next unpublished entry with a completion command that
-  retires the replay after the current producer or tail finishes. Later
-  segments never run. Queue retirement uses a separate 64-bit sequence.
-  Final and eager signals allow the host to rebase immediately.
+  ready signal already covers all work in that segment. A failed
+  pre-submitted collective leaves the acquire blocked, disables the channel
+  group and requires an engine restart. Generic graphs and stepped whole
+  passes publish one entry per acknowledgement and can retire a failed
+  prefix without running its consumers. Queue retirement uses a separate
+  64-bit sequence.
 
 ## Collective memory qualification
 
@@ -132,8 +264,7 @@ host source tree. Use `S16_SMOKE_DIRECT=cached` to test the experimental
 mapping. Omitting the variable runs the CPU-only transport smoke test.
 
 ```sh
-S16_SRC_ROOT=/var/tmp/spark16-fast-build S16_SMOKE_DIRECT=pin \
-    S16_DIRECT_RETAIN_L1=1 ./rdma_smoke.sh
+S16_SRC_ROOT=/var/tmp/spark16-fast-build S16_SMOKE_DIRECT=pin ./rdma_smoke.sh
 ```
 
 In Direct mode the script also checks a 28 MiB all-reduce, 14 and 28 MiB
@@ -141,15 +272,22 @@ reduce-scatters and two versions of a 2,048-row MXFP8 hidden-state gather.
 The staged and registered gather timings exclude the preceding reduce-scatter.
 Each rank checks every gathered byte before contributing to the next round.
 
-## Registered prefill gather
+## Sequence-parallel prefill exchanges
 
 For SP16, the first sixteenth of the registered RX plane holds the local
 BF16 reduce-scatter result. The remaining space can receive a compressed
-hidden or latent gather. The local CPU copies its own and its direct
-partner's shards into place. Each switch peer writes its two shards into
+hidden gather or a destination-specific latent exchange. The local CPU
+copies its own and its direct partner's shards into place. Each switch peer writes its two shards into
 their final rank positions, one per rail. The host waits for both flags
-from every peer before acknowledging the GPU. BF16, tap-bearing and
-oversized packets keep the staged path.
+from every peer before acknowledging the GPU. BF16 and oversized gathers
+keep the staged path.
+
+After latent normalization each source sends 224 MXFP8 values, seven
+scales and one padding byte per local row to each destination. The five
+BF16 DSpark tap planes stay local until the final layer. A single staged
+all-to-all then delivers each rank's 2,240 columns of the concatenated FC
+input. A shard can cross a tap boundary. Both exchanges return rows in
+source order. The tap packer restores prompt order before the GEMM.
 
 The GPU finishes reading each gather before publishing the next
 reduce-scatter input. A rank must receive that input from all seven switch
@@ -158,13 +296,98 @@ partner exchanges data through private ring slots. Keep this ordering when
 reusing the registered destination. Ordinary back-to-back gathers lack the
 intervening synchronization.
 
-## Dependent launch boundaries
+Direct splits a single text span of at least 1,024 SP16 rows into A
+and B unless probes are enabled or a rank disables the split. A ends at
+`(rows / 2) & ~63`. For 4,800 rows the lengths are 2,368 and 2,432.
+For 3,395 rows they are 1,664 and 1,731. A needs no wire padding.
+Both halves share the original activation, residual and collective
+allocations. The final tap exchange returns A and B together per rank,
+and the sample comes from B.
+
+In the default hybrid mode, the CPU reduces B's attention output while
+the GPU prepares A's FFN input. The GPU prepares B's input during A's
+hidden gather. On MoE layers the GPU also runs each half's routed down
+and shared gate/up projections, overlapping B's hidden gather and A's
+latent gather. The host drains only B's latent gather before the full
+expert pass. On dense layers it drains B's hidden gather instead.
+
+The two gather results have separate source strides. The GPU unpacks
+them in prompt order alongside the shared activations and router choices.
+The full output projection writes each strip directly to the residual
+bank's `[A_rank, B_rank]` row order. Only the end of B needs padding.
+If the receive plane doubles as gather staging, the runner preserves
+the output in projection scratch until both halves have consumed it.
+
+Mode 2 pipelines both attention and FFN in two halves through each layer.
+Mode 0 keeps both stages together in one batch. With profiling enabled,
+`split_rows` reports the size of A, `dual_mb` reports the effective mode
+and `replica` identifies local MLA. Use elapsed time to compare modes
+because fabric transfers can overlap compute. The FFN interval includes
+the host's work on the second attention reduction.
+
+For hybrid and unsplit prefills the GPU can write consecutive column strips of
+the hidden projection into the existing TX plane. Strip `s+1` is submitted
+before the CPU waits on strip `s` and runs its reduce-scatter. Each strip
+keeps rank-major rows, the unsliced reduction order and zero padding at
+the end of the batch. The GPU assembles the RX strips in projection
+scratch before AttnRes. Split DSA sends the query rows for each scorer
+to both islands with a destination-specific all-to-all.
+
+Eligible single-span KDA prefills run WY on complete 64-row chunks and
+resume the linear recurrence on the remainder. An interior snapshot off
+a 16-row boundary selects the full linear path for both halves. Each
+half uses local snapshot positions and preserves the original IDs.
+The first three rows of B read the convolution history written by A.
+
+## Verification graphs and lexical drafts
 
 With graphs and OwnerCache enabled and no visual input or layer probes,
 the runner captures exact row counts through 256 for verification and 255
-for prefill. Large prefill uses exact span lengths for packet sizing, which
-are absent from the graph cache key. An unavailable or failed
-capture falls back to the eager path. Inside a captured segment, adjacent
+for prefill. The 96-entry LRU preserves odd widths. Its KDA capacity rounds
+the largest verification span up to 1, 4, 8, 16, 24 or 32 steps. The
+device reads exact counts and parents from the current metadata. A span
+of two to four nodes therefore stages 6,304 bytes. Large prefill uses
+exact span lengths for packet sizing, which are absent from the graph
+cache key. An unavailable or failed capture falls back to the eager path.
+
+The runner allocates split-K partials in its state slab before either
+capture mode starts. The allocation survives the capture thread and every
+graph that uses it. Growing DSA score storage evicts affected long-context
+graphs first. A recoverable segment capture error retries eagerly.
+
+The cache key distinguishes local and owner MLA. Target and DSpark graphs
+share a 320 MiB budget for rounded QMD and command buffer allocations.
+Direct discards fallback segments first, then evicts the least recently
+used target, draft block, Markov or chain graph. A failed capture can
+retry on a later step. Startup warms short-context widths 1 through 16, 18, 20, 22, 24,
+28, 32 and 40, plus widths 1, 8, 12, 16 and 24 with a 16,384-token score stride,
+subject to model limits and UMA headroom. From 22 rows, startup targets
+eight active slots where available. A balanced eight-slot batch can reuse
+the larger KDA tile captured for ragged trees. New whole-pass graphs must leave at least
+10 GiB plus 64 MiB of headroom. Unseen or evicted shapes can
+still trigger capture. The `[direct-state]` profile reports the replica, extra
+draft ring storage and total startup graph charges per rank.
+
+For one active slot, a seven-token primary draft can continue at offsets
+7 and 14 if the tree allows at least 15 and 22 nodes respectively. The
+driver checks prefix survival and the final token's probability and
+conditional confidence. Each [extension](speculative-tree-dspark.md#reservations-and-admission)
+must improve predicted tokens per millisecond including draft cost.
+The driver distributes the selected offset to all ranks. The existing
+21-row proposal suffix already includes the third block's 8,960 bytes
+per K3.1 slot and per snapshot on each rank.
+
+Skipping DSpark requires every active slot to have an exact literal
+suffix of at least six tokens, initial confidence of at least 0.92 and
+enough continuation to cover the draft depth. Each fresh copy is capped
+at seven proposed tokens plus the root. Only slots that committed at
+least five outputs on their immediately preceding lexical step can grow
+to 24 rows. A neural step resets that history. A full eight-row hit leaves
+room for a 24-row hit in the 32-entry pending tap buffer.
+
+## Dependent launch boundaries
+
+Inside a captured segment, adjacent
 `S16_LAUNCH_KERNEL` launches can use PDL when the successor has exactly one
 parent, its immediate predecessor, and that predecessor has one child.
 The builder assigns up to 2,047 latch IDs per graph (`0x40..0x83e`). Further
@@ -176,9 +399,9 @@ work retains an ordinary dependent QMD link. The first grid after an acquire
 starts from a fresh PCAS. Dependent links use `CWD_MEMBAR_TYPE=3`, and
 the ready signal uses `RELEASE_MEMBAR_TYPE=1`. The first grid invalidates all
 caches selected by the builder. Every segment root invalidates shader and
-texture data. Interior grids reuse immutable constants. The optional
-`S16_DIRECT_RETAIN_L1` experiment also suppresses the two ordinary data
-invalidations on those interior grids. Latch invalidation remains enabled.
+texture data. Interior grids reuse immutable constants. Only PDL consumers
+with an assigned latch can defer shader and texture invalidation to latch
+acquisition. All other grids invalidate both data caches at launch.
 
 On a PDL link the predecessor enables programmatic pre-exit and arrives at a
 latch on completion. The successor waits on the same latch with shader and
@@ -191,11 +414,29 @@ execution while keeping dependent global memory reads behind completion.
 
 | Environment | Effect |
 | --- | --- |
-| `S16_PROFILE=1` | Sample the CPU time spent retiring prior work, patching payloads and submitting a graph every 128 replays |
+| `S16_MLA_REPLICA_TOKENS` | Default 32,768, rounded down to 64-token pages and capped at 512 pages. Set 0 for OwnerCache alone |
+| `S16_MOE_EP1_TP16` | Default 0 stops at EP2/TP8. Set 1 for the experimental DAC shuffle to EP1/TP16 |
+| `S16_LMHEAD_BF16` | Default 1 keeps the target head BF16. Set 0 with `--dense-mxfp8` to share the packed head with DSpark |
+| `S16_MOE_EP2_TP8` | Default 1 on eligible EP8/TP2 packs. Set 0 on all ranks to keep the original layout |
+| `S16_PREFILL_DUAL_MB` | Default 1 pipelines attention and FFN input through routed down, then runs one full expert pass. Set 0 for unsplit or 2 to split the entire layer |
+| `S16_SP16_MIN_ROWS` | Default 64. Rank zero broadcasts the decision. Valid thresholds are 1–256 |
+| `S16_PREFILL_RS_SLICES` | For hybrid and unsplit passes, default 4 from 512 rows. Set 2 to halve the slice count or 0 or 1 to disable |
+| `S16_REDUCE_POOL_THREADS` | GB10 defaults to 7 Cortex-X925 helpers for bulk work. Set 0–8. Jobs below 32,768 elements use at most 3 helpers |
+| `S16_AR16_TWOHOP_MAX_BYTES` | Default 7168 selects two hops up to 7 KiB. Set 0 to force three hops |
+| `S16_DIRECT_STEPPED=1` | Publish one whole-pass segment at a time and allow prefix retirement after abort |
+| `S16_REDUCE_POOL_MIN_ELEMS` | Set a common threshold for all reductions. Full reductions default to 4,096 elements |
+| `S16_REDUCE_SUBTREE8_MIN_ELEMS` | Override the eight-way threshold. Default 4,096 elements |
+| `S16_REDUCE_FINAL2_MIN_ELEMS` | Override the final two-way threshold. Default 4,096 elements |
+| `S16_MLA_QA_SHARD` | Default 1 shards Q-A. Set 0 on all 16 ranks to replicate it. Ranks reject mismatches at startup |
+| `S16_DSPARK_GUMBEL_DRAFT` | Default 1 couples stochastic draft proposals to the target Philox stream. Set 0 for greedy proposals |
+| `S16_DSPARK_CONF_MODE` | Default `cond`. Other modes are `raw_conf`, `raw_q` and `legacy_cum` |
+| `S16_DSPARK_MAX_BLOCKS` | Default 3. Set 1 to disable extensions or 2 to allow only the first gated extension |
+| `S16_PROFILE=1` | Log forward and fabric timings on rank 0 and sample graph submission every 128 replays |
+| `S16_PROFILE_ALL_RANKS=1` | With profiling enabled, log forward and fabric timings on every rank |
 | `S16_DIRECT_TRACE=1` | Log submission, graph size, PDL edge count and sequence numbers |
 | `S16_DISABLE_PDL=1` | Keep ordinary dependencies for every edge |
 | `S16_DIRECT_FORCE_CACHED=1` | Probe cached collective data. Known to fail the coherence check on both tested driver versions |
-| `S16_DIRECT_RETAIN_L1=1` | Skip ordinary shader and texture data invalidation inside captured segments |
+| `S16_DIRECT_RETAIN_L1=0` | Restore ordinary shader and texture data invalidation inside captured segments |
 | `S16_DIRECT_FULL_INVALIDATE=1` | Restore all ordinary graph invalidations, overriding `S16_DIRECT_RETAIN_L1` |
 | `S16_DIRECT_SYNC=1` | Submit and synchronize eager kernels individually. Collective graph replay stays asynchronous so the calling thread can acknowledge RDMA work. |
 
@@ -206,3 +447,11 @@ covers FIFO writes, barriers and MMIO. Their sum is `host_us`, the CPU time
 inside replay. The measurement ends immediately after ringing the first
 doorbell. It excludes later doorbells, the CPU's collective loop and the
 current graph's GPU completion.
+
+Use `rank=` and the starting collective sequence `seq=` to match `[forward]` and
+`[fabric]` lines across ranks. Whole-graph forwards report disjoint host
+intervals. `gpu_wait_us` covers waiting for the GPU to publish ready signals,
+`coll_us` covers collective calls, `ack_us` covers acknowledgements and
+segment advances, and `finish_us` covers final graph completion. The per-op
+fabric times and layer timings overlap these intervals. Avoid adding them
+to the boundary totals.

@@ -37,7 +37,7 @@ extern "C" {
 #define S16_GB10_VRM_PACE_HOLD_C           81.5f
 #define S16_GB10_VRM_COOLDOWN_RESUME_C     79.5f
 #define S16_GB10_VRM_HARD_TRIP_C           85.5f
-#define S16_GB10_UMA_SAFE_FLOOR_BYTES      (8ULL << 30) /* minimum MemAvailable after allocation */
+#define S16_GB10_UMA_SAFE_FLOOR_BYTES      (10ULL << 30) /* MemAvailable must exceed this after allocation */
 #define S16_SPARK00_FREE_ROOT_GUARD_BYTES  (16ULL << 30)/* spark-00 ~24.4 GiB root disk guard */
 
 /* ============================================================================
@@ -139,7 +139,7 @@ extern "C" {
 #define S16_K31_MXFP4_GROUP_SIZE           32u
 
 /* Companion DSpark Draft Model (Inferact/Kimi-K3.1-Pro-DSpark, 62 BF16 Tensors) */
-#define S16_DSPARK_NUM_TAPS                5u     /* 0-indexed target layers [76, 80, 84, 88, 92] */
+#define S16_DSPARK_NUM_TAPS                5u     /* 0-indexed target layers [75, 79, 83, 87, 91] */
 #define S16_DSPARK_FUSION_IN_DIM           35840u /* 5 * 7168 */
 #define S16_DSPARK_NUM_LAYERS              5u
 #define S16_DSPARK_HIDDEN_SIZE             7168u
@@ -535,11 +535,11 @@ typedef struct S16ModelConfig {
 
         c.has_dspark                 = 1u;
         c.dspark_num_taps            = S16_DSPARK_NUM_TAPS;
-        c.dspark_tap_layers[0]       = 76u;
-        c.dspark_tap_layers[1]       = 80u;
-        c.dspark_tap_layers[2]       = 84u;
-        c.dspark_tap_layers[3]       = 88u;
-        c.dspark_tap_layers[4]       = 92u;
+        c.dspark_tap_layers[0]       = 75u;
+        c.dspark_tap_layers[1]       = 79u;
+        c.dspark_tap_layers[2]       = 83u;
+        c.dspark_tap_layers[3]       = 87u;
+        c.dspark_tap_layers[4]       = 91u;
         c.dspark_num_layers          = S16_DSPARK_NUM_LAYERS;
         c.dspark_hidden_size         = S16_DSPARK_HIDDEN_SIZE;
         c.dspark_intermediate_size   = S16_DSPARK_INTERMEDIATE_SIZE;

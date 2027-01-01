@@ -138,29 +138,6 @@ __global__ void s16_dsa_bypass_topk_kernel(
  *    across 32 indexer heads (2 x m16) x 64 KV keys per CTA tile (8 x n8), K=128!
  * ============================================================================ */
 
-/* Keep the tree path compact. Rank by position in that path, then use the
- * same lookup to gather the index key and to emit the selected MLA address.
- * No masked siblings are read or allocated score slots. */
-__device__ __forceinline__ uint32_t dsa_physical_token(
-    const uint32_t* page_table, const DsaPagedBatch& batch,
-    uint32_t q, uint32_t visible_len, uint32_t index)
-{
-    if (batch.rows != nullptr) {
-        uint32_t row = batch.row_offset + q;
-        const uint32_t slot = static_cast<uint32_t>(batch.rows[row].slot);
-        page_table += static_cast<size_t>(slot) * batch.pages_per_slot;
-        if (batch.slot_seq_lens && batch.rows[row].parent_row >= 0 &&
-            index >= batch.slot_seq_lens[slot]) {
-            for (uint32_t n = visible_len - 1u - index; n != 0u; --n) {
-                row = static_cast<uint32_t>(batch.rows[row].parent_row);
-            }
-            index = static_cast<uint32_t>(batch.rows[row].pos);
-        }
-    }
-    return page_table ? page_table[index / kKvPageTokens] * kKvPageTokens + index % kKvPageTokens
-                      : index;
-}
-
 // Between the short-path address builder and the long-path selector the
 // 8 KiB output of each long query is available. Keep its packed query there
 // for the duration of the score kernel. Short rows retain their addresses.
@@ -853,9 +830,10 @@ cudaError_t launch_owner_mla_unpack_weights(
 // in ascending input-channel order, even on the single-token decode path.
 template <bool Absorb, uint32_t Rows>
 __global__ void s16_owner_mla_projection_kernel(
-    const bf16_t* __restrict__ raw_q, const float* __restrict__ latent,
+    const bf16_t* __restrict__ in_bf16, const float* __restrict__ latent,
     const bf16_t* __restrict__ weights, const bf16_t* __restrict__ gates,
-    float* __restrict__ query, bf16_t* __restrict__ gated,
+    float* __restrict__ query, bf16_t* __restrict__ out_bf16,
+    fp8_e4m3_t* __restrict__ out_fp8, ue8m0_t* __restrict__ out_sc,
     uint32_t count, uint32_t heads, uint32_t k, uint32_t n, uint32_t pe)
 {
     constexpr uint32_t max_k = Absorb ? 256u : S16_K31_KV_LORA_RANK;
@@ -867,16 +845,18 @@ __global__ void s16_owner_mla_projection_kernel(
     for (uint32_t m = 0; m < Rows; ++m) {
         const size_t head = static_cast<size_t>(row + m) * heads + h;
         for (uint32_t d = threadIdx.x; d < k; d += blockDim.x) {
-            if constexpr (Absorb) {
-                x[m][d] = row + m < count ? raw_q[head * (k + pe) + d].to_float() : 0.0f;
-            } else {
-                x[m][d] = row + m < count ? latent[head * k + d] : 0.0f;
-            }
+            const size_t idx = head * (Absorb ? k + pe : k) + d;
+            x[m][d] = row + m >= count ? 0.0f :
+                (Absorb || in_bf16 ? in_bf16[idx].to_float() : latent[idx]);
         }
         if constexpr (Absorb) {
             if (blockIdx.z == 0u && row + m < count) {
-                for (uint32_t d = threadIdx.x; d < pe; d += blockDim.x)
-                    query[head * (n + pe) + n + d] = raw_q[head * (k + pe) + k + d].to_float();
+                for (uint32_t d = threadIdx.x; d < pe; d += blockDim.x) {
+                    const bf16_t rope = in_bf16[head * (k + pe) + k + d];
+                    const size_t idx = head * (n + pe) + n + d;
+                    if (query) query[idx] = rope.to_float();
+                    if (out_bf16) out_bf16[idx] = rope;
+                }
             }
         }
     }
@@ -895,57 +875,75 @@ __global__ void s16_owner_mla_projection_kernel(
         if (row + m >= count) continue;
         const size_t head = static_cast<size_t>(row + m) * heads + h;
         if constexpr (Absorb) {
-            query[head * (n + pe) + col] = acc[m];
+            const size_t idx = head * (n + pe) + col;
+            if (query) query[idx] = acc[m];
+            if (out_bf16) out_bf16[idx] = bf16_t::from_float(acc[m]);
         } else {
             const size_t idx = head * n + col;
             const float sigmoid = 1.0f / (1.0f + expf(-gates[idx].to_float()));
-            gated[idx] = bf16_t::from_float(acc[m] * sigmoid);
+            const bf16_t gated = bf16_t::from_float(acc[m] * sigmoid);
+            if (out_bf16) out_bf16[idx] = gated;
+            if (out_fp8) sm121::warp_store_bf16_mxfp8_rm(
+                gated, out_fp8, out_sc, row + m, h * n + col, heads * n);
         }
     }
 }
 
 template <bool Absorb>
 static cudaError_t launch_owner_mla_projection(
-    const bf16_t* raw_q, const float* latent, const bf16_t* weights, const bf16_t* gates,
-    float* query, bf16_t* gated, uint32_t count, uint32_t heads, uint32_t k, uint32_t n,
+    const bf16_t* in_bf16, const float* latent, const bf16_t* weights, const bf16_t* gates,
+    float* query, bf16_t* out_bf16, fp8_e4m3_t* out_fp8, ue8m0_t* out_sc,
+    uint32_t count, uint32_t heads, uint32_t k, uint32_t n,
     uint32_t pe, cudaStream_t stream)
 {
     if (!count) return cudaSuccess;
-    if (!heads || !weights || !k || !n || k > (Absorb ? 256u : S16_K31_KV_LORA_RANK) ||
-        (Absorb ? (!raw_q || !query) : (!latent || !gates || !gated))) return cudaErrorInvalidValue;
+    if (!heads || !weights || !k || !n || k > (Absorb ? 256u : S16_K31_KV_LORA_RANK))
+        return cudaErrorInvalidValue;
+    if constexpr (Absorb) {
+        if (!in_bf16 || (!query && !out_bf16)) return cudaErrorInvalidValue;
+    } else {
+        if ((!in_bf16 && !latent) || !gates || (!out_bf16 && !out_fp8) ||
+            (!!out_fp8 != !!out_sc) || (out_fp8 && (n & 31u))) return cudaErrorInvalidValue;
+    }
     const uint32_t threads = count > 32u ? 128u : (Absorb ? 64u : 32u);
     const uint32_t cols = (n + threads - 1u) / threads;
     if (count <= 2u) {
         const dim3 grid(heads, count, cols);
         S16_LAUNCH_KERNEL((s16_owner_mla_projection_kernel<Absorb, 1u>), grid, threads, 0u, stream,
-                          raw_q, latent, weights, gates, query, gated, count, heads, k, n, pe);
+                          in_bf16, latent, weights, gates, query, out_bf16, out_fp8, out_sc,
+                          count, heads, k, n, pe);
     } else if (count <= 32u && heads * cols * ((count + 3u) / 4u) < 2u * sm121::kNumSms) {
         // Split independent query rows when the four-row grid is thin.
         const dim3 grid(heads, (count + 1u) / 2u, cols);
         S16_LAUNCH_KERNEL((s16_owner_mla_projection_kernel<Absorb, 2u>), grid, threads, 0u, stream,
-                          raw_q, latent, weights, gates, query, gated, count, heads, k, n, pe);
+                          in_bf16, latent, weights, gates, query, out_bf16, out_fp8, out_sc,
+                          count, heads, k, n, pe);
     } else {
         const dim3 grid(heads, (count + 3u) / 4u, cols);
         S16_LAUNCH_KERNEL((s16_owner_mla_projection_kernel<Absorb, 4u>), grid, threads, 0u, stream,
-                          raw_q, latent, weights, gates, query, gated, count, heads, k, n, pe);
+                          in_bf16, latent, weights, gates, query, out_bf16, out_fp8, out_sc,
+                          count, heads, k, n, pe);
     }
     return cudaGetLastError();
 }
 
 cudaError_t launch_owner_mla_absorb(
     const bf16_t* q, const bf16_t* wkc, float* query, uint32_t count, uint32_t heads,
-    uint32_t nope, uint32_t pe, uint32_t rank, cudaStream_t stream)
+    uint32_t nope, uint32_t pe, uint32_t rank, cudaStream_t stream, bf16_t* out_bf16)
 {
     return launch_owner_mla_projection<true>(
-        q, nullptr, wkc, nullptr, query, nullptr, count, heads, nope, rank, pe, stream);
+        q, nullptr, wkc, nullptr, query, out_bf16, nullptr, nullptr,
+        count, heads, nope, rank, pe, stream);
 }
 
 cudaError_t launch_owner_mla_project(
     const float* latent, const bf16_t* wvc_t, const bf16_t* gates, bf16_t* output,
-    uint32_t count, uint32_t heads, uint32_t rank, uint32_t v_dim, cudaStream_t stream)
+    uint32_t count, uint32_t heads, uint32_t rank, uint32_t v_dim, cudaStream_t stream,
+    const bf16_t* in_bf16, fp8_e4m3_t* out_fp8, ue8m0_t* out_sc)
 {
     return launch_owner_mla_projection<false>(
-        nullptr, latent, wvc_t, gates, nullptr, output, count, heads, rank, v_dim, 0u, stream);
+        in_bf16, latent, wvc_t, gates, nullptr, output, out_fp8, out_sc,
+        count, heads, rank, v_dim, 0u, stream);
 }
 
 // OwnerCache shares a single physical KV list across the eight callers.
@@ -959,10 +957,21 @@ struct alignas(16) OwnerMlaPartial {
 static constexpr uint32_t kOwnerDecodeRows = 32u;
 static constexpr uint32_t kOwnerDecodeSplits = 8u;
 
+// Finite BF16 queries supply exact MMA operands. Only a full precision
+// query needs the second BF16 term for each latent and PE fragment.
+template <uint32_t Heads, typename Wire>
+struct OwnerMlaQuery {
+    uint4 pe[Heads / 4][32];
+};
 template <uint32_t Heads>
+struct OwnerMlaQuery<Heads, float> {
+    uint4 pe[Heads / 4][32];
+    uint4 residual[Heads / 4][9][32];
+};
+
+template <uint32_t Heads, typename Wire>
 struct OwnerMlaTile {
     uint4 kv[16][72];                     // 576 unscaled BF16 channels
-    uint4 residual[Heads / 4][9][32];     // low BF16 term of the Q fragments
     union {
         float4 dot[Heads / 16][4][2][32]; // per-block QK, two n8 fragments
         float2 single[256];
@@ -970,9 +979,11 @@ struct OwnerMlaTile {
     };
     float scale[4][16];
     int32_t index[S16_K31_DSA_INDEX_TOPK];
-    uint4 q_pe[Heads / 4][32];
+    OwnerMlaQuery<Heads, Wire> q;
 };
-static_assert(sizeof(OwnerMlaTile<48>) <= sm121::kMaxOptInSmemBytes);
+static_assert(sizeof(OwnerMlaTile<48, float>) <= sm121::kMaxOptInSmemBytes);
+static_assert(sizeof(OwnerMlaTile<48, bf16_t>) == 45312u);
+static_assert(sizeof(OwnerMlaTile<16, bf16_t>) == 39424u);
 
 __device__ __forceinline__ uint32_t owner_mla_head(
     uint32_t h, uint32_t row, uint32_t rows, uint32_t local_heads)
@@ -991,8 +1002,7 @@ __device__ __forceinline__ uint32_t owner_bf16_pair(float x, float y)
 #endif
 }
 
-// Both Q and P*scale are FP32. Retain the rounding residual as a second
-// BF16 MMA operand. Only the unscaled E4M3 values widen exactly.
+// P*scale always requires both BF16 terms, including on the BF16 wire.
 __device__ __forceinline__ uint32_t owner_split_pair(float x, float y, uint32_t& low)
 {
     const uint32_t hi = owner_bf16_pair(x, y);
@@ -1041,11 +1051,18 @@ __device__ __forceinline__ void owner_mma(float4& d, uint4 a, uint32_t b0, uint3
 // Prefetch into the score buffer while tensor cores consume the current V.
 // Copy each 656-byte entry in 41 vectors, including scales and PE.
 // A zero-size source fills a masked key with zero without reading the pool.
-template <uint32_t Heads>
+template <uint32_t Heads, typename Wire>
 __device__ __forceinline__ void owner_prefetch(
-    OwnerMlaTile<Heads>& sm, const MlaFp8TokenEntry* pool, uint32_t base)
+    OwnerMlaTile<Heads, Wire>& sm, const MlaFp8TokenEntry* pool, uint32_t base)
 {
+#ifdef __CUDA_ARCH__
+    // Rematerialize the copy index here. Keeping the prefetch addresses
+    // live across both MMA loops spills at 384 threads per CTA.
+    uint32_t tid;
+    asm volatile("mov.u32 %0, %%tid.x;" : "=r"(tid));
+#else
     const uint32_t tid = threadIdx.x;
+#endif
     #pragma unroll
     for (uint32_t i = tid; i < 16u * 41u; i += Heads * 8u) {
         const uint32_t n = i / 41u;
@@ -1062,8 +1079,8 @@ __device__ __forceinline__ void owner_prefetch(
     }
 }
 
-template <uint32_t Heads>
-__device__ __forceinline__ void owner_stage_kv(OwnerMlaTile<Heads>& sm)
+template <uint32_t Heads, typename Wire>
+__device__ __forceinline__ void owner_stage_kv(OwnerMlaTile<Heads, Wire>& sm)
 {
     const uint32_t tid = threadIdx.x;
     #pragma unroll
@@ -1115,17 +1132,15 @@ __device__ __forceinline__ float owner_softmax(
     return rescale;
 }
 
-// Match the former BF16 -> FP32 input cast and FP32 -> BF16 output cast
-// exactly. Keep owner_split_pair and every residual MMA in both variants.
-template <typename Wire>
-__device__ __forceinline__ float2 owner_load_pair(const Wire* src)
+__device__ __forceinline__ uint32_t owner_load_query(const float* src, uint32_t& low)
 {
-    if constexpr (std::is_same_v<Wire, float>) {
-        return *reinterpret_cast<const float2*>(src);
-    } else {
-        const uint32_t pair = *reinterpret_cast<const uint32_t*>(src);
-        return make_float2(bits_to_f32_hd(pair << 16u), bits_to_f32_hd(pair & 0xffff0000u));
-    }
+    const float2 v = *reinterpret_cast<const float2*>(src);
+    return owner_split_pair(v.x, v.y, low);
+}
+
+__device__ __forceinline__ uint32_t owner_load_query(const bf16_t* src)
+{
+    return *reinterpret_cast<const uint32_t*>(src);
 }
 
 template <typename Out>
@@ -1160,7 +1175,7 @@ void s16_owner_shared_mla_kernel(
     OwnerMlaPartial* __restrict__ partial, uint32_t rows, uint32_t topk, float scale)
 {
     static_assert(Heads == 16u || Heads == 32u || Heads == 48u);
-    // One MMA group services the six local heads for parallel prefill.
+    // One MMA group services the six local heads for prefill and replica decode.
     // Mask stores for the unused lanes without diverging at CTA barriers.
     constexpr bool local = Heads == 16u;
     constexpr uint32_t live_heads = local ? 6u : Heads;
@@ -1168,10 +1183,11 @@ void s16_owner_shared_mla_kernel(
     // With row in grid.y even 65535 rows * 48 heads * 576 fits in uint32_t.
     constexpr uint32_t local_heads = local ? live_heads : Heads / 8u;
     S16_EXTERN_SHARED_BYTES(raw_tile);
-    auto& sm = *reinterpret_cast<OwnerMlaTile<Heads>*>(raw_tile);
+    auto& sm = *reinterpret_cast<OwnerMlaTile<Heads, Wire>*>(raw_tile);
     // Schedule longer causal prefixes first. Each row keeps its original
     // interleaved splits and writes to its original output and merge slots.
-    const uint32_t row = rows - 1u - blockIdx.y;
+    // rows is the way stride. gridDim.y is the local scratch tile.
+    const uint32_t row = gridDim.y - 1u - blockIdx.y;
     const uint32_t split = blockIdx.x;
     const uint32_t splits = gridDim.x;
     const uint32_t tid = threadIdx.x;
@@ -1235,15 +1251,18 @@ void s16_owner_shared_mla_kernel(
         const uint32_t d = (k == 8u ? 512u + block * 16u : block * 128u + k * 16u) + t;
         const auto* x = queries + head0 * 576u + d;
         const auto* y = queries + head1 * 576u + d;
-        const float2 x0 = owner_load_pair(x), x1 = owner_load_pair(x + 8u);
-        const float2 y0 = owner_load_pair(y), y1 = owner_load_pair(y + 8u);
-        uint4 lo;
-        q[k].x = owner_split_pair(x0.x, x0.y, lo.x);
-        q[k].y = owner_split_pair(y0.x, y0.y, lo.y);
-        q[k].z = owner_split_pair(x1.x, x1.y, lo.z);
-        q[k].w = owner_split_pair(y1.x, y1.y, lo.w);
-        if (k == 8u) sm.q_pe[warp][lane] = q[k];
-        sm.residual[warp][k][lane] = lo;
+        if constexpr (std::is_same_v<Wire, float>) {
+            uint4 lo;
+            q[k].x = owner_load_query(x, lo.x);
+            q[k].y = owner_load_query(y, lo.y);
+            q[k].z = owner_load_query(x + 8u, lo.z);
+            q[k].w = owner_load_query(y + 8u, lo.w);
+            sm.q.residual[warp][k][lane] = lo;
+        } else {
+            q[k] = make_uint4(owner_load_query(x), owner_load_query(y),
+                              owner_load_query(x + 8u), owner_load_query(y + 8u));
+        }
+        if (k == 8u) sm.q.pe[warp][lane] = q[k];
     }
 
     float4 acc[16]{};
@@ -1263,14 +1282,15 @@ void s16_owner_shared_mla_kernel(
         #pragma unroll
         for (uint32_t k = 0; k < 8u; ++k) {
             const uint4 kv = owner_load_kv<false>(&sm.kv[key][(block * 16u + k * 2u) ^ swizzle]);
-            const uint4 lo = sm.residual[warp][k][lane];
             owner_mma(score[0], q[k], kv.x, kv.z);
             owner_mma(score[1], q[k], kv.y, kv.w);
-            owner_mma(score[0], lo, kv.x, kv.z);
-            owner_mma(score[1], lo, kv.y, kv.w);
+            if constexpr (std::is_same_v<Wire, float>) {
+                const uint4 lo = sm.q.residual[warp][k][lane];
+                owner_mma(score[0], lo, kv.x, kv.z);
+                owner_mma(score[1], lo, kv.y, kv.w);
+            }
         }
         const uint4 pe = owner_load_kv<false>(&sm.kv[key][(64u + block * 2u) ^ swizzle]);
-        const uint4 pe_lo = sm.residual[warp][8][lane];
         #pragma unroll
         for (uint32_t j = 0; j < 2u; ++j) {
             const uint32_t n = 8u * j + t;
@@ -1278,8 +1298,9 @@ void s16_owner_shared_mla_kernel(
             float4 s = score[j];
             s.x *= sx; s.y *= sy; s.z *= sx; s.w *= sy;
             // PE is already BF16 and must never receive the latent scale.
-            owner_mma(s, sm.q_pe[warp][lane], j ? pe.y : pe.x, j ? pe.w : pe.z);
-            owner_mma(s, pe_lo, j ? pe.y : pe.x, j ? pe.w : pe.z);
+            owner_mma(s, sm.q.pe[warp][lane], j ? pe.y : pe.x, j ? pe.w : pe.z);
+            if constexpr (std::is_same_v<Wire, float>)
+                owner_mma(s, sm.q.residual[warp][8][lane], j ? pe.y : pe.x, j ? pe.w : pe.z);
             sm.dot[group][block][j][lane] = s;
         }
         __syncthreads();
@@ -1327,32 +1348,37 @@ void s16_owner_shared_mla_kernel(
         }
     }
 
-    if (local && h >= live_heads) return;
-    const uint32_t slot = (row * Heads + h) * splits + split;
-    if (partial && block == 0u && t == 0u) {
+#ifdef __CUDA_ARCH__
+    // Recompute output coordinates after the MMA loop. Keeping the head,
+    // lane and row live across it spills registers at 384 threads per CTA.
+    uint32_t out_tid, y_cta, tile_rows;
+    asm volatile("mov.u32 %0, %%tid.x;" : "=r"(out_tid));
+    asm volatile("mov.u32 %0, %%ctaid.y;" : "=r"(y_cta));
+    asm volatile("mov.u32 %0, %%nctaid.y;" : "=r"(tile_rows));
+    const uint32_t out_row = tile_rows - 1u - y_cta;
+#else
+    const uint32_t out_tid = tid, out_row = row;
+#endif
+    const uint32_t out_h = (out_tid >> 7u) * 16u + ((out_tid >> 2u) & 7u);
+    const uint32_t out_block = (out_tid >> 5u) & 3u;
+    const uint32_t out_t = (out_tid & 3u) * 2u;
+    if (local && out_h >= live_heads) return;
+    const uint32_t slot = (out_row * Heads + out_h) * splits + split;
+    if (partial && out_block == 0u && out_t == 0u) {
         partial[slot].maximum = m0;
         partial[slot].sum = sum0;
         partial[slot + 8u * splits].maximum = m1;
         partial[slot + 8u * splits].sum = sum1;
     }
-#if defined(S16_DIRECT_DEVICE) && defined(__CUDA_ARCH__)
-    // Recompute the row at the store. Carrying both query offsets through
-    // the MMA loop spills a register for 48 heads with ptxas 13.5.
-    uint32_t y_cta;
-    asm volatile("mov.u32 %0, %%ctaid.y;" : "=r"(y_cta));
-    const uint32_t out_row = rows - 1u - y_cta;
-    const uint32_t dst0 = owner_mla_head(h, out_row, rows, local_heads);
-    const uint32_t dst1 = local ? dst0 : owner_mla_head(h + 8u, out_row, rows, local_heads);
-#else
-    const uint32_t dst0 = head0, dst1 = head1;
-#endif
+    const uint32_t dst0 = owner_mla_head(out_h, out_row, rows, local_heads);
+    const uint32_t dst1 = local ? dst0 : owner_mla_head(out_h + 8u, out_row, rows, local_heads);
     auto* out0 = owner_output(output, dst0, partial, slot);
     auto* out1 = owner_output(output, dst1, partial, slot + 8u * splits);
     const float inv0 = partial ? 1.0f : 1.0f / sum0;
     const float inv1 = partial ? 1.0f : 1.0f / sum1;
     #pragma unroll
     for (uint32_t j = 0; j < 16u; ++j) {
-        const uint32_t d = block * 128u + j * 8u + t;
+        const uint32_t d = out_block * 128u + j * 8u + out_t;
         const float4 v = acc[j];
         owner_store_pair(out0 + d, make_float2(v.x * inv0, v.y * inv0));
         if (!local) owner_store_pair(out1 + d, make_float2(v.z * inv1, v.w * inv1));
@@ -1364,14 +1390,14 @@ void s16_owner_shared_mla_kernel(
 template <typename Wire>
 __global__ void s16_owner_mla_merge_kernel(
     const OwnerMlaPartial* __restrict__ partial, Wire* __restrict__ output,
-    uint32_t local_heads, uint32_t splits)
+    uint32_t local_heads, uint32_t splits, uint32_t rows, uint32_t pitch)
 {
     static_assert(sm121::kNumSms <= 64u);
     __shared__ float weight[sm121::kNumSms];
     const uint32_t h = blockIdx.x;
     const uint32_t row = blockIdx.y;
     const uint32_t tid = threadIdx.x;
-    const OwnerMlaPartial* src = partial + (static_cast<size_t>(row) * gridDim.x + h) * splits;
+    const OwnerMlaPartial* src = partial + (static_cast<size_t>(row) * pitch + h) * splits;
     if (tid < 32u) {
         const float m0 = tid < splits ? src[tid].maximum : -INFINITY;
         const float m1 = tid + 32u < splits ? src[tid + 32u].maximum : -INFINITY;
@@ -1395,161 +1421,120 @@ __global__ void s16_owner_mla_merge_kernel(
         value.x += w * x.x;
         value.y += w * x.y;
     }
-    const size_t head = owner_mla_head(h, row, gridDim.y, local_heads);
+    const size_t head = owner_mla_head(h, row, rows, local_heads);
     owner_store_pair(output + head * 512u + tid * 2u, value);
 }
 
-#if defined(__CUDACC__) || defined(S16_DIRECT)
-// Prewarm for the largest captured tree with all eight ways of six heads.
-// The buffer cannot grow during capture.
-struct OwnerMlaPool {
-    static constexpr size_t kDefaultBytes =
-        kOwnerDecodeRows * 48u * kOwnerDecodeSplits * sizeof(OwnerMlaPartial);
-    void* buf = nullptr;
-    size_t cap = 0u;
-    int device = -1;
-    bool attrs_ready = false;
+size_t owner_mla_scratch_bytes() noexcept {
+    // Unpacked prefills only split for rows < SM count. In that case
+    // rows * ceil(SMs / rows) is strictly less than twice the SM count.
+    static_assert(2u * sm121::kNumSms <= kOwnerDecodeRows * kOwnerDecodeSplits);
+    return kOwnerDecodeRows * 48u * kOwnerDecodeSplits * sizeof(OwnerMlaPartial);
+}
 
-    ~OwnerMlaPool() {
-        if (buf) (void)cudaFree(buf);
-    }
-
-    cudaError_t ensure_attrs() {
-        if (attrs_ready) return cudaSuccess;
-        cudaError_t err = cudaFuncSetAttribute(
-            s16_owner_shared_mla_kernel<32u, float, float>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize,
-            static_cast<int>(sizeof(OwnerMlaTile<32u>)));
-        if (err != cudaSuccess) return err;
-        err = cudaFuncSetAttribute(
-            s16_owner_shared_mla_kernel<48u, float, float>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize,
-            static_cast<int>(sizeof(OwnerMlaTile<48u>)));
-        if (err != cudaSuccess) return err;
-        err = cudaFuncSetAttribute(
-            s16_owner_shared_mla_kernel<48u, bf16_t, float>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize,
-            static_cast<int>(sizeof(OwnerMlaTile<48u>)));
-        if (err != cudaSuccess) return err;
-        err = cudaFuncSetAttribute(
-            s16_owner_shared_mla_kernel<48u, bf16_t, bf16_t>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize,
-            static_cast<int>(sizeof(OwnerMlaTile<48u>)));
-        if (err != cudaSuccess) return err;
-        err = cudaFuncSetAttribute(
-            s16_owner_shared_mla_kernel<16u, bf16_t, bf16_t>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize,
-            static_cast<int>(sizeof(OwnerMlaTile<16u>)));
-        if (err == cudaSuccess) attrs_ready = true;
-        return err;
-    }
-
-    cudaError_t warm(cudaStream_t stream, size_t min_bytes = kDefaultBytes) {
-        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-        cudaError_t err = cudaStreamIsCapturing(stream, &capture);
-        if (err != cudaSuccess || capture != cudaStreamCaptureStatusNone) return err;
-        int current = 0;
-        err = cudaGetDevice(&current);
-        if (err != cudaSuccess) return err;
-        if (current != device) {
-            if (buf) { (void)cudaFree(buf); buf = nullptr; cap = 0u; }
-            device = current;
-            attrs_ready = false;
-        }
-        err = ensure_attrs();
-        if (err != cudaSuccess) return err;
-        const size_t want = std::max<size_t>(min_bytes, kDefaultBytes);
-        if (cap < want) {
-            if (buf) { (void)cudaFree(buf); buf = nullptr; cap = 0u; }
-            err = cudaMalloc(&buf, want);
-            if (err != cudaSuccess) return err;
-            cap = want;
-        }
-        return cudaSuccess;
-    }
-
-    cudaError_t acquire(void** ptr, size_t bytes, cudaStream_t stream) {
-        *ptr = nullptr;
-        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-        cudaError_t err = cudaStreamIsCapturing(stream, &capture);
-        if (err != cudaSuccess) return err;
-        if (capture != cudaStreamCaptureStatusNone) {
-            if (!attrs_ready || !buf || bytes > cap) return cudaErrorNotSupported;
-            *ptr = buf;
-            return cudaSuccess;
-        }
-        err = warm(stream, bytes);
-        if (err != cudaSuccess) return err;
-        *ptr = buf;
-        return cudaSuccess;
-    }
-};
-
-static thread_local OwnerMlaPool owner_mla_pool;
-#endif
+cudaError_t prepare_owner_mla() {
+    cudaError_t err = cudaFuncSetAttribute(
+        s16_owner_shared_mla_kernel<32u, float, float>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(sizeof(OwnerMlaTile<32u, float>)));
+    if (err != cudaSuccess) return err;
+    err = cudaFuncSetAttribute(
+        s16_owner_shared_mla_kernel<48u, float, float>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(sizeof(OwnerMlaTile<48u, float>)));
+    if (err != cudaSuccess) return err;
+    err = cudaFuncSetAttribute(
+        s16_owner_shared_mla_kernel<48u, bf16_t, float>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(sizeof(OwnerMlaTile<48u, bf16_t>)));
+    if (err != cudaSuccess) return err;
+    err = cudaFuncSetAttribute(
+        s16_owner_shared_mla_kernel<48u, bf16_t, bf16_t>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(sizeof(OwnerMlaTile<48u, bf16_t>)));
+    if (err != cudaSuccess) return err;
+    err = cudaFuncSetAttribute(
+        s16_owner_shared_mla_kernel<16u, bf16_t, bf16_t>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(sizeof(OwnerMlaTile<16u, bf16_t>)));
+    if (err != cudaSuccess) return err;
+    err = cudaFuncSetAttribute(
+        s16_owner_shared_mla_kernel<16u, bf16_t, float>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(sizeof(OwnerMlaTile<16u, bf16_t>)));
+    return err;
+}
 
 template <uint32_t Heads, typename Wire>
 static cudaError_t launch_owner_shared_mla(
     const Wire* queries, const MlaFp8TokenEntry* pool, const int32_t* indices,
-    Wire* output, uint32_t rows, uint32_t topk, float scale, cudaStream_t stream)
+    Wire* output, uint32_t rows, uint32_t topk, float scale, cudaStream_t stream,
+    bool packed_decode, OwnerMlaScratch scratch)
 {
-    constexpr size_t bytes = sizeof(OwnerMlaTile<Heads>);
+    constexpr size_t bytes = sizeof(OwnerMlaTile<Heads, Wire>);
     cudaError_t status = cudaSuccess;
+    // Decode and tree verification must interleave tiles and merge partials
+    // in the same FP32 order for every batch width.
+    const bool decode = packed_decode || rows <= kOwnerDecodeRows;
+    const uint32_t tile = decode ? std::min(kOwnerDecodeRows, rows) : rows;
+    const uint32_t split_limit = decode ? kOwnerDecodeSplits : 1u + (sm121::kNumSms - 1u) / rows;
+    const uint32_t splits = std::min(split_limit, (topk + 15u) / 16u);
+    const size_t need = splits > 1u ? size_t(tile) * Heads * splits * sizeof(OwnerMlaPartial) : 0u;
+
+    // Only standalone eager calls can borrow a temporary. Never capture a
+    // pointer whose lifetime ends at launcher return.
+    struct Temporary {
+        void* ptr = nullptr;
+        cudaStream_t stream;
+        ~Temporary() {
+            if (!ptr) return;
 #if defined(__CUDACC__) || defined(S16_DIRECT)
-    {
+            (void)cudaStreamSynchronize(stream);
+#endif
+            (void)cudaFree(ptr);
+        }
+    } tmp{nullptr, stream};
+    if (!scratch.data) {
+#if defined(__CUDACC__) || defined(S16_DIRECT)
         cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
         status = cudaStreamIsCapturing(stream, &capture);
         if (status != cudaSuccess) return status;
-        if (capture == cudaStreamCaptureStatusNone) {
-            status = owner_mla_pool.warm(stream);
-            if (status != cudaSuccess) return status;
-        } else if (!owner_mla_pool.attrs_ready) {
-            return cudaErrorNotSupported;
-        }
-    }
-#else
-    status = cudaFuncSetAttribute(s16_owner_shared_mla_kernel<Heads, Wire, Wire>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes));
-    if (status != cudaSuccess) return status;
+        if (capture != cudaStreamCaptureStatusNone) return cudaErrorNotSupported;
 #endif
-
-    // Decode and tree verification must interleave tiles and merge partials
-    // in the same FP32 order for every batch width.
-    const bool decode = rows <= kOwnerDecodeRows;
-    const uint32_t split_limit = decode ? kOwnerDecodeSplits : 1u + (sm121::kNumSms - 1u) / rows;
-    uint32_t splits = std::min(split_limit, (topk + 15u) / 16u);
-    OwnerMlaPartial* partial = nullptr;
-#if defined(__CUDACC__) || defined(S16_DIRECT)
-    static_assert(kOwnerDecodeRows * Heads * kOwnerDecodeSplits * sizeof(OwnerMlaPartial)
-                  <= OwnerMlaPool::kDefaultBytes);
-    if (splits > 1u) {
-        const size_t size = static_cast<size_t>(rows) * Heads * splits * sizeof(OwnerMlaPartial);
-        status = owner_mla_pool.acquire(reinterpret_cast<void**>(&partial), size, stream);
-        if (!decode && (status == cudaErrorNotSupported || status == cudaErrorMemoryAllocation)) {
-            partial = nullptr;
-            splits = 1u;
-            status = cudaSuccess;
-        } else if (status != cudaSuccess) {
-            return status;
+        status = prepare_owner_mla();
+        if (status != cudaSuccess) return status;
+        if (need && (status = cudaMalloc(&tmp.ptr, need)) != cudaSuccess) return status;
+        scratch = {tmp.ptr, need};
+    }
+    if (need > scratch.bytes) return cudaErrorInvalidValue;
+    auto* partial = need ? static_cast<OwnerMlaPartial*>(scratch.data) : nullptr;
+    constexpr uint32_t local_heads = Heads == 16u ? 6u : Heads / 8u;
+    constexpr uint32_t live_heads = Heads == 16u ? 6u : Heads;
+    // Reuse one 32-row partial buffer for packed decode. The way-major
+    // stride remains the full batch, even for a one-row final tile.
+    for (uint32_t base = 0; base < rows; base += tile) {
+        const uint32_t count = std::min(rows - base, tile);
+        const dim3 grid(splits, count);
+        const size_t head = static_cast<size_t>(base) * local_heads;
+        const auto* q = queries + head * 576u;
+        const auto* ids = indices + static_cast<size_t>(base) * topk;
+        auto* dst = output + head * 512u;
+        if (partial) {
+            S16_LAUNCH_KERNEL((s16_owner_shared_mla_kernel<Heads, Wire, float>), grid, Heads * 8u, bytes, stream,
+                              q, pool, ids, nullptr, partial, rows, topk, scale);
+        } else {
+            S16_LAUNCH_KERNEL((s16_owner_shared_mla_kernel<Heads, Wire, Wire>), grid, Heads * 8u, bytes, stream,
+                              q, pool, ids, dst, nullptr, rows, topk, scale);
         }
-    }
-#endif
-    const dim3 grid(splits, rows);
-    if (partial) {
-        // Every split writes only FP32 numerators and metadata. The merge
-        // below performs the single final cast for the BF16 wire.
-        S16_LAUNCH_KERNEL((s16_owner_shared_mla_kernel<Heads, Wire, float>), grid, Heads * 8u, bytes, stream,
-                          queries, pool, indices, nullptr, partial, rows, topk, scale);
-    } else {
-        S16_LAUNCH_KERNEL((s16_owner_shared_mla_kernel<Heads, Wire, Wire>), grid, Heads * 8u, bytes, stream,
-                          queries, pool, indices, output, nullptr, rows, topk, scale);
-    }
-    status = cudaGetLastError();
-    if (partial && status == cudaSuccess) {
-        const dim3 merge_grid(Heads, rows);
-        S16_LAUNCH_KERNEL(s16_owner_mla_merge_kernel<Wire>, merge_grid, 256u, 0u, stream,
-                          partial, output, Heads / 8u, splits);
         status = cudaGetLastError();
+        if (status != cudaSuccess) return status;
+        if (partial) {
+            const dim3 merge_grid(live_heads, count);
+            S16_LAUNCH_KERNEL(s16_owner_mla_merge_kernel<Wire>, merge_grid, 256u, 0u, stream,
+                              partial, dst, local_heads, splits, rows, Heads);
+            status = cudaGetLastError();
+            if (status != cudaSuccess) return status;
+        }
     }
     return status;
 }
@@ -1796,9 +1781,9 @@ cudaError_t launch_mla_local_prefill(
     if (!queries || !packet || !indices || !pool || !output || !rows || rows > UINT16_MAX)
         return cudaErrorInvalidValue;
     constexpr uint32_t topk = S16_K31_DSA_INDEX_TOPK;
-    constexpr size_t bytes = sizeof(OwnerMlaTile<16u>);
+    constexpr size_t bytes = sizeof(OwnerMlaTile<16u, bf16_t>);
 #if defined(__CUDACC__) || defined(S16_DIRECT)
-    const auto attrs = owner_mla_pool.ensure_attrs();
+    const auto attrs = prepare_owner_mla();
     if (attrs != cudaSuccess) return attrs;
 #endif
     const uint32_t n = rows * topk;
@@ -1814,9 +1799,11 @@ cudaError_t launch_mla_local_prefill(
     return cudaGetLastError();
 }
 
-cudaError_t launch_owner_sparse_mla_bf16(
+template <uint32_t Heads>
+static cudaError_t launch_sparse_mla_bf16(
     const bf16_t* queries, const MlaFp8TokenEntry* pool, const int32_t* indices,
-    bf16_t* output, uint32_t rows, uint32_t topk, cudaStream_t stream)
+    bf16_t* output, uint32_t rows, uint32_t topk, cudaStream_t stream, bool packed_decode,
+    OwnerMlaScratch scratch)
 {
     if (!rows) return cudaSuccess;
     if (!queries || !pool || !indices || !output || !topk || topk > S16_K31_DSA_INDEX_TOPK ||
@@ -1824,7 +1811,23 @@ cudaError_t launch_owner_sparse_mla_bf16(
         reinterpret_cast<uintptr_t>(queries) % alignof(uint32_t) ||
         reinterpret_cast<uintptr_t>(output) % alignof(uint32_t)) return cudaErrorInvalidValue;
     const float scale = 1.0f / sqrtf(static_cast<float>(S16_K31_QK_HEAD_DIM));
-    return launch_owner_shared_mla<48u>(queries, pool, indices, output, rows, topk, scale, stream);
+    return launch_owner_shared_mla<Heads>(queries, pool, indices, output, rows, topk, scale, stream, packed_decode, scratch);
+}
+
+cudaError_t launch_owner_sparse_mla_bf16(
+    const bf16_t* queries, const MlaFp8TokenEntry* pool, const int32_t* indices,
+    bf16_t* output, uint32_t rows, uint32_t topk, cudaStream_t stream, bool packed_decode,
+    OwnerMlaScratch scratch)
+{
+    return launch_sparse_mla_bf16<48u>(queries, pool, indices, output, rows, topk, stream, packed_decode, scratch);
+}
+
+cudaError_t launch_local_sparse_mla_bf16(
+    const bf16_t* queries, const MlaFp8TokenEntry* pool, const int32_t* indices,
+    bf16_t* output, uint32_t rows, uint32_t topk, cudaStream_t stream, bool packed_decode,
+    OwnerMlaScratch scratch)
+{
+    return launch_sparse_mla_bf16<16u>(queries, pool, indices, output, rows, topk, stream, packed_decode, scratch);
 }
 
 cudaError_t launch_owner_sparse_mla(
@@ -1839,16 +1842,10 @@ cudaError_t launch_owner_sparse_mla(
     uint32_t qk_nope_dim,
     uint32_t qk_pe_dim,
     uint32_t index_topk,
-    cudaStream_t stream)
+    cudaStream_t stream, bool packed_decode,
+    OwnerMlaScratch scratch)
 {
-    if (!num_queries) {
-#if defined(__CUDACC__) || defined(S16_DIRECT)
-        if (joined_ways == 8u && kv_lora_rank == 512u && (local_heads == 4u || local_heads == 6u)) {
-            return owner_mla_pool.warm(stream);
-        }
-#endif
-        return cudaSuccess;
-    }
+    if (!num_queries) return cudaSuccess;
     if (!joined_ways || !local_heads) return cudaSuccess;
     if (qk_pe_dim > S16_K31_QK_ROPE_HEAD_DIM) return cudaErrorInvalidValue;
     const float scale = 1.0f / sqrtf(static_cast<float>(qk_nope_dim + qk_pe_dim));
@@ -1859,10 +1856,10 @@ cudaError_t launch_owner_sparse_mla(
         reinterpret_cast<uintptr_t>(d_joined_outputs) % alignof(float2) == 0u) {
         if (local_heads == 4u)
             return launch_owner_shared_mla<32u>(d_joined_queries, d_mla_kv_pool, d_phys_topk,
-                d_joined_outputs, num_queries, index_topk, scale, stream);
+                d_joined_outputs, num_queries, index_topk, scale, stream, packed_decode, scratch);
         if (local_heads == 6u)
             return launch_owner_shared_mla<48u>(d_joined_queries, d_mla_kv_pool, d_phys_topk,
-                d_joined_outputs, num_queries, index_topk, scale, stream);
+                d_joined_outputs, num_queries, index_topk, scale, stream, packed_decode, scratch);
     }
     const dim3 grid(local_heads, num_queries, joined_ways);
     if (kv_lora_rank == S16_K31_KV_LORA_RANK) {

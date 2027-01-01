@@ -3,6 +3,7 @@
 #include "s16_direct.hpp"
 #include "s16_direct_coherency.hpp"
 #include "direct_image.hpp"
+#include "../src/direct/queue.hpp"
 #include <array>
 #include <chrono>
 #include <cstdio>
@@ -137,6 +138,44 @@ void wait_for(Doorbell *db, u64 target, cudaStream_t stream) {
         }
     }
 }
+// Inspect the actual pinned records built by Queue::build. Run this in a
+// fresh process for each value of S16_DISABLE_PDL, read at queue creation.
+void test_graph_l1(Doorbell *db) {
+    const auto *copy = direct::lookup("s16_copy_bytes");
+    CHECK(copy && copy->arg_size == 52);
+    constexpr unsigned latch_limit = 0x83e - 0x40 + 1;
+    constexpr unsigned grids = latch_limit + 6;
+    const bool disabled = direct::enabled("S16_DISABLE_PDL");
+    const char *retain = std::getenv("S16_DIRECT_RETAIN_L1");
+    const bool reuse = !direct::enabled("S16_DIRECT_FULL_INVALIDATE") && (!retain || std::strcmp(retain, "0"));
+    u64 args[] = {u64(&db->via), u64(&db->source), 8, 8, 8, 1, 0};
+    OK(cudaStreamBeginCapture(nullptr, cudaStreamCaptureModeThreadLocal));
+    for (unsigned i = 0; i < grids; ++i)
+        OK(direct::launch(unsigned(copy - direct::kernels), 1, 32, 0, nullptr, i != 2, args, 52));
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    OK(cudaStreamEndCapture(nullptr, &graph));
+    OK(cudaGraphInstantiate(&exec, graph, 0));
+    auto address = exec->base;
+    unsigned latches = 0;
+    for (unsigned i = 0; i < grids; ++i) {
+        const auto &q = *reinterpret_cast<const direct::Qmd *>(address);
+        const auto bit = [&](unsigned offset) { return (q.words[offset / 32] >> (offset % 32)) & 1u; };
+        const bool latched = !disabled && i && i != 2 && i != 3 && latches < latch_limit;
+        latches += latched;
+#define MW(range) (0 ? range)
+        CHECK(bit(NVCEC0_QMDV05_00_WAIT_ON_LATCH_VALID) == latched);
+        CHECK(bit(NVCEC0_QMDV05_00_LATCH_ACQUIRE_INVALIDATE_SHADER_DATA_CACHE) == latched);
+        CHECK(bit(NVCEC0_QMDV05_00_LATCH_ACQUIRE_INVALIDATE_TEXTURE_DATA_CACHE) == latched);
+        CHECK(bit(NVCEC0_QMDV05_00_INVALIDATE_SHADER_DATA_CACHE) == !(latched && reuse));
+        CHECK(bit(NVCEC0_QMDV05_00_INVALIDATE_TEXTURE_DATA_CACHE) == !(latched && reuse));
+#undef MW
+        address += graph->nodes[i].record_bytes();
+    }
+    CHECK(latches == (disabled ? 0u : latch_limit));
+    OK(cudaGraphExecDestroy(exec));
+    OK(cudaGraphDestroy(graph));
+}
 void test_graph(Doorbell *db) {
     cudaStream_t stream = nullptr;
     OK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
@@ -150,6 +189,23 @@ void test_graph(Doorbell *db) {
         u64 args[] = {u64(dst), u64(src), 8, 8, 8, 1, 0};
         OK(direct::launch(unsigned(copy - direct::kernels), 1, 32, 0, stream, true, args, 52));
     };
+    // Submit both eager producers and their independent tails before
+    // consuming either signal. Exercise QMD and pushbuffer ring wrap.
+    for (unsigned i = 1; i < steps; i += 2u) {
+        db->source = i;
+        transfer(&db->via, &db->source);
+        OK(direct::signal(stream, &db->ready, &db->base, i + 1u));
+        transfer(&db->result, &db->via);
+        OK(direct::kick());
+        transfer(&db->independent, &db->result);
+        OK(direct::signal(stream, &db->ready, &db->base, i + 2u));
+        wait_for(db, i + 1u, stream);
+        CHECK(db->via == i);
+        wait_for(db, i + 2u, stream);
+        CHECK(db->independent == i);
+    }
+    OK(cudaStreamSynchronize(stream));
+    db->ready = 0;
     OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
     for (unsigned i = 1; i <= steps; ++i) {
         if (i % 3) {
@@ -164,39 +220,71 @@ void test_graph(Doorbell *db) {
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t exec = nullptr;
     OK(cudaStreamEndCapture(stream, &graph));
+    // 342 pairs of producer QMDs, 171 independent tails and 513 PBs.
+    const size_t records = 855u * 1536u;
+    const size_t control = 256u + 513u * 256u;
+    CHECK(direct::graph_pinned_bytes(graph) == ((records + 4095u) & ~size_t(4095u)) +
+                                               ((control + 4095u) & ~size_t(4095u)));
     OK(cudaGraphInstantiate(&exec, graph, 0));
+    cudaGraphExec_t pass = nullptr;
+    OK(cudaGraphInstantiate(&pass, graph, direct::graphWholePass));
     OK(cudaGraphDestroy(graph));
-    for (unsigned repeat = 1; repeat <= 10; ++repeat) {
-        db->base = (1ULL << 32) + 1024 * repeat;
-        db->source = db->base + 1;
-        OK(cudaGraphLaunch(exec, stream));
-        if (repeat == 1) {
-            // No other submission or synchronous wait may consume this
-            // graph's reserved slots while it needs host acknowledgements.
-            CHECK(cudaGraphLaunch(exec, stream) == cudaErrorIllegalState);
-            CHECK(cudaGetLastError() == cudaErrorIllegalState);
-            CHECK(cudaStreamSynchronize(stream) == cudaErrorIllegalState);
-            CHECK(cudaGetLastError() == cudaErrorIllegalState);
-            CHECK(cudaStreamQuery(stream) == cudaErrorNotReady);
+    const char *stepped = std::getenv("S16_DIRECT_STEPPED");
+    CHECK(!direct::graph_presubmitted(exec));
+    CHECK(direct::graph_presubmitted(pass) == (!stepped || !*stepped || !std::strcmp(stepped, "0")));
+    for (auto replay : {pass, exec}) {
+        const bool presubmit = direct::graph_presubmitted(replay);
+        if (presubmit) {
+            // No PB may be published if a pass would straddle low-word wrap.
+            db->base = UINT32_MAX - steps;
+            CHECK(cudaGraphLaunch(replay, stream) == cudaErrorInvalidValue);
+            CHECK(cudaGetLastError() == cudaErrorInvalidValue);
+            db->done = UINT32_MAX;
         }
-        for (unsigned i = 1; i <= steps; ++i) {
-            u64 target = db->base + i;
-            wait_for(db, target, stream);
-            CHECK(db->ready == target);
-            if (i % 3) CHECK(db->result == target);
-            else CHECK(db->independent == target - 1);
-            db->source = target + 1;
-            if (repeat == 1 && i == 1) {
-                CHECK(direct::advance_segment(&db->done, target + 1) == cudaErrorIllegalState);
+        db->ready = 0;
+        for (unsigned repeat = 1; repeat <= 10; ++repeat) {
+            db->base = (1ULL << 32) + 1024 * repeat;
+            if (presubmit && repeat == 10) db->base = (2ULL << 32) - steps - 2;
+            db->source = db->base + 1;
+            OK(cudaGraphLaunch(replay, stream));
+            if (repeat == 1) {
+                // No other submission or synchronous wait may consume this
+                // graph's reserved slots while it needs host acknowledgements.
+                CHECK(cudaGraphLaunch(replay, stream) == cudaErrorIllegalState);
                 CHECK(cudaGetLastError() == cudaErrorIllegalState);
-                CHECK(direct::advance_segment(&db->source, target) == cudaErrorIllegalState);
+                CHECK(cudaStreamSynchronize(stream) == cudaErrorIllegalState);
                 CHECK(cudaGetLastError() == cudaErrorIllegalState);
+                CHECK(cudaStreamQuery(stream) == cudaErrorNotReady);
             }
-            OK(direct::advance_segment(&db->done, target));
+            for (unsigned i = 1; i <= steps; ++i) {
+                u64 target = db->base + i;
+                wait_for(db, target, stream);
+                CHECK(db->ready == target);
+                if (i % 3) CHECK(db->result == target);
+                else CHECK(db->independent == target - 1);
+                db->source = target + 1;
+                if (repeat == 1 && i == 1) {
+                    CHECK(direct::advance_segment(&db->done, target + 1) == cudaErrorIllegalState);
+                    CHECK(cudaGetLastError() == cudaErrorIllegalState);
+                    CHECK(direct::advance_segment(&db->source, target) == cudaErrorIllegalState);
+                    CHECK(cudaGetLastError() == cudaErrorIllegalState);
+                }
+                if (presubmit) {
+                    if (i == 1) {
+                        CHECK(direct::finish_segments(&db->done) == cudaErrorIllegalState);
+                        CHECK(cudaGetLastError() == cudaErrorIllegalState);
+                    }
+                    __atomic_store_n(&db->done, target, __ATOMIC_RELEASE);
+                } else {
+                    OK(direct::advance_segment(&db->done, target));
+                }
+            }
+            wait_for(db, db->base + steps + 1, stream);
+            if (presubmit) OK(direct::finish_segments(&db->done));
+            OK(cudaStreamSynchronize(stream));
         }
-        wait_for(db, db->base + steps + 1, stream);
-        OK(cudaStreamSynchronize(stream));
     }
+    OK(cudaGraphExecDestroy(pass));
     // Abort without polling the last submitted entry. Cover an ordinary
     // producer, an independent tail, an empty segment and the last boundary.
     for (unsigned stop : {1u, 2u, 3u, steps}) {
@@ -228,7 +316,48 @@ void test_graph(Doorbell *db) {
     CHECK(db->result == db->source);
     OK(cudaGraphExecDestroy(exec));
     OK(cudaStreamDestroy(stream));
-    std::puts("512-step host GPPut, overlap, empty segments, replay, ring wrap and prefix abort passed");
+    std::puts("512-step whole pass and stepped replay, overlap, empty segments, ring wrap and prefix abort passed");
+}
+
+// Run last. A pre-submitted command stream cannot withdraw an unexecuted
+// suffix. This test leaves the retired prefix mapped until channel teardown.
+void test_presubmit_abort() {
+    CHECK(!direct::queue_poisoned());
+    Doorbell *db = nullptr;
+    OK(cudaHostAlloc(&db, 4096, cudaHostAllocMapped));
+    *db = {};
+    OK(cudaStreamBeginCapture(nullptr, cudaStreamCaptureModeThreadLocal));
+    OK(direct::signal(nullptr, &db->ready, &db->base, 1));
+    OK(cudaMemsetAsync(&db->independent, 0x34, sizeof(u64), nullptr));
+    OK(direct::acquire(nullptr, &db->done, &db->base, 1));
+    OK(cudaMemsetAsync(&db->result, 0x56, sizeof(u64), nullptr));
+    OK(direct::signal(nullptr, &db->ready, &db->base, 2));
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t pass = nullptr;
+    OK(cudaStreamEndCapture(nullptr, &graph));
+    OK(cudaGraphInstantiate(&pass, graph, direct::graphWholePass));
+    OK(cudaGraphDestroy(graph));
+    OK(cudaGraphLaunch(pass, nullptr));
+    if (direct::graph_presubmitted(pass)) {
+        CHECK(direct::abort_segments(&db->done) == cudaErrorLaunchFailure);
+        CHECK(direct::queue_poisoned());
+        CHECK(cudaGetLastError() == cudaErrorLaunchFailure);
+        CHECK(db->ready == 1 && db->done == 0 && db->result == 0);
+        CHECK(db->independent == 0x3434343434343434ULL);
+        CHECK(cudaStreamSynchronize(nullptr) == cudaErrorLaunchFailure);
+        CHECK(cudaGetLastError() == cudaErrorLaunchFailure);
+        CHECK(cudaGraphExecDestroy(pass) == cudaErrorLaunchFailure);
+        CHECK(cudaGetLastError() == cudaErrorLaunchFailure);
+        std::puts("Pre-submitted collective abort drained the producer and stopped the queue");
+    } else {
+        OK(direct::abort_segments(&db->done));
+        CHECK(!direct::queue_poisoned());
+        OK(cudaStreamSynchronize(nullptr));
+        CHECK(db->ready == 1 && db->done == 0 && db->result == 0);
+        CHECK(db->independent == 0x3434343434343434ULL);
+        OK(cudaGraphExecDestroy(pass));
+        OK(cudaFreeHost(db));
+    }
 }
 } // namespace
 
@@ -238,6 +367,7 @@ int main() {
     Doorbell *db = nullptr;
     OK(cudaHostAlloc(&db, bytes, cudaHostAllocMapped));
     *db = {};
+    test_graph_l1(db);
     test_mr(db, bytes);
     test_upload();
     test_elastic();
@@ -246,6 +376,7 @@ int main() {
     if (direct::force_cached_requested()) test_coherent(true);
     audit_maps();
     OK(cudaFreeHost(db));
+    test_presubmit_abort();
     std::printf("PASS test_direct (%zu packaged entries, queue and copy smoke, "
                 "zero CUDA/NVIDIA library mappings)\n", direct::kernel_count);
 }

@@ -191,6 +191,75 @@ void test_pack_vmm_loader_streaming_hooks_and_corruption() {
  *    + InlineW2ScaleDesc, AND 1-Rank vs 16-Rank (EP=16 & EP=8xTP=2) Shards!
  * ============================================================================ */
 
+void test_device_pack_layout_validation() {
+    const auto cfg = S16ModelConfig::micro_16rank();
+    SyntheticPackOptions options{};
+    options.world_size = 16;
+    options.ep_size = 8;
+    options.moe_tp_size = 2;
+    options.stack_w13 = true;
+    options.swizzle_sfatom = true;
+    PackVmmLoader loader;
+    S16_PACK_ASSERT(build_synthetic_rank_pack_in_memory(cfg, 0u, options, loader));
+    bool replicated = false;
+    S16_PACK_ASSERT(loader.validate_dspark_layout(cfg, 0u, 16u, true, replicated) && !replicated);
+    S16_PACK_ASSERT(!loader.validate_dspark_layout(cfg, 1u, 16u, true, replicated));
+    S16_PACK_ASSERT(!loader.validate_dspark_layout(cfg, 0u, 1u, true, replicated));
+    auto wrong = cfg;
+    ++wrong.num_hidden_layers;
+    S16_PACK_ASSERT(!loader.validate_dspark_layout(wrong, 0u, 16u, true, replicated));
+    bool direct = false;
+    S16_PACK_ASSERT(loader.validate_gpu_experts(cfg, 1, direct));
+
+    // Adopt a modified directory while borrowing the valid payload. This
+    // exercises binding independently of file hashing and directory order.
+    auto modified = [&](const std::string& name, auto mutate) {
+        auto entries = loader.entries();
+        const auto it = std::find_if(entries.begin(), entries.end(),
+            [&](const auto& e) { return name == e.name; });
+        S16_PACK_ASSERT(it != entries.end());
+        mutate(*it);
+        SlabAllocatorHooks hooks{};
+        hooks.free_fn = [](void*, size_t, void*) {};
+        PackVmmLoader bad;
+        bad.adopt_loaded_slab(loader.header(), std::move(entries),
+                              const_cast<void*>(loader.slab_base()), loader.slab_bytes(), hooks);
+        return bad;
+    };
+    const auto w1 = dspark_tensor_name(S16_DSPARK_PAT_MARKOV_W1_WEIGHT, -1, true);
+    S16_PACK_ASSERT(!modified(w1, [](auto& e) { e.flags = S16_TENSOR_FLAG_REPLICATED; })
+        .validate_dspark_layout(cfg, 0u, 16u, true, replicated));
+    S16_PACK_ASSERT(!modified(w1, [](auto& e) { e.shape[0] *= 2; e.shape[1] /= 2; })
+        .validate_dspark_layout(cfg, 0u, 16u, true, replicated));
+    auto header = loader.header();
+    const auto digest = include_companion_digest(12, header);
+    ++header.layout_digest;
+    S16_PACK_ASSERT(include_companion_digest(12, header) != digest);
+    --header.layout_digest;
+    ++header.checkpoint_sha256[0];
+    S16_PACK_ASSERT(include_companion_digest(12, header) != digest);
+
+    // All corruptions are in expert one. Expert zero remains byte-for-byte valid.
+    const auto w13 = k31_stacked_w13_name(1, 1, false);
+    const auto s13 = k31_stacked_w13_name(1, 1, true);
+    const auto w2 = k31_tensor_name(S16_PAT_MOE_EXPERT_W2_PACKED, 1, 1);
+    const auto s2 = k31_tensor_name(S16_PAT_MOE_EXPERT_W2_SCALE, 1, 1);
+    S16_PACK_ASSERT(!modified(w13, [](auto& e) { e.dtype = S16_DTYPE_BF16; })
+        .validate_gpu_experts(cfg, 1, direct));
+    S16_PACK_ASSERT(!modified(s13, [](auto& e) { e.flags &= ~S16_TENSOR_FLAG_SFATOM_32X4; })
+        .validate_gpu_experts(cfg, 1, direct));
+    S16_PACK_ASSERT(!modified(w2, [](auto& e) { --e.nbytes; }).validate_gpu_experts(cfg, 1, direct));
+    S16_PACK_ASSERT(!modified(w2, [](auto& e) { ++e.global_shape[1]; }).validate_gpu_experts(cfg, 1, direct));
+    S16_PACK_ASSERT(!modified(s2, [](auto& e) { ++e.shape[1]; }).validate_gpu_experts(cfg, 1, direct));
+    S16_PACK_ASSERT(!modified(s2, [](auto& e) { e.dtype = S16_DTYPE_UE8M0; })
+        .validate_gpu_experts(cfg, 1, direct));
+    options.stack_w13 = options.swizzle_sfatom = false;
+    S16_PACK_ASSERT(build_synthetic_rank_pack_in_memory(cfg, 0u, options, loader));
+    S16_PACK_ASSERT(loader.validate_gpu_experts(cfg, 1, direct) && !direct);
+    S16_PACK_ASSERT(!modified(k31_tensor_name(S16_PAT_MOE_EXPERT_W3_SCALE, 1, 1),
+        [](auto& e) { ++e.nbytes; }).validate_gpu_experts(cfg, 1, direct));
+}
+
 void test_scale_codecs_and_16rank_shard_reconstruction() {
     const S16ModelConfig cfg = S16ModelConfig::micro_16rank();
 
@@ -359,6 +428,8 @@ void test_python_safetensors_packer_interop() {
     std::string err;
     S16_PACK_ASSERT(py_main.load_file((out_1r + "/kimi_k31_rank00.s16p").c_str(), {}, &err) == S16_OK);
     S16_PACK_ASSERT(py_dspark.load_file((out_1r + "/dspark_rank00.s16p").c_str(), {}, &err) == S16_OK);
+    bool replicated = false;
+    S16_PACK_ASSERT(py_dspark.validate_dspark_layout(cfg, 0u, 1u, true, replicated) && replicated);
 
     cpu_ref::CpuRefModelRunner runner;
     S16_PACK_ASSERT(runner.init(cfg, &py_main, &py_dspark, &py_main, &err));
@@ -380,6 +451,14 @@ void test_python_safetensors_packer_interop() {
     SafetensorsLoadOptions opts{};
     opts.worker_threads = 2u;
     opts.drop_page_cache = false;
+    {
+        auto device_opts = opts;
+        device_opts.pack_opts.host_readable_slab = false;
+        PackVmmLoader device_draft;
+        S16_PACK_ASSERT(load_dspark_safetensors_into_pack_loader(
+            st_dsp.c_str(), cfg, 7u, 16u, device_draft, device_opts, &err) == S16_OK);
+        S16_PACK_ASSERT(device_draft.validate_dspark_layout(cfg, 7u, 16u, true, replicated) && replicated);
+    }
     uint64_t ref_digest = 0ULL;
     for (uint32_t r = 0u; r < 16u; ++r) {
         char pbuf[512]{};
@@ -390,6 +469,10 @@ void test_python_safetensors_packer_interop() {
         S16_PACK_ASSERT(shard.header().ep_size == 8u);
         S16_PACK_ASSERT(shard.header().moe_tp_size == 2u);
         S16_PACK_ASSERT(shard.header().rank == r);
+        std::snprintf(pbuf, sizeof(pbuf), "%s/dspark_rank%02u.s16p", out_dsp16.c_str(), r);
+        PackVmmLoader companion;
+        S16_PACK_ASSERT(companion.load_file(pbuf, {}, &err) == S16_OK);
+        S16_PACK_ASSERT(companion.validate_dspark_layout(cfg, r, 16u, true, replicated) && !replicated);
         if (r == 0u) ref_digest = shard.header().layout_digest;
         else         S16_PACK_ASSERT(shard.header().layout_digest == ref_digest);
 
@@ -401,6 +484,8 @@ void test_python_safetensors_packer_interop() {
         PackVmmLoader live;
         S16_PACK_ASSERT(load_safetensors_into_pack_loader(
             part16.c_str(), nullptr, cfg, r, 16u, ep, tp, live, opts, &err) == S16_OK);
+        bool zero_copy = false;
+        S16_PACK_ASSERT(live.validate_gpu_experts(cfg, 1, zero_copy) && zero_copy);
         auto compare = [&](const std::string& name, bool scale = false) {
             const auto* a = live.find_entry(name);
             const auto* b = shard.find_entry(name);
@@ -453,6 +538,7 @@ int main() {
     std::printf("=== spark16-fast Phase 2B Track 1: .s16p Pack & VMM Loader Test Suite ===\n");
     S16_RUN_SUITE(test_sha256_and_root_disk_guard);
     S16_RUN_SUITE(test_pack_vmm_loader_streaming_hooks_and_corruption);
+    S16_RUN_SUITE(test_device_pack_layout_validation);
     S16_RUN_SUITE(test_scale_codecs_and_16rank_shard_reconstruction);
     S16_RUN_SUITE(test_python_safetensors_packer_interop);
     std::printf("=== ALL %d PACK TEST SUITES PASSED 100%% ===\n", g_suites_passed);

@@ -60,7 +60,7 @@ Before deploying the read-only profile, check all 16 nodes.
 
 | Check | Required evidence |
 | :--- | :--- |
-| Memory | Record `MemAvailable` on every rank. Budget the new allocations and maintain at least `8 GiB` per node throughout loading and serving. The public preflight’s clean-host check alone cannot establish runtime headroom. |
+| Memory | Record `MemAvailable` on every rank. Budget the new allocations and maintain more than `10 GiB` per node throughout loading and serving. The public preflight’s clean-host check alone cannot establish runtime headroom. |
 | Fabric | Verify 64 active ConnectX-7 HCAs, 200 GbE links, RoCEv2 GIDs, Ethernet MTU 1500 and `IBV_MTU_1024`. Confirm the switch and direct rail mapping for each rank. |
 | Clock | Request the matched `2,200 MHz` cap. Sample actual SM clocks under load and report the observed range. Preserve existing cap services. |
 | Thermal | Check `acpitz < 80 °C` before loading. Track the hottest rank during each workload and respect the `81.5 °C` hold threshold. |
@@ -87,7 +87,37 @@ fi
 "$BIN_DIR/s16-serve" "${args[@]}"
 ```
 
-By default each GPU stores three of the 24 MLA layers and exchanges absorbed queries and contexts with its switch-local owner. On bounded workloads, `--replicate-mla` on **all** ranks keeps the 24 layers local and runs attention on each rank’s six heads. This removes 48 transfers. Each additional token in the page pool costs 21 × 656 = 13,776 extra bytes per rank, or 1.68 GiB at `--kv-pool-tokens 131072`. Leave replication off for large pools unless the measured memory budget covers the extra pages and peak activation workspace with at least 8 GiB still available. The startup check includes the ownership setting.
+Both `pack_and_distribute.sh` and `cluster_start.sh` default to EP8/TP2
+input shards. The launcher assigns two more HTTP threads than active slots
+so health checks can run at capacity. With the
+[default in-memory conversion](architecture.md#two-stage-expert-shuffle),
+look for `[moe] ep2_tp8 shuffle complete` and verify `ep_size=2` and
+`moe_tp_size=8` in `/health`. Set `S16_MOE_EP1_TP16=1` for experimental EP1/TP16 or
+`S16_MOE_EP2_TP8=0` for EP8/TP2. Q-A sharding defaults to 1. Use
+`S16_MLA_QA_SHARD=0` to replicate Q-A. With `--dense-mxfp8` the target
+head stays BF16 unless `S16_LMHEAD_BF16=0`. Run protocol revision 10 and
+the same settings on all ranks. Restart the cluster after changes.
+
+The allocation reserve is at least 10 GiB. The runtime threshold is 2 GiB
+below the reserve (8 GiB by default). Three consecutive fresh readings at
+or below that threshold on any rank stop the cluster. A failed memory read
+marks telemetry stale. Qualification still requires more than 10 GiB.
+
+Admission reserves KV pages for the prompt and the bounded generation
+window. Insufficient capacity returns HTTP 503. The C API accepts prepared
+RGB8 HWC or normalized FP32 CHW images. HTTP clients can send encoded
+images for the frontend to prepare. Image metadata, prepared pixels and
+pending tree truncations must fit in one 5,240,960-byte control command.
+An oversized submission returns HTTP 400 and leaves the pending trees intact.
+
+`/health` returns HTTP 503 on an RDMA fault, fatal engine step or poisoned
+Direct queue. Check `rdma_fault_code` and `engine_fault_code` before restarting.
+The qualification runner checks `/metrics?format=json` after each concurrency
+rung. It requires more than 10 GiB of available memory on every rank, a peak
+VRM reading at or below 81.5 °C, and complete sensor data at most 15 seconds
+old. Refreshing the HTTP metrics cache does not reset `sensor_age_ms`.
+
+By default each GPU stores three of the 24 MLA layers and exchanges absorbed queries and contexts with its switch-local owner. On bounded workloads, `--replicate-mla` on **all** ranks keeps the 24 layers local and runs attention on each rank’s six heads. This removes 48 transfers. Each additional token in the page pool costs 21 × 656 = 13,776 extra bytes per rank, or 1.68 GiB at `--kv-pool-tokens 131072`. Leave replication off for large pools unless the measured memory budget covers the extra pages and peak activation workspace with more than 10 GiB still available. The startup check includes the ownership setting.
 
 `--max-tree-nodes` sets a capacity limit. Record actual tree sizes and accepted path lengths. Use `--max-tree-nodes 1` for a dedicated non-speculative configuration. Size the KV pool for the workload and measured memory headroom. The [architecture guide](architecture.md) gives per-slot and per-tree memory costs.
 

@@ -2,11 +2,11 @@
 Silicon-calibrated K_2 □ K_8 4-HCA ConnectX-7 RoCEv2 collective simulator.
 
 Models:
-  - Thresholded single-rail (<= 16 KiB, BlueFlame inline <= 256 B) vs 64B-aligned
+  - Thresholded single-rail (<= 16 KiB, inline cap 512 B) vs 64B-aligned
     50/50 RSBAL dual-rail (> 16 KiB) PCIe Gen5 x4 striping (`13.6` vs `23.5 GB/s`).
   - 7-Phase K_8 XOR conflict-free 1-factorization schedule (`> 512 KiB/peer`).
-  - 1-Hop `PAIR_LOCAL` (`pos ^ 1`), 2-Hop `PAIR_AG16` / `RS16`, Adaptive 2-Hop
-    (`<= 64 KiB`) vs 3-Hop (`> 64 KiB`, 15x cross-island compression) `AR16`,
+  - 1-Hop `PAIR_LOCAL` (`pos ^ 1`), 2-Hop `PAIR_AG16` / `RS16`, adaptive
+    `AR16` with a 7 KiB 2-Hop threshold,
     1-Hop intra-switch `OwnerCache` (0 cross-island bytes), and `EP=16` vs
     `EP=8 x MoE-TP=2` vs SGLang redundant `TP=16` wire volume.
 """
@@ -154,7 +154,7 @@ def predict_pair_ag16(
 ) -> CollectiveEstimate:
     """
     2-hop AllGather (`S/16 -> S` across 16 nodes):
-      Hop 1: Cross-island direct exchange of `S/16` (inline BlueFlame if `S/16 <= 256 B`).
+      Hop 1: Cross-island direct exchange of `S/16` (inline up to the capped QP grant).
       Hop 2: Intra-switch 8-way gather of paired `S/8` slices (`7/8 * S` wire bytes).
     """
     shard = gathered_total_bytes / 16.0
@@ -189,11 +189,11 @@ def predict_rs16(
     """
     2-hop Reduce-Scatter (`S -> S/16` across 16 nodes, canonical FP32 balanced tree):
       Hop 1: Intra-switch 8-way Reduce-Scatter (`S -> S/8`, `7/8 * S` switch bytes).
-      Hop 2: Cross-island direct Reduce-Scatter (`S/8 -> S/16`, `1/16 * S` direct bytes).
+      Hop 2: Send one FP32 island sum per element of the partner's BF16 shard.
     """
     per_peer_sw = input_total_bytes / 8.0
     sw_bytes = 7.0 * per_peer_sw
-    dr_bytes = input_total_bytes / 16.0
+    dr_bytes = input_total_bytes / 8.0
     uses_xor = per_peer_sw > fabric.xor_pacing_threshold_bytes
     uses_inline = dr_bytes <= fabric.max_blueflame_inline_bytes
 
@@ -217,24 +217,30 @@ def predict_ar16(
     tensor_bytes: int,
     mode: str = "auto",
     fabric: K2K8FabricSpec = K2K8_FABRIC,
+    *,
+    dtype: str = "bf16",
 ) -> CollectiveEstimate:
     """
     Predicts 16-rank 0-ULP AllReduce latency and per-port wire volume across modes:
-      - `auto`: 2-hop for `<= 64 KiB`, 3-hop for `> 64 KiB`
-      - `2hop`: `DIRECT_FULL_AR2 -> SWITCH_FULL_AR8` (`S` direct + `7S` switch)
-      - `3hop`: `SWITCH_RS8 -> DIRECT_AR2 -> SWITCH_AG8` (`S/8` direct + `7/4 S` switch;
-                calibrated to 44.34 us @ 10 KiB, 86.50 us @ 320 KiB, 4.964 ms @ 40 MiB)
+      - `auto`: 2-hop up to the configured byte limit, 3-hop above it
+      - `2hop`: `DIRECT_FULL_AR2 -> SWITCH_FULL_AR8` (`S` direct + `14S` switch)
+      - `3hop`: `SWITCH_RS8 -> DIRECT_AR2 -> SWITCH_AG8` (one FP32 island sum
+                per element in the local eighth, then gather the rounded output).
+        S is input bytes. Wire counts reflect the selected input/output types.
+        The latency fit still uses the earlier hardware measurements.
       - `asymmetric_7lane`: degraded 7-cable bridge (+27.8% bulk penalty, 9.38x hotspot)
       - `nccl_ring16`: legacy 16-hop Hamiltonian ring (~320 us floor, 15/8 S choked on 2 DACs)
     """
+    if dtype not in ("bf16", "f32", "f32_to_bf16"):
+        raise ValueError(f"Unsupported AR16 dtype {dtype}")
     s = float(tensor_bytes)
     chosen = mode
     if mode == "auto":
-        chosen = "2hop" if tensor_bytes <= fabric.ar16_two_hop_max_bytes else "3hop"
+        chosen = "2hop" if 0 < tensor_bytes <= fabric.ar16_two_hop_max_bytes else "3hop"
 
     if chosen == "2hop":
         dr_bytes = s
-        sw_bytes = 7.0 * s
+        sw_bytes = 14.0 * s
         uses_inline = tensor_bytes <= fabric.max_blueflame_inline_bytes
         uses_xor = tensor_bytes > fabric.xor_pacing_threshold_bytes
         # Saves 1 full GPU-CPU-NIC hop (~18 us) at small decode M=1..4: ~22.5-30 us
@@ -253,8 +259,9 @@ def predict_ar16(
         )
 
     if chosen == "3hop":
-        sw_bytes = 1.75 * s       # 7/8 S (RS8) + 7/8 S (AG8)
-        dr_bytes = 0.125 * s      # S/8 across dedicated 1:1 DAC (15x less than ring 15/8 S!)
+        output = s / 2 if dtype == "f32_to_bf16" else s
+        sw_bytes = 7.0 * (s + output) / 8.0
+        dr_bytes = s / 4.0 if dtype == "bf16" else s / 8.0
         per_peer_sw = s / 8.0
         uses_xor = per_peer_sw > fabric.xor_pacing_threshold_bytes
         uses_inline = dr_bytes <= fabric.max_blueflame_inline_bytes
@@ -275,7 +282,7 @@ def predict_ar16(
         )
 
     if chosen == "asymmetric_7lane":
-        base = predict_ar16(tensor_bytes, mode="3hop", fabric=fabric)
+        base = predict_ar16(tensor_bytes, mode="3hop", fabric=fabric, dtype=dtype)
         return CollectiveEstimate(
             name="AR16_7LANE_DEGRADED",
             algorithm="Degraded 7-lane asymmetric bridge (banned fail-closed)",

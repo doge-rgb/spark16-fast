@@ -57,7 +57,10 @@ struct GpuVerifiedTreeResult {
 };
 
 struct GpuBackendVtable {
-    uint32_t abi_magic = 0x53313647u; /* "S16G" */
+    // Private GPU ABI v4 requires checked slot resets.
+    // Reject an older dynamically loaded backend before calling it.
+    static constexpr uint32_t kAbiMagic = 0x53313604u;
+    uint32_t abi_magic = kAbiMagic;
 
     /* Coherent HOST_NUMA Direct-MR slab for 4-HCA ConnectX-7 ibv_reg_mr + sm_121a zero-copy */
     void* (*alloc_coherent_direct_mr_slab)(
@@ -75,25 +78,27 @@ struct GpuBackendVtable {
         const s16_init_cfg_t& init_cfg,
         const S16ModelConfig& model_cfg,
         uint64_t* out_pack_digest,
+        uint16_t& out_startup_flags,
         GpuRunnerHandle** out_runner,
         std::string* out_err) = nullptr;
 
     /* Binds initialized `S16Fabric` + coherent `HOST_NUMA` slab and allocates GPU `OwnerCache`
      * paged MLA/DSA KV pools, 69-layer FP32 KDA SSM/conv state, Delta-Log, & Radix snapshots.
-     * Returns the prefill limit provisioned on every rank, bounded by the requested chunk. */
+     * Returns the agreed prefill limit and the in-memory EP and MoE TP sizes. */
     s16_status_t (*bind_fabric_and_alloc_state)(
         GpuRunnerHandle* runner,
         const S16ClusterTopology& topo,
         S16Fabric* fabric,
         void* coherent_slab,
         const DirectSlabLayout& slab_layout,
-        uint32_t& prefill_chunk_tokens,
+        uint16_t startup_flags,
+        s16_init_cfg_t& effective_cfg,
         std::string* out_err) = nullptr;
 
     void (*destroy_runner)(GpuRunnerHandle* runner) noexcept = nullptr;
 
     /* Slot lifecycle, page-table COW sync, 69-layer Delta-Log commit, Radix KDA snapshots, Vision */
-    void (*reset_slot)(GpuRunnerHandle* runner, uint32_t slot) = nullptr;
+    bool (*reset_slot)(GpuRunnerHandle* runner, uint32_t slot) = nullptr;
 
     bool (*sync_slot_pages_and_cow)(
         GpuRunnerHandle* runner,
@@ -194,8 +199,8 @@ void unbind_engine_gpu_runner(const s16_engine_s* eng) noexcept;
 inline constexpr uint16_t kStepFlagGpuShardedVerify = (1u << 6);
 
 /* Live Linux `/proc/meminfo` MemAvailable & `/sys/class/thermal/` `acpitz` VRM + GPU sensor readers */
-uint64_t query_host_mem_available_bytes_c() noexcept;
-void poll_local_thermal_sensors_c(float& out_vrm_acpitz_c, float& out_gpu_temp_c) noexcept;
+uint64_t query_host_mem_available_bytes_c(uint64_t* sample_ms = nullptr) noexcept;
+bool poll_local_thermal_sensors_c(float& out_vrm_acpitz_c, float& out_gpu_temp_c) noexcept;
 
 /* Lightweight host KV/KDA page-table + COW metadata helpers for native GPU execution */
 void init_kv_kda_metadata_only_for_gpu(
@@ -254,6 +259,19 @@ extern "C" const s16::gpu_engine::GpuBackendVtable* s16_get_cuda_gpu_backend_vta
 #if S16_CUDA_DEVICE_COMPILATION
 
 #include <cstring>
+
+namespace s16::gpu_engine {
+
+// Post-W2 stage shared by both graph shapes and the Direct parity harness.
+// The projection is updated in place with the combined raw logits.
+cudaError_t launch_dspark_markov_top2(
+    const DsparkTransition* active, const kernels::DsparkRow* rows, const WireDsparkDraft* drafts,
+    const float* base, float* logits, const bf16_t* hidden, const float* mvec,
+    const bf16_t* weight, const bf16_t* bias, void* scratch, size_t scratch_bytes,
+    DsparkInlineTop2Pkt* packets, uint32_t n, uint32_t vocab_local, uint32_t vocab_offset,
+    uint32_t hidden_size, uint32_t markov_rank, cudaStream_t stream);
+
+} // namespace s16::gpu_engine
 
 namespace s16::gpu_engine::rt {
 
@@ -376,7 +394,9 @@ public:
 private:
     void*                        ptr_       = nullptr;
     CUdeviceptr                  vmm_dptr_  = 0ULL;
+#ifndef S16_DIRECT
     CUmemGenericAllocationHandle vmm_hdl_{};
+#endif
     size_t                       size_      = 0u;
     bool                         using_vmm_ = false;
 };
@@ -432,7 +452,9 @@ public:
 private:
     void*                        base_ptr_  = nullptr;
     CUdeviceptr                  vmm_dptr_  = 0ULL;
+#ifndef S16_DIRECT
     CUmemGenericAllocationHandle vmm_hdl_{};
+#endif
     size_t                       size_      = 0u;
     bool                         using_vmm_ = false;
 };
@@ -460,7 +482,9 @@ public:
     /* Per-(bucket_idx, segment_idx) segmented CUDA Graph capture/replay between RDMA collectives */
     bool has_captured_segment(int32_t bucket_idx, uint32_t seg_idx) const noexcept;
     bool begin_segment_capture(int32_t bucket_idx, uint32_t seg_idx);
-    bool end_segment_capture(int32_t bucket_idx, uint32_t seg_idx) noexcept;
+    bool end_segment_capture(int32_t bucket_idx, uint32_t seg_idx, size_t available_bytes,
+                             bool complete, uint64_t uma_floor) noexcept;
+    size_t segment_bytes() const noexcept { return segment_bytes_; }
     cudaError_t launch_captured_segment(int32_t bucket_idx, uint32_t seg_idx) noexcept;
 
     void shutdown() noexcept;
@@ -475,18 +499,22 @@ private:
     struct SegmentGraphSlot {
         cudaGraph_t     graph = nullptr;
         cudaGraphExec_t exec  = nullptr;
+        size_t          pinned_bytes = 0u;
         bool            valid = false;
     };
 
+    size_t       segment_bytes_   = 0u;
     bool         initialized_     = false;
     int32_t      capturing_idx_   = -1;
     cudaStream_t compute_stream_  = nullptr;
     cudaStream_t shared_stream_   = nullptr;
     cudaStream_t wormhole_stream_ = nullptr;
+#ifndef S16_DIRECT
     cudaEvent_t  ev_fork_shared_   = nullptr;
     cudaEvent_t  ev_join_shared_   = nullptr;
     cudaEvent_t  ev_fork_wormhole_ = nullptr;
     cudaEvent_t  ev_join_wormhole_ = nullptr;
+#endif
 
     std::array<cudaGraph_t, sm121::kNumGraphBuckets>                graphs_{};
     std::array<cudaGraphExec_t, sm121::kNumGraphBuckets>            graph_execs_{};

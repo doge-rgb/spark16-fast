@@ -327,7 +327,7 @@ cudaError_t cudaStreamCreateWithPriority(Stream **out, unsigned flags, int) {
 }
 cudaError_t cudaStreamDestroy(Stream *s) {
     return invoke([&](Queue &q) {
-        if (q.stepped) throw cudaErrorIllegalState;
+        if (q.active_graph) throw cudaErrorIllegalState;
         std::unique_ptr<Stream> owner(s);
         q.flush();
     });
@@ -391,6 +391,23 @@ cudaError_t acquire(Stream *s, u64 *word, const u64 *base, unsigned offset) {
 }
 cudaError_t advance_segment(u64 *done, u64 target) {
     return invoke([&](Queue &q) { q.advance_segment(done, target); });
+}
+size_t graph_pinned_bytes(Graph *g) noexcept {
+    if (!g) return 0u;
+    size_t bytes = 0;
+    for (const auto &node : g->nodes) bytes += node.record_bytes();
+    const auto pinned = [](size_t n) { return round_up(n, allocation_alignment(n)); };
+    return pinned(std::max<size_t>(4096u, bytes)) + pinned(g->control_bytes());
+}
+bool graph_presubmitted(GraphExec *x) noexcept {
+    return x && x->presubmit;
+}
+bool queue_poisoned() noexcept {
+    bool poisoned = true;
+    return invoke([&](Queue &q) { poisoned = q.poisoned; }) != cudaSuccess || poisoned;
+}
+cudaError_t finish_segments(u64 *done) {
+    return invoke([&](Queue &q) { q.finish_segments(done); });
 }
 cudaError_t abort_segments(u64 *done) {
     return invoke([&](Queue &q) { q.abort_segments(done); });
@@ -520,10 +537,10 @@ cudaError_t cudaStreamUpdateCaptureDependencies(Stream *s, GraphNode *const *dep
 }
 cudaError_t cudaGraphInstantiateWithFlags(GraphExec **out, Graph *g, unsigned long long flags) {
     return invoke([&](Queue &q) {
-        require(g && out && !flags);
+        require(g && out && (flags == 0 || flags == graphWholePass));
         *out = nullptr;
         auto exec = std::make_unique<GraphExec>();
-        q.build(*exec, *g);
+        q.build(*exec, *g, flags == graphWholePass);
         *out = exec.release();
     });
 }
@@ -535,7 +552,7 @@ cudaError_t cudaGraphExecDestroy(GraphExec *x) {
     if (!x)
         return cudaSuccess;
     return invoke([&](Queue &q) {
-        if (q.stepped) throw cudaErrorIllegalState;
+        if (q.active_graph) throw cudaErrorIllegalState;
         std::unique_ptr<GraphExec> owner(x);
         q.flush();
         release_checked(q, {x->control, x->base});
@@ -553,7 +570,7 @@ cudaError_t cudaGraphLaunch(GraphExec *x, Stream *s) {
 cudaError_t launch(unsigned index, dim3 g, dim3 b, size_t dyn, Stream *s, bool pdl, const void *args,
                    size_t bytes) {
     return invoke([&](Queue &q) {
-        require(index < direct::kernel_count && dyn <= 100 * 1024);
+        require(index < direct::kernel_count && dyn <= 101376u);
         auto &k = direct::kernels[index];
         require(bytes == k.arg_size && (!bytes || args));
         q.enqueue(s, {&k, g, b, unsigned(dyn), pdl}, args);
