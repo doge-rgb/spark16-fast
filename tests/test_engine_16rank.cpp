@@ -125,6 +125,32 @@ void test_fatal_step_health() {
     S16_CHECK(s16_engine_step(&engine, nullptr, 0u, &n) == S16_ERR_THERMAL_TRIP && n == 0u);
 }
 
+void test_long_prefill_checkpoint_reservations() {
+    using namespace s16;
+    const auto cfg = S16ModelConfig::kimi_k31_pro();
+    engine::EngineVocabTable vocab;
+    engine::RequestSlotState slot;
+    slot.tokens.assign(1024u * 1024u, 42);
+    constexpr uint32_t chunk = 4800u;
+    for (const uint32_t stride : {8192u, 16384u}) {
+        // At 512K and 1M the 63 preceding grid points leave one suffix
+        // reservation. Parking the exact tip will recycle that reservation.
+        slot.prompt_len = 64u * stride;
+        slot.prefill_cursor = slot.prompt_len - chunk;
+        auto slice = engine::plan_prefill_slice(slot, chunk, cfg, vocab);
+        S16_CHECK(slice.snap_rows[0] == chunk - 16u);
+        S16_CHECK(!slice.snap_rows[1] && !slice.snap_rows[2]);
+
+        // A warm resume can start on a partial page. The next absolute
+        // grid point takes priority over a second editable suffix.
+        slot.prefill_cursor = 63u * stride - 705u;
+        slot.prompt_len = slot.prefill_cursor + chunk;
+        slice = engine::plan_prefill_slice(slot, chunk, cfg, vocab);
+        S16_CHECK(slice.snap_rows[0] == 705u);
+        S16_CHECK(slice.snap_rows[1] > 705u && !slice.snap_rows[2]);
+    }
+}
+
 void test_1rank_vs_16rank_oracle_parity() {
     /* A. micro_16rank(): 16-token SP=16 + EP=16 prefill (exercises all 8 OwnerCache slots, KDA,
      *    back-to-back MLA+DSA, L0 Dense SiTU, Latent MXFP4 MoE ep16_dispatch/combine, AttnRes) */
@@ -2039,6 +2065,7 @@ int main() {
     S16_RUN_TEST(test_unified_graph_budget);
     S16_RUN_TEST(test_1rank_vs_16rank_oracle_parity);
     S16_RUN_TEST(test_kv_admission_headroom);
+    S16_RUN_TEST(test_long_prefill_checkpoint_reservations);
     S16_RUN_TEST(test_fatal_step_health);
     S16_RUN_TEST(test_16thread_spec_tree_and_delta_log_kda_exactness);
     S16_RUN_TEST(test_hybrid_radix_kda_snapshot_parity_and_dlopen);

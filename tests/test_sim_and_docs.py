@@ -12,7 +12,7 @@ Verifies:
      RDMA reduction (`~61.5 GB` vs SGLang `16.50 TB`).
   3. Per-node 128 GB UMA budget: `5,200 B/tok` (`332,800 B/page`) `OwnerCache`,
      `<=4,100` tok/slot KV capacity at `C=256`, and FP32 delta-log sizing
-     against the eight GiB memory floor at different tree widths.
+     against the 10 GiB memory floor at different tree widths.
   4. Roofline & VRM RC thermal physics: lossless BF16 default, `C=1 M=1` DRAM floor,
      matched-concurrency `C=8` & ridge `C=128..256` scaling, `E[tau] = 3.514..8.0`
      sensitivity monotonicity, `<5 ms` exact replay classified as
@@ -256,6 +256,26 @@ class TestSimPhysicsAndTopology(unittest.TestCase):
         self.assertEqual(predict_rs16(131072).hops, 2)
         self.assertEqual(predict_rs16(131072).direct_wire_bytes_per_node, 4 * 4096)
 
+    def test_radix_snapshot_budget_at_full_kv_capacity(self) -> None:
+        budget = compute_uma_budget()
+        self.assertEqual(budget.config.kv_pool_tokens, 1_049_600)
+        self.assertEqual(budget.config.radix_kda_snapshots, 64)
+        self.assertEqual(budget.config.uma_safe_floor_gib, 10.0)
+        self.assertAlmostEqual(GB10_NODE.safe_envelope_min_gib, 107.89)
+        self.assertAlmostEqual(GB10_NODE.safe_envelope_max_gib, 108.62)
+        self.assertEqual(budget.radix_snapshot_mib_each, budget.kda_committed_mib_per_slot)
+        self.assertEqual(budget.radix_snapshots_gib, 64 * 28_085_760 / (1 << 30))
+        self.assertEqual(budget.dspark_state_gib, ((64 + 64) * 2_648_320 + 64 * 143_360) / (1 << 30))
+        at_floor = compute_uma_budget(replace(budget.config, clean_mem_available_gib=budget.total_resident_gib + 10.0))
+        self.assertFalse(at_floor.fits_safe_envelope)
+
+        # Apply only the additional payload to the measured rank-0 headroom.
+        # The planning model omits alignment and some runtime allocations.
+        doubled = compute_uma_budget(replace(budget.config, radix_kda_snapshots=128))
+        extra_gib = doubled.total_resident_gib - budget.total_resident_gib
+        self.assertAlmostEqual(extra_gib, 64 * (28_085_760 + 2_648_320) / (1 << 30))
+        self.assertLess(10.34 - extra_gib, budget.config.uma_safe_floor_gib)
+
     def test_uma_budget_and_delta_log_vs_naive_oom(self) -> None:
         dl64 = compute_uma_budget(UmaBudgetConfig(max_slots=64, max_tree_nodes=32))
         self.assertEqual(dl64.owner_cache_bytes_per_token, 5200)
@@ -264,9 +284,7 @@ class TestSimPhysicsAndTopology(unittest.TestCase):
         self.assertAlmostEqual(dl64.unsharded_kv_saved_gib, 13.40, delta=0.05)
         self.assertAlmostEqual(dl64.static_subtotal_gib, 91.96, delta=0.05)
         self.assertTrue(dl64.fits_safe_envelope)
-        self.assertEqual(dl64.radix_snapshot_mib_each, dl64.kda_committed_mib_per_slot)
         self.assertEqual(dl64.dspark_weights_gib, 4_959_959_810 / 16 / (1 << 30))
-        self.assertEqual(dl64.dspark_state_gib, (128 * 2_630_400 + 64 * 143_360) / (1 << 30))
         single = compute_uma_budget(UmaBudgetConfig(max_slots=64, max_tree_nodes=1))
         self.assertEqual(single.dspark_state_gib, 0.0)
         self.assertEqual(single.kda_tree_scratch_mib_per_slot, 955_512 / (1 << 20))
@@ -275,12 +293,13 @@ class TestSimPhysicsAndTopology(unittest.TestCase):
         self.assertEqual(dl256.mean_kv_tokens_per_slot, 4100)
         self.assertEqual(dl256.kda_tree_scratch_mib_per_slot, 32 * 955_512 / (1 << 20))
         self.assertFalse(dl256.fits_safe_envelope)
-        self.assertLess(dl256.remaining_mem_available_gib, 8.0)
-        # The same slot count fits at the narrower width used by the planning sweep.
+        self.assertLess(dl256.remaining_mem_available_gib, 10.0)
+        # W=8 would pass the old 8 GiB check but falls below the runtime floor.
         dl256_w8 = compute_uma_budget(UmaBudgetConfig(max_slots=256, max_tree_nodes=8))
         self.assertEqual(dl256_w8.kda_tree_scratch_mib_per_slot, 8 * 955_512 / (1 << 20))
-        self.assertTrue(dl256_w8.fits_safe_envelope, dl256_w8.oom_reason or "")
-        self.assertGreaterEqual(dl256_w8.remaining_mem_available_gib, 8.0)
+        self.assertFalse(dl256_w8.fits_safe_envelope)
+        self.assertGreater(dl256_w8.remaining_mem_available_gib, 8.0)
+        self.assertLess(dl256_w8.remaining_mem_available_gib, 10.0)
 
         nv24 = compute_uma_budget(
             UmaBudgetConfig(max_slots=24, max_tree_nodes=32, kda_tree_mode="naive_branch_copies")
@@ -568,13 +587,16 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
             "S16_PER_SLOT_LEXICAL_BYPASS": ("1", "0", "1", "2"),
             "S16_PREFILL_FAIR_SCHED": ("1", "0", "1", "2"),
             "S16_SSE_PING_SECONDS": ("10", "0", "300", "-1", "301"),
-            "S16_SYSTEM_MESSAGE_POLICY": ("fold", "fold", "chronological", "other"),
+            "S16_TOOL_RESULT_LRU_MB": ("64", "0", "64", "-1", "65"),
+            "S16_SYSTEM_MESSAGE_POLICY": ("chronological", "fold", "chronological", "other"),
         }
         for doc in ("wave10-pass-b.md", "running-spark16.md"):
             table = _documented_defaults(doc)
             for name, choices in settings.items():
                 self.assertEqual(table.get(name), choices[0], (doc, name))
-        base = {k: v for k, v in os.environ.items() if k not in settings}
+        flags = {"S16_PRESERVE_CLEARED_TOOL_RESULTS": "FaLsE", "CIS_PRESERVE_CLEARED_TOOL_RESULTS": "OFF"}
+        base = {k: v for k, v in os.environ.items() if k not in settings and k not in flags}
+        base.pop("S16_SYSTEM_MESSAGES", None)
         keys = {"S16_KEY": "endpoint-private-marker", "S16_ADMIN_KEY": "management-private-marker"}
         # Exercise both unset and explicitly specified defaults.
         for i, slots, explicit in ((0, 64, False), (0, 64, True), (1, 1, True), (2, 256, True)):
@@ -589,6 +611,16 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
             for name, value in expected.items():
                 self.assertEqual(proc.stdout.count(f"{name}="), 1)
                 self.assertIn(f"{name}={value} ", rank0)
+        for policy in ("fold", "chronological"):
+            env = {**base, **keys, **flags, "S16_SYSTEM_MESSAGES": "fold"}
+            if policy == "chronological":
+                env["S16_SYSTEM_MESSAGE_POLICY"] = policy
+            plan = subprocess.run(start, env=env, capture_output=True, text=True, check=True, timeout=20).stdout
+            rank0 = next(line for line in plan.splitlines() if "--rank 0 " in line)
+            self.assertIn(f"S16_SYSTEM_MESSAGE_POLICY={policy} ", rank0)
+            for flag in flags:
+                self.assertIn(f"{flag}=0 ", rank0)
+                self.assertEqual(plan.count(f"{flag}="), 1)
         for name, values in settings.items():
             for bad in ("", values[0] + "x", *values[3:]):
                 proc = subprocess.run(start, env={**base, name: bad}, capture_output=True, text=True, timeout=20)

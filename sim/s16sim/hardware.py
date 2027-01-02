@@ -57,11 +57,12 @@ class Gb10NodeSpec:
     linux_mem_total_gib: float = 121.63
     clean_mem_available_min_gib: float = 117.89
     clean_mem_available_max_gib: float = 118.62
-    uma_safe_floor_min_gib: float = 4.5
-    uma_safe_floor_default_gib: float = 6.0
-    uma_safe_floor_max_gib: float = 8.0
-    safe_envelope_min_gib: float = 110.0
-    safe_envelope_max_gib: float = 113.4
+    # Apply the same production reserve throughout the measured range.
+    uma_safe_floor_min_gib: float = 10.0  # S16_GB10_UMA_SAFE_FLOOR_BYTES
+    uma_safe_floor_default_gib: float = uma_safe_floor_min_gib
+    uma_safe_floor_max_gib: float = uma_safe_floor_min_gib
+    safe_envelope_min_gib: float = clean_mem_available_min_gib - uma_safe_floor_max_gib
+    safe_envelope_max_gib: float = clean_mem_available_max_gib - uma_safe_floor_min_gib
 
     # Storage & spark-00 root filesystem guard
     nvme_seq_read_gbps: float = 13.0

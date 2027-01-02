@@ -95,7 +95,11 @@ Rank 0 only:
   S16_DECODE_BUDGET_8 (8–256, default 40), S16_DECODE_BUDGET_16 (16–256, default 64)
   S16_DECODE_BUDGET_32 (32–256, default 128), S16_DECODE_SLOT_CAP (auto or 1–24, default auto)
   S16_SSE_PING_SECONDS (0–300, default 10, 0 disables)
-  S16_SYSTEM_MESSAGE_POLICY (fold or chronological, default fold)
+  S16_TOOL_RESULT_LRU_MB (0–64 MiB, default 64, 0 disables)
+  S16_PRESERVE_CLEARED_TOOL_RESULTS or CIS_PRESERVE_CLEARED_TOOL_RESULTS
+    (0, false, no or off disables tool result caching)
+  S16_SYSTEM_MESSAGE_POLICY (chronological or fold, default chronological)
+    S16_SYSTEM_MESSAGES is an alias when the policy is unset.
   S16_ADMIN_KEY optionally replaces S16_KEY for /v1/requests and /v1/cancel.
 EOF
 }
@@ -179,11 +183,19 @@ forward_rank0_range S16_DECODE_SLOT_CAP auto 1 24
 forward_rank0_range S16_PER_SLOT_LEXICAL_BYPASS 1 0 1
 forward_rank0_range S16_PREFILL_FAIR_SCHED 1 0 1
 forward_rank0_range S16_SSE_PING_SECONDS 10 0 300
-case "${S16_SYSTEM_MESSAGE_POLICY-fold}" in
-    fold|chronological) RANK0_ENV+=" S16_SYSTEM_MESSAGE_POLICY=${S16_SYSTEM_MESSAGE_POLICY-fold}" ;;
-    *) echo "ERROR: S16_SYSTEM_MESSAGE_POLICY must be fold or chronological" >&2; exit 2 ;;
+forward_rank0_range S16_TOOL_RESULT_LRU_MB 64 0 64
+for name in S16_PRESERVE_CLEARED_TOOL_RESULTS CIS_PRESERVE_CLEARED_TOOL_RESULTS; do
+    case "${!name-}" in
+        0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]|[Oo][Ff][Ff]) RANK0_ENV+=" $name=0" ;;
+    esac
+    unset "$name"
+done
+: "${S16_SYSTEM_MESSAGE_POLICY=${S16_SYSTEM_MESSAGES-chronological}}"
+case "$S16_SYSTEM_MESSAGE_POLICY" in
+    chronological|fold) RANK0_ENV+=" S16_SYSTEM_MESSAGE_POLICY=$S16_SYSTEM_MESSAGE_POLICY" ;;
+    *) echo "ERROR: S16_SYSTEM_MESSAGE_POLICY must be chronological or fold" >&2; exit 2 ;;
 esac
-unset S16_SYSTEM_MESSAGE_POLICY
+unset S16_SYSTEM_MESSAGE_POLICY S16_SYSTEM_MESSAGES
 
 # Make the consensus defaults explicit on every SSH command line.
 : "${S16_MOE_EP1_TP16=0}" "${S16_MLA_QA_SHARD=1}" "${S16_LMHEAD_BF16=1}" "${S16_SP16_MIN_ROWS=64}"

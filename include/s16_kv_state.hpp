@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -35,6 +36,7 @@ namespace s16 {
  * ============================================================================ */
 
 inline constexpr uint32_t kKvPageTokens          = 64u;
+inline constexpr uint32_t kRadixCheckpointTokens = 8192u;
 inline constexpr uint32_t kInvalidPageId         = 0xFFFFFFFFu;
 inline constexpr uint32_t kInvalidKdaSnapshotId  = 0xFFFFFFFFu;
 inline constexpr size_t   kVmmGranularityBytes   = 2097152u; /* 2 MiB cuMemCreate slab */
@@ -465,6 +467,7 @@ class KdaSnapshotPool {
 public:
     // The coordinator, worker metadata and device storage must allocate
     // exactly the same snapshot IDs, independently of the KV pool size.
+    // At full KV expansion, 64 lossless snapshots leave 10.34 GiB on rank 0.
     static constexpr uint32_t gpu_capacity(uint32_t pages) noexcept {
         return pages < 16u ? 16u : (pages > 64u ? 64u : pages);
     }
@@ -663,8 +666,39 @@ public:
         return res;
     }
 
-    /* Prefer unpinned LRU leaves, then reclaim standalone internal KDA snapshots. */
+    // Protect the extending slot's full-page path from leaf eviction.
+    // If it is the only remaining checkpoint, the tip can also be recycled.
+    uint32_t alloc_snapshot_for_slot(const std::vector<uint32_t>& slot_pages) {
+        if (!kda_pool_) return kInvalidKdaSnapshotId;
+        auto id = kda_pool_->alloc_snapshot();
+        while (id == kInvalidKdaSnapshotId) {
+            if (!evict_lru_leaves_impl(1u, slot_pages) && !evict_lru_leaves(1u)) break;
+            id = kda_pool_->alloc_snapshot();
+        }
+        return id;
+    }
+
     uint32_t evict_lru_leaves(uint32_t max_leaves_to_evict) {
+        return evict_lru_leaves_impl(max_leaves_to_evict, {});
+    }
+
+    uint32_t live_cached_blocks() const noexcept {
+        uint32_t c = 0u;
+        for (size_t i = 1u; i < nodes_.size(); ++i) {
+            if (nodes_[i].alive) ++c;
+        }
+        return c;
+    }
+
+private:
+    static constexpr uint32_t snapshot_retention_tier(uint32_t exact_token_len) noexcept {
+        if (!exact_token_len || exact_token_len % kRadixCheckpointTokens) return 0u;
+        return 1u + std::countr_zero(exact_token_len / kRadixCheckpointTokens);
+    }
+
+    /* Prefer unpinned LRU leaves, then reclaim standalone internal KDA snapshots. */
+    uint32_t evict_lru_leaves_impl(uint32_t max_leaves_to_evict,
+                                   const std::vector<uint32_t>& slot_pages) {
         uint32_t evicted = 0u;
         while (evicted < max_leaves_to_evict) {
             uint32_t victim = 0u;
@@ -672,20 +706,32 @@ public:
             for (uint32_t idx = 1u; idx < nodes_.size(); ++idx) {
                 const auto& n = nodes_[idx];
                 if (!n.alive || !n.children.empty() || n.active_pins > 0u) continue;
+                // A shared full page is pinned for this allocation only. Partial
+                // terminal siblings cannot become ancestors of a longer prompt.
+                if (n.exact_token_len % kKvPageTokens == 0u) {
+                    const auto block = n.exact_token_len / kKvPageTokens - 1u;
+                    if (block < slot_pages.size() && slot_pages[block] == n.mla_page_id) continue;
+                }
                 if (n.last_access < oldest) {
                     oldest = n.last_access;
                     victim = idx;
                 }
             }
             if (victim == 0u) {
-                // Pinned descendants still need every ancestor's MLA page.
-                // Scan in index order so the lowest index wins LRU ties.
+                // Insertion touches every ancestor at the same tick. Keep the
+                // coarser grids longest, breaking ties identically on all ranks.
+                auto best = std::tuple{UINT64_MAX, UINT32_MAX, UINT32_MAX};
                 for (uint32_t idx = 1u; idx < nodes_.size(); ++idx) {
                     const auto& n = nodes_[idx];
-                    if (!n.alive || n.children.empty() || n.active_pins > 0u ||
+                    if (!n.alive || n.active_pins > 0u ||
                         n.kda_snapshot_id == kInvalidKdaSnapshotId) continue;
-                    if (n.last_access < oldest) {
-                        oldest = n.last_access;
+                    // Only shared full-page leaves remain. Once the slot
+                    // extends past one, its old tip is effectively internal:
+                    // keep the page but let e.g. 1016K yield its ID to 1M.
+                    if (n.children.empty() && n.exact_token_len / kKvPageTokens >= slot_pages.size()) continue;
+                    const auto key = std::tuple{n.last_access, snapshot_retention_tier(n.exact_token_len), idx};
+                    if (key < best) {
+                        best = key;
                         victim = idx;
                     }
                 }
@@ -716,15 +762,6 @@ public:
         return evicted;
     }
 
-    uint32_t live_cached_blocks() const noexcept {
-        uint32_t c = 0u;
-        for (size_t i = 1u; i < nodes_.size(); ++i) {
-            if (nodes_[i].alive) ++c;
-        }
-        return c;
-    }
-
-private:
     struct TrieNode {
         bool                                   alive           = true;
         uint32_t                               parent_idx      = 0u;

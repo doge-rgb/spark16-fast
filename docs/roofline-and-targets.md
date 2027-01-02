@@ -50,7 +50,7 @@ Measured directly on `spark-00..spark-15` (Ubuntu 24.04 ARM64 `7.0.0-1027-nvidia
 | **`BF16 × BF16 -> FP32` Tensor Core** | **`107.06 TFLOPS`** | **`1,713.0 TFLOPS` (`1.713 PFLOPS`)** | `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` @ `2.20 GHz` |
 | **LPDDR5x UMA Bandwidth (Sustained)** | **`235.0 – 248.0 GB/s`** | **`3.760 – 3.968 TB/s`** | `240.2 GB/s` live MXFP4 MoE decode; `248.0 GB/s` cold `cudaMalloc` (`273.0 GB/s` = `4.368 TB/s` theoretical peak) |
 | **24 MiB L2 Cache Bandwidth (`cudaMalloc`)** | **`1,524.4 GB/s`** | **`24.39 TB/s`** | `12 MiB` L2-hot (`1,374.6 GB/s` via wait-warp `prefetch.global.L2`; `438.6 GB/s` on `cudaHostRegister`) |
-| **Safe Inference UMA Envelope** | **`110.0 – 113.4 GiB`** | **`1.76 – 1.81 TiB`** | `117.89–118.62 GiB` clean `MemAvailable`, preserving `>= 4.5–8.0 GiB` OS/UMA safety floor |
+| **Inference UMA budget** | **`107.89–108.62 GiB`** | **`1.69–1.70 TiB`** | `117.89–118.62 GiB` clean `MemAvailable` less the `10 GiB` runtime reserve per node |
 | **1-Hop RoCEv2 RDMA Write (`16 B` / `4 MiB`)** | **`1.43 µs` / `23.5 GB/s`** | **`1.6 Tb/s` unidir / `3.2 Tb/s` bidir** bisection | Dual-rail (`rocep1s0f* + roceP2p1s0f*`), `IBV_MTU_1024`, `gid_index=3`, `traffic_class=0` (`13.6 GB/s` single-rail) |
 | **Intra-Switch Sibling `PAIR_LOCAL` (`pos ^ 1`)** | **`13.87 µs` (`4 KiB`)** | `8` concurrent sibling pairs | `15.74 µs` @ `24 KiB`, `25.43 µs` @ `128 KiB` (GPU stage + CPU proxy + RDMA + `__ldcv`) |
 | **16-Rank 8-Lane Verbs `AR16`** | **`44.34 µs` (`10 KiB`)** | `49.32 µs` (`60 KiB`), `86.50 µs` (`320 KiB`) | 3-hop `SCATTER->PAIR->COLLECT`; `4.964 ms` @ `40 MiB` (`7.2×` faster than `~320 µs` 16-hop NCCL ring) |
@@ -87,7 +87,7 @@ Measured directly on `spark-00..spark-15` (Ubuntu 24.04 ARM64 `7.0.0-1027-nvidia
 
 ### 3.1 Memory per node
 
-The allocator checks Linux `MemAvailable` against the requested bytes and a 10 GiB reserve. The rows below are estimates for capacity planning. Only the sampled minima in the live table measure available memory. The arithmetic partition of a checkpoint omits replicated tensors, transient workspaces, alignment and the runtime.
+The allocator checks Linux `MemAvailable` against the requested bytes and a 10 GiB reserve. The rows below are estimates for capacity planning. The arithmetic partition of a checkpoint omits replicated tensors, transient workspaces, alignment and the runtime.
 
 | Allocation | GiB per node | Basis |
 | --- | ---: | --- |
@@ -95,8 +95,12 @@ The allocator checks Linux `MemAvailable` against the requested bytes and a 10 G
 | Draft | 0.29 | 4,959,959,810 bytes divided by 16 |
 | OwnerCache and DSA keys | 1.27 | 262,144 tokens at 5,200 bytes per token |
 | KDA state and replay | 2.585 | 64 slots at 26.785 MiB plus 16 rows at 955,512 bytes each per slot |
-| KDA snapshots | 1.674 | 64 snapshots of FP32 recurrent state and BF16 convolution history |
-| DSpark context | 0.322 | 64 active rings and 64 snapshot rings, plus pending fusion inputs |
+| KDA snapshots | 1.674 | 64 lossless snapshots of FP32 recurrent state and BF16 convolution history |
+| DSpark context | 0.324 | 64 active rings and 64 snapshot rings, plus pending fusion inputs |
+
+At TP=16 each snapshot holds 28,085,760 bytes of KDA state and, with DSpark enabled, a 2,648,320-byte draft ring. The simulator counts `0.158 GiB` of raw ring data for 64 snapshots. The live budget allows about `0.162 GiB` for those rings.
+
+With the full 1,049,600-token KV pool mapped, rank 0 measured `10.34 GiB` of `MemAvailable`. Doubling the snapshot pool would cost about `1.835 GiB` per node, leaving roughly `8.50 GiB` on rank 0. The 64-snapshot cap keeps the measured configuration above the `10 GiB` floor. Dyadic thinning preserves the exact turn tip and spreads checkpoints at 8K intervals through 512K tokens and 16K intervals through 1M on a single growing prefix.
 
 The 1,049,600-token pool in the roofline model would require 5.08 GiB for KV and DSA keys alone. The runtime grows activation buffers with the number of active rows. The simulated memory total cannot guarantee safe startup or the peak footprint of a long prefill.
 
@@ -154,7 +158,7 @@ The 1,049,600-token pool in the roofline model would require 5.08 GiB for KV and
 
 ### Metric 4: `65K` Warm Unified Radix KV + KDA-Snapshot TTFT (vs. `R6v2` `527 ms`)
 - **Inference Warm Prefix Hit (`>= 1` Uncached Suffix Token — Primary Comparable Metric):**
-  - Attaching `1,024` COW `OwnerCache` pages (`< 20 µs`) + restoring the matched block boundary's 69-layer KDA snapshot (`13.85–26.79 MiB / 245 GB/s = 0.06–0.11 ms`) still **physically requires `>= 1` full 93-layer target forward pass (`~38–48 ms`)** over the uncached suffix tokens to compute next-token logits:
+  - A warm hit attaches `1,024` COW `OwnerCache` pages (`< 20 µs`) and restores a lossless `26.785 MiB` KDA snapshot plus a `2.526 MiB` DSpark ring when drafting. Computing next-token logits still requires **at least one full 93-layer target forward pass (`~38–48 ms`)** over the uncached suffix.
   - **Lossless Suffix-Forward Warm TTFT Target (`not measured`):** **`~40 – 50 ms` (`~10.5× – 13.2×` faster than `R6v2` `527 ms`, and `~2,000×` faster than `99.16 s` cold)**.
 - **Multi-Tenant Isolation & Exact Response-Cache Note (`response-cache / non-comparable`):**
   - All `HybridRadixPrefixCache` entries are strictly partitioned by `cache_salt_hash` (and disableable per-request via `S16_REQ_FLAG_NO_PREFIX_CACHE` / `--no-prefix-cache`) to prevent cross-tenant prefix timing side channels.

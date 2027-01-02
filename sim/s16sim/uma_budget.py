@@ -23,6 +23,7 @@ GIB = float(1 << 30)
 MIB = float(1 << 20)
 VMM_GRANULARITY_BYTES = 2 * (1 << 20)  # 2 MiB cuMemCreate slab alignment
 KV_PAGE_TOKENS = 64
+DSPARK_MAX_BLOCKS = 3  # kDsparkMaxBlocks proposal blocks per ring
 
 
 def _align_up(val: int, align: int) -> int:
@@ -48,11 +49,11 @@ class UmaBudgetConfig:
     max_slots: int = 64
     max_tree_nodes: int = 32
     kda_tree_mode: str = "delta_log"  # "delta_log" | "naive_branch_copies"
-    radix_kda_snapshots: int = 64     # device pool limit
+    radix_kda_snapshots: int = 64     # KdaSnapshotPool::gpu_capacity upper bound
     compress_radix_kda_bf16: bool = False
     dense_mxfp8_opt_in: bool = False
     clean_mem_available_gib: float = 117.89  # Worst-node clean boot MemAvailable (spark-01..03)
-    uma_safe_floor_gib: float = 8.0
+    uma_safe_floor_gib: float = GB10_NODE.uma_safe_floor_default_gib
 
 
 @dataclass(frozen=True)
@@ -137,7 +138,8 @@ def compute_uma_budget(
     conv_bytes_bf16 = layer_heads * 3 * D * conv_hist * 2  # 953,856 B = 0.9097 MiB
     committed_slot_bytes = ssm_bytes_f32 + conv_bytes_bf16  # 28,085,760 B = 26.7847 MiB
 
-    # The device reserves one row per configured slot and verify node, including W=1.
+    # Budget a full-width tree per slot for this comparison. The production
+    # decode_pool_rows() caps the shared log at 256 rows.
     # The recurrence uses FP32 k, v, g, beta. Raw conv inputs are BF16.
     delta_per_node = layer_heads * ((3 * D + 1) * 4 + 3 * D * 2)
     if cfg.kda_tree_mode == "delta_log":
@@ -163,7 +165,7 @@ def compute_uma_budget(
     # Each slot also keeps the rank-local FC columns of up to 32 accepted rows.
     dspark_state_gib = 0.0
     if cfg.max_tree_nodes > 1:
-        positions = model.dspark_sliding_window + model.dspark_block_size
+        positions = model.dspark_sliding_window + DSPARK_MAX_BLOCKS * model.dspark_block_size
         kv_dim = (model.dspark_num_kv_heads // cfg.world_size) * model.dspark_head_dim
         ring_bytes = positions * 2 * kv_dim * 2 * model.dspark_num_layers
         fc_cols = (len(model.dspark_tap_layers) * model.hidden_size) // cfg.world_size
@@ -174,7 +176,8 @@ def compute_uma_budget(
         static_subtotal_gib + owner_cache_kv_gib + kda_total_gib + radix_snapshots_gib + dspark_state_gib
     )
     remaining_gib = cfg.clean_mem_available_gib - total_resident_gib
-    fits = (remaining_gib >= cfg.uma_safe_floor_gib) and (total_resident_gib <= node.safe_envelope_max_gib)
+    # verify_uma_allocation_headroom requires strictly more than the floor.
+    fits = (remaining_gib > cfg.uma_safe_floor_gib) and (total_resident_gib <= node.safe_envelope_max_gib)
 
     oom_reason: Optional[str] = None
     if not fits:
@@ -184,10 +187,15 @@ def compute_uma_budget(
                 f"{cfg.clean_mem_available_gib:.2f} GiB clean MemAvailable "
                 f"({cfg.kda_tree_mode}, C={cfg.max_slots}, W={cfg.max_tree_nodes})"
             )
+        elif remaining_gib <= cfg.uma_safe_floor_gib:
+            oom_reason = (
+                f"VIOLATES UMA SAFETY FLOOR: leaves {remaining_gib:.2f} GiB <= "
+                f"{cfg.uma_safe_floor_gib:.2f} GiB floor (total {total_resident_gib:.2f} GiB)"
+            )
         else:
             oom_reason = (
-                f"VIOLATES UMA SAFETY FLOOR: leaves {remaining_gib:.2f} GiB < "
-                f"{cfg.uma_safe_floor_gib:.2f} GiB floor (total {total_resident_gib:.2f} GiB)"
+                f"EXCEEDS UMA ENVELOPE: requires {total_resident_gib:.2f} GiB > "
+                f"{node.safe_envelope_max_gib:.2f} GiB limit"
             )
 
     return UmaBudgetReport(
@@ -218,7 +226,7 @@ def compare_delta_log_vs_naive_sweep(
     slot_counts: Tuple[int, ...] = (1, 8, 16, 24, 32, 64, 128, 256),
     tree_width: int = 32,
     kv_pool_tokens: int = 1_049_600,
-    radix_snapshots: int = 64,
+    radix_snapshots: int = UmaBudgetConfig.radix_kda_snapshots,
 ) -> List[Tuple[UmaBudgetReport, UmaBudgetReport]]:
     """Returns paired `(delta_log_report, naive_branch_report)` across `C = 1..256`."""
     pairs: List[Tuple[UmaBudgetReport, UmaBudgetReport]] = []

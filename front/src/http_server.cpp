@@ -37,6 +37,7 @@ constexpr int kSendNoSigFlags = 0;
 
 constexpr size_t kMaxHttpHeaderBytes = 65536u;
 constexpr size_t kMaxHttpBodyBytes   = 64u * 1024u * 1024u; /* 64 MiB multimodal cap */
+constexpr size_t kToolRestoreHeadroomTokens = 32768u;
 constexpr uint32_t kTerminalTokFlags =
     S16_TOK_FLAG_FINISHED_EOS |
     S16_TOK_FLAG_FINISHED_LENGTH |
@@ -695,6 +696,59 @@ bool request_grammar(const XtmlEncodeOptions& opts, std::string& grammar, std::s
     return true;
 }
 
+// Count-only endpoints normalize messages too, before any submit flags exist.
+bool request_disables_prefix_cache(const JsonValue& body) {
+    const auto& control = body.get_or_null("cache_control");
+    return body.get_or_null("no_prefix_cache").as_bool() || control.as_string() == "no-cache" ||
+           control.get_or_null("type").as_string() == "no-cache";
+}
+
+size_t tool_result_cache_bytes_from_env() {
+    for (const char* name : {"CIS_PRESERVE_CLEARED_TOOL_RESULTS", "S16_PRESERVE_CLEARED_TOOL_RESULTS"}) {
+        if (const char* value = std::getenv(name)) {
+            const auto flag = to_lower(value);
+            if (flag == "0" || flag == "false" || flag == "no" || flag == "off") return 0u;
+        }
+    }
+    const char* raw = std::getenv("S16_TOOL_RESULT_LRU_MB");
+    if (!raw || !*raw) return ToolResultLruCache::kMaxBytes;
+    const char* end = raw + std::strlen(raw);
+    size_t mib = 0u;
+    const auto [ptr, ec] = std::from_chars(raw, end, mib);
+    if (ec != std::errc{} || ptr != end) return ToolResultLruCache::kMaxBytes;
+    return std::min(mib, ToolResultLruCache::kMaxBytes >> 20) << 20;
+}
+
+std::string tool_result_scope(const JsonValue& body, const std::vector<ChatMessage>& messages) {
+    // Keep explicit salts distinct even when they look like generated scopes.
+    const auto& salt = body.get_or_null("cache_salt").as_string();
+    if (!salt.empty()) return "salt:" + salt;
+    const auto& uid = body.get_or_null("metadata").get_or_null("user_id").as_string();
+    if (!uid.empty()) return "uid:" + uid;
+
+    // FNV-1a over the stable opening of the conversation. Frame text fields
+    // by role and length so different splits cannot alias by concatenation.
+    uint64_t hash = 14695981039346656037ULL;
+    auto mix = [&](uint8_t byte) { hash = (hash ^ byte) * 1099511628211ULL; };
+    auto field = [&](std::string_view text) {
+        const uint64_t len = text.size();
+        for (unsigned shift = 0; shift < 64; shift += 8) mix(static_cast<uint8_t>(len >> shift));
+        for (unsigned char c : text) mix(c);
+    };
+    bool leading = true;
+    for (const auto& message : messages) {
+        if (message.role != "system") leading = false;
+        if (!leading && message.role != "user") continue;
+        mix(leading ? 'S' : 'U');
+        if (message.parts.empty()) field(message.content);
+        for (const auto& part : message.parts) field(part.text_or_uri);
+        if (!leading) break;
+    }
+    char scope[sizeof("auto:") + 16u];
+    std::snprintf(scope, sizeof(scope), "auto:%016llx", static_cast<unsigned long long>(hash));
+    return scope;
+}
+
 bool populate_common_submit_opts(
     uint64_t req_id,
     const JsonValue& body,
@@ -874,7 +928,7 @@ bool populate_common_submit_opts(
         const int64_t tlp = body.get_or_null("top_logprobs").as_int64(1);
         out_opts.top_logprobs = static_cast<uint8_t>(std::clamp<int64_t>(tlp, 0, 20));
     }
-    if (body.get_or_null("no_prefix_cache").as_bool(false)) {
+    if (request_disables_prefix_cache(body)) {
         rflags |= S16_REQ_FLAG_NO_PREFIX_CACHE;
     }
     out_opts.req_flags       = rflags;
@@ -1036,11 +1090,12 @@ HttpServer::HttpServer(
       engine_(engine),
       cfg_(cfg),
       think_cache_(cfg.think_lru_capacity),
+      tool_result_cache_(ToolResultLruCache::kMaxEntries, tool_result_cache_bytes_from_env()),
       response_store_(cfg.response_store_capacity)
 {
-    if (const char* policy = std::getenv("S16_SYSTEM_MESSAGE_POLICY")) {
-        chronological_system_messages_ = std::string_view(policy) == "chronological";
-    }
+    const char* policy = std::getenv("S16_SYSTEM_MESSAGE_POLICY");
+    if (!policy || !*policy) policy = std::getenv("S16_SYSTEM_MESSAGES");
+    if (policy) chronological_system_messages_ = std::string_view(policy) != "fold";
     std::memset(&engine_info_, 0, sizeof(engine_info_));
     if (engine_ && api_.engine_info) {
         (void)api_.engine_info(engine_, &engine_info_);
@@ -1874,7 +1929,11 @@ bool HttpServer::handle_get_metrics(
         j.set("max_gpu_temp_c", static_cast<double>(m.max_gpu_temp_c));
         j.set("http_requests_total", http_requests_total_.load(std::memory_order_relaxed));
         j.set("think_lru_hits_total", think_cache_.hits());
+        j.set("think_lru_stores_total", think_cache_.stores());
         j.set("think_lru_entries", static_cast<uint64_t>(think_cache_.size()));
+        j.set("tool_result_lru_hits_total", tool_result_cache_.hits());
+        j.set("tool_result_lru_stores_total", tool_result_cache_.stores());
+        j.set("tool_result_lru_entries", static_cast<uint64_t>(tool_result_cache_.size()));
         j.set("response_store_entries", static_cast<uint64_t>(response_store_.size()));
         j.set("grammar_requests_total", grammar_requests_total_.load(std::memory_order_relaxed));
         return send_http_response(
@@ -1925,6 +1984,11 @@ bool HttpServer::handle_get_metrics(
     gauge_u64("s16_http_requests_total",       "counter",
               http_requests_total_.load(std::memory_order_relaxed));
     gauge_u64("s16_think_lru_hits_total",      "counter", think_cache_.hits());
+    gauge_u64("s16_think_lru_stores_total",    "counter", think_cache_.stores());
+    gauge_u64("s16_think_lru_entries",         "gauge",   think_cache_.size());
+    gauge_u64("s16_tool_result_lru_hits_total",   "counter", tool_result_cache_.hits());
+    gauge_u64("s16_tool_result_lru_stores_total", "counter", tool_result_cache_.stores());
+    gauge_u64("s16_tool_result_lru_entries",      "gauge",   tool_result_cache_.size());
     gauge_u64("s16_grammar_requests_total",    "counter",
               grammar_requests_total_.load(std::memory_order_relaxed));
 
@@ -1935,6 +1999,46 @@ bool HttpServer::handle_get_metrics(
 /* ============================================================================
  * 4. POST /v1/chat/completions (OpenAI Sync + Chunked SSE Streaming)
  * ============================================================================ */
+
+bool HttpServer::normalize_messages(const JsonValue& body, std::vector<ChatMessage>& messages,
+                                    size_t history_size) {
+    bool restored_any = false;
+    // The engine also forces NO_PREFIX_CACHE on multimodal submissions.
+    const auto has_image = [](const ChatMessage& message) {
+        return std::any_of(message.parts.begin(), message.parts.end(), [](const ContentPart& part) {
+            return part.kind == ContentPart::Kind::kImageUri;
+        });
+    };
+    if (tool_result_cache_.enabled() && !cfg_.disable_prefix_cache && !request_disables_prefix_cache(body) &&
+        std::any_of(messages.begin() + history_size, messages.end(),
+                    [](const ChatMessage& m) { return m.role == "tool"; }) &&
+        std::none_of(messages.begin(), messages.end(), has_image)) {
+        const auto salt = tool_result_scope(body, messages);
+        const size_t max_ctx = context_limit();
+        const size_t limit = max_ctx > kToolRestoreHeadroomTokens ? max_ctx - kToolRestoreHeadroomTokens : max_ctx;
+        size_t text_bytes = body.get_or_null("instructions").as_string().size();
+        for (const auto& message : messages) {
+            text_bytes += message.content.size() + message.reasoning_content.size();
+            for (const auto& part : message.parts) text_bytes += part.text_or_uri.size();
+            for (const auto& call : message.tool_calls) {
+                text_bytes += call.arguments_json.empty() && call.arguments_obj.is_object()
+                    ? call.arguments_obj.dump_compact().size() : call.arguments_json.size();
+            }
+        }
+        size_t est_tokens = (text_bytes + 2u) / 3u;
+        // Never reinsert a stored Responses history under a new request's salt.
+        for (size_t i = history_size; i < messages.size(); ++i) {
+            // Charge each restored body separately, keeping the marker in the
+            // estimate. A skipped result must leave room for smaller ones.
+            const size_t remaining = est_tokens < limit ? limit - est_tokens : 0u;
+            const size_t restored = tool_result_cache_.normalize(salt, messages[i], remaining * 3u);
+            if (restored) restored_any = true;
+            est_tokens += (restored + 2u) / 3u;
+        }
+    }
+    apply_system_message_policy(messages, chronological_system_messages_);
+    return restored_any;
+}
 
 bool HttpServer::handle_post_chat_completions(
     int client_fd,
@@ -1972,7 +2076,7 @@ bool HttpServer::handle_post_chat_completions(
         return send_json_error(client_fd, 400, "invalid_request_error", parse_err, keep_alive);
     }
 
-    apply_system_message_policy(messages, chronological_system_messages_);
+    normalize_messages(body, messages);
     XtmlEncodedPrompt encoded;
     if (!encode_xtml_prompt(tokenizer_, messages, xopts, &think_cache_, encoded, &parse_err)) {
         return send_json_error(client_fd, 400, "invalid_request_error", parse_err, keep_alive);
@@ -2352,6 +2456,7 @@ bool HttpServer::handle_post_responses(
         history = std::move(prev.conversation_history);
     }
 
+    const size_t history_size = history.size();
     /* Parse `input`: string or array of Responses API items */
     const JsonValue& input = body.get_or_null("input");
     if (input.is_string()) {
@@ -2463,7 +2568,7 @@ bool HttpServer::handle_post_responses(
         return send_json_error(client_fd, 400, "invalid_request_error", parse_err, keep_alive);
     }
 
-    apply_system_message_policy(history, chronological_system_messages_);
+    normalize_messages(body, history, history_size);
     // Responses instructions apply only to this request, even when a caller
     // later links to it using previous_response_id.
     const auto& instructions = body.get_or_null("instructions").as_string();
@@ -2768,6 +2873,22 @@ bool convert_anthropic_request_to_xtml(
 
 } // namespace
 
+bool HttpServer::encode_anthropic_prompt(const JsonValue& body, XtmlEncodeOptions& opts,
+                                         XtmlEncodedPrompt& encoded, std::string& err) {
+    std::vector<ChatMessage> messages;
+    if (!convert_anthropic_request_to_xtml(body, messages, opts, &err)) return false;
+    const bool restored = normalize_messages(body, messages);
+    if (!encode_xtml_prompt(tokenizer_, messages, opts, &think_cache_, encoded, &err)) return false;
+    if (!restored || encoded.token_ids.size() < context_limit()) return true;
+
+    // Dense text or a large tool declaration can defeat the byte estimate.
+    // The scheduler needs one free token. Retry with the original markers
+    // before submission, using the same fallback for count_tokens.
+    if (!convert_anthropic_request_to_xtml(body, messages, opts, &err)) return false;
+    apply_system_message_policy(messages, chronological_system_messages_);
+    return encode_xtml_prompt(tokenizer_, messages, opts, &think_cache_, encoded, &err);
+}
+
 bool HttpServer::handle_post_anthropic_count_tokens(
     int client_fd,
     const HttpRequest& req,
@@ -2780,16 +2901,9 @@ bool HttpServer::handle_post_anthropic_count_tokens(
             client_fd, 400, "invalid_request_error", err, keep_alive, true);
     }
 
-    std::vector<ChatMessage> messages;
     XtmlEncodeOptions xopts{};
-    if (!convert_anthropic_request_to_xtml(body, messages, xopts, &err)) {
-        return send_json_error(
-            client_fd, 400, "invalid_request_error", err, keep_alive, true);
-    }
-
-    apply_system_message_policy(messages, chronological_system_messages_);
     XtmlEncodedPrompt encoded;
-    if (!encode_xtml_prompt(tokenizer_, messages, xopts, &think_cache_, encoded, &err)) {
+    if (!encode_anthropic_prompt(body, xopts, encoded, err)) {
         return send_json_error(
             client_fd, 400, "invalid_request_error", err, keep_alive, true);
     }
@@ -2813,16 +2927,9 @@ bool HttpServer::handle_post_anthropic_messages(
             client_fd, 400, "invalid_request_error", err, keep_alive, true);
     }
 
-    std::vector<ChatMessage> messages;
     XtmlEncodeOptions xopts{};
-    if (!convert_anthropic_request_to_xtml(body, messages, xopts, &err)) {
-        return send_json_error(
-            client_fd, 400, "invalid_request_error", err, keep_alive, true);
-    }
-
-    apply_system_message_policy(messages, chronological_system_messages_);
     XtmlEncodedPrompt encoded;
-    if (!encode_xtml_prompt(tokenizer_, messages, xopts, &think_cache_, encoded, &err)) {
+    if (!encode_anthropic_prompt(body, xopts, encoded, err)) {
         return send_json_error(
             client_fd, 400, "invalid_request_error", err, keep_alive, true);
     }

@@ -237,6 +237,7 @@ struct s16_engine_s {
 
     std::vector<ActiveSlot>            active;
     std::vector<std::vector<int32_t>>  submitted_prompts;
+    std::vector<s16_submit_opts_t>     submitted_opts;
     std::vector<std::string>           registered_grammars;
     std::vector<s16_image_ref_t>       submitted_images;
     std::atomic<uint64_t>              cancelled_count{0};
@@ -371,13 +372,18 @@ s16_status_t mock_submit_mm(
 
     /* Simulate Longest-Common-Prefix cache hit against prior submitted prompts */
     uint32_t best_lcp = 0u;
-    for (const auto& prev : e->submitted_prompts) {
+    for (size_t i = 0; i < e->submitted_prompts.size(); ++i) {
+        const auto& prior = e->submitted_opts[i];
+        if (((opts->req_flags | prior.req_flags) & S16_REQ_FLAG_NO_PREFIX_CACHE) ||
+            prior.cache_salt_hash != opts->cache_salt_hash) continue;
+        const auto& prev = e->submitted_prompts[i];
         uint32_t lcp = 0u;
         const size_t lim = std::min(prev.size(), prompt.size());
         while (lcp < lim && prev[lcp] == prompt[lcp]) ++lcp;
         if (lcp > best_lcp) best_lcp = lcp;
     }
     e->submitted_prompts.push_back(prompt);
+    e->submitted_opts.push_back(*opts);
 
     for (uint32_t i = 0u; i < num_images; ++i) {
         e->submitted_images.push_back(images[i]);
@@ -956,10 +962,258 @@ JsonValue json(std::string_view text) {
     return value;
 }
 
+struct ScopedEnv {
+    const char* name;
+    bool present;
+    std::string saved;
+
+    ScopedEnv(const char* name, const char* value = nullptr) : name(name) {
+        const char* old = std::getenv(name);
+        present = old != nullptr;
+        if (old) saved = old;
+        S16_CHECK((value ? ::setenv(name, value, 1) : ::unsetenv(name)) == 0);
+    }
+    ~ScopedEnv() {
+        S16_CHECK((present ? ::setenv(name, saved.c_str(), 1) : ::unsetenv(name)) == 0);
+    }
+};
+
+void test_cleared_tool_result_prefix_reuse() {
+    ScopedEnv policy("S16_SYSTEM_MESSAGE_POLICY"), alias("S16_SYSTEM_MESSAGES");
+    const std::string output = "  diagnostic\n" + std::string(16384u, 'x') + "\n";
+    constexpr auto marker = "[Old tool result content cleared]";
+    auto request = [](JsonValue content, bool failed = false) {
+        auto history = json(R"([
+            {"role":"system","content":"base"},
+            {"role":"user","content":"read the log"},
+            {"role":"assistant","content":[
+                {"type":"tool_use","id":"toolu_abc123","name":"Read","input":{"path":"log"}}]}
+        ])");
+        auto result = JsonValue::make_object({{"type", "tool_result"}, {"tool_use_id", "toolu_abc123"},
+                                              {"content", std::move(content)}, {"is_error", failed}});
+        history.push_back(JsonValue::make_object({{"role", "user"}, {"content", JsonValue::Array{result}}}));
+        return JsonValue::make_object({{"messages", std::move(history)}});
+    };
+
+    constexpr struct {
+        const char *budget, *cis, *s16;
+        bool no_prefix_cache;
+    } modes[] = {
+        {nullptr, nullptr, nullptr, false},
+        {nullptr, nullptr, nullptr, true},
+        {"0", nullptr, nullptr, false},
+        {nullptr, "0", nullptr, false},
+        {nullptr, nullptr, "FaLsE", false},
+        {nullptr, "NO", "1", false},
+        {nullptr, "1", "Off", false},
+    };
+    for (const auto& [budget, cis, s16, no_prefix_cache] : modes) {
+        ScopedEnv mb("S16_TOOL_RESULT_LRU_MB", budget);
+        ScopedEnv cis_flag("CIS_PRESERVE_CLEARED_TOOL_RESULTS", cis);
+        ScopedEnv s16_flag("S16_PRESERVE_CLEARED_TOOL_RESULTS", s16);
+        s16_engine_s eng;
+        HttpServerConfig cfg{};
+        cfg.port = 0u;
+        cfg.smooth_sse_pacing = false;
+        cfg.disable_prefix_cache = no_prefix_cache;
+        HttpServer srv(make_mock_api_table(), &eng, cfg);
+        S16_CHECK(srv.start());
+        auto post = [&](std::string_view path, const JsonValue& body) {
+            const auto reply = http_request_raw(srv.bound_port(), "POST", path, body.dump_compact());
+            S16_CHECK(reply.status_code == 200);
+            return json(reply.body);
+        };
+        auto last_prompt = [&]() {
+            std::lock_guard<std::mutex> lk(eng.mu);
+            return eng.submitted_prompts.back();
+        };
+        auto cached = [](const JsonValue& reply) {
+            return reply.get_or_null("usage").get_or_null("cache_read_input_tokens").as_uint64(UINT64_MAX);
+        };
+
+        const auto first = post("/v1/messages", request(output, true));
+        const auto prefix = last_prompt();
+        S16_CHECK(cached(first) == 0u);
+        S16_CHECK(srv.tokenizer().decode(prefix).find("Error: " + output) != std::string::npos);
+        auto turn = request(json(R"([{"type":"text","text":" [Old tool result content cleared]\n"}])"));
+        auto& messages = *turn.find_mut("messages");
+        messages.push_back(JsonValue::make_object({{"role","assistant"}, {"content", first.get_or_null("content")}}));
+        messages.push_back(json(R"({"role":"system","content":"new instructions"})"));
+        messages.push_back(json(R"({"role":"user","content":"what changed?"})"));
+        const auto second = post("/v1/messages", turn);
+        const auto prompt = last_prompt();
+        const bool disabled = budget || cis || s16 || no_prefix_cache;
+        const auto metrics = json(http_request_raw(srv.bound_port(), "GET", "/metrics?format=json").body);
+        const auto prom = http_request_raw(srv.bound_port(), "GET", "/metrics");
+        S16_CHECK(prom.status_code == 200);
+        S16_CHECK(metrics.contains("think_lru_stores_total") && metrics.contains("think_lru_entries"));
+        S16_CHECK(prom.body.find("s16_think_lru_stores_total ") != std::string::npos);
+        S16_CHECK(prom.body.find("s16_think_lru_entries ") != std::string::npos);
+        for (const auto* key : {"tool_result_lru_hits_total", "tool_result_lru_stores_total", "tool_result_lru_entries"}) {
+            const uint64_t expected = disabled ? 0u : 1u;
+            S16_CHECK(metrics.get_or_null(key).as_uint64(UINT64_MAX) == expected);
+            const auto sample = std::string("s16_") + key + " " + std::to_string(expected) + "\n";
+            S16_CHECK(prom.body.find(sample) != std::string::npos);
+        }
+        if (disabled) {
+            S16_CHECK(srv.tokenizer().decode(prompt).find(marker) != std::string::npos);
+            if (no_prefix_cache) S16_CHECK(cached(second) == 0u);
+            srv.stop();
+            continue;
+        }
+        S16_CHECK(cached(second) == prefix.size());
+        S16_CHECK(prompt.size() > prefix.size() && std::equal(prefix.begin(), prefix.end(), prompt.begin()));
+
+        // A plain-string marker must produce the very same tokens across adapters.
+        const auto cleared = request(marker);
+        const auto count = first.get_or_null("usage").get_or_null("input_tokens").as_uint64();
+        S16_CHECK(post("/v1/messages/count_tokens", cleared).get_or_null("input_tokens").as_uint64() == count);
+        S16_CHECK(post("/v1/tokenize", cleared).get_or_null("count").as_uint64() == count);
+        post("/v1/chat/completions", cleared);
+        S16_CHECK(last_prompt() == prefix);
+        post("/v1/responses", JsonValue::make_object({{"input", cleared.get_or_null("messages")}}));
+        S16_CHECK(last_prompt() == prefix);
+
+        // Anonymous sessions include the leading system and first user prompt only.
+        auto different = turn;
+        different.set("system", "another project");
+        post("/v1/messages", different);
+        S16_CHECK(srv.tokenizer().decode(last_prompt()).find(marker) != std::string::npos);
+        different = turn;
+        different.find_mut("messages")->mutable_array()[1].set("content", "read the other log");
+        post("/v1/messages", different);
+        S16_CHECK(srv.tokenizer().decode(last_prompt()).find(marker) != std::string::npos);
+
+        // Both clients used the same tool_use_id and first prompt. Empty salt
+        // must still select the metadata scope on the second turn.
+        auto session = request("sess-a private result");
+        session.set("metadata", JsonValue::make_object({{"user_id", "sess-a"}}));
+        post("/v1/messages", session);
+        const auto session_prefix = last_prompt();
+        auto followup = turn;
+        followup.set("cache_salt", "");
+        followup.set("metadata", JsonValue::make_object({{"user_id", "sess-b"}}));
+        post("/v1/messages", followup);
+        S16_CHECK(srv.tokenizer().decode(last_prompt()).find(marker) != std::string::npos);
+        followup.set("metadata", session.get_or_null("metadata"));
+        S16_CHECK(cached(post("/v1/messages", followup)) == session_prefix.size());
+        const auto restored = last_prompt();
+        S16_CHECK(restored.size() > session_prefix.size() &&
+                  std::equal(session_prefix.begin(), session_prefix.end(), restored.begin()));
+
+        auto tenant = cleared;
+        tenant.set("cache_salt", "one");
+        tenant.set("metadata", session.get_or_null("metadata"));
+        S16_CHECK(cached(post("/v1/messages", tenant)) == 0u);
+        S16_CHECK(srv.tokenizer().decode(last_prompt()).find(marker) != std::string::npos);
+        auto private_result = request("tenant one only");
+        private_result.set("cache_salt", "one");
+        post("/v1/tokenize", private_result);
+        post("/v1/messages", tenant);
+        S16_CHECK(srv.tokenizer().decode(last_prompt()).find("tenant one only") != std::string::npos);
+        tenant.set("cache_salt", "two");
+        S16_CHECK(cached(post("/v1/messages", tenant)) == 0u);
+        S16_CHECK(srv.tokenizer().decode(last_prompt()).find(marker) != std::string::npos);
+
+        for (const auto& name : {"no_prefix_cache", "cache_control"}) {
+            const JsonValue flag = std::string_view(name) == "cache_control" ? JsonValue("no-cache") : JsonValue(true);
+            auto bypass = cleared;
+            bypass.set(name, flag);
+            S16_CHECK(cached(post("/v1/messages", bypass)) == 0u);
+            S16_CHECK(srv.tokenizer().decode(last_prompt()).find(marker) != std::string::npos);
+            auto replacement = request("private replacement");
+            replacement.set(name, flag);
+            post("/v1/messages/count_tokens", replacement);
+            post("/v1/messages", cleared);
+            S16_CHECK(last_prompt() == prefix);
+        }
+        srv.stop();
+    }
+}
+
+void test_cleared_tool_result_headroom() {
+    ScopedEnv budget("S16_TOOL_RESULT_LRU_MB"), cis("CIS_PRESERVE_CLEARED_TOOL_RESULTS");
+    ScopedEnv s16_flag("S16_PRESERVE_CLEARED_TOOL_RESULTS");
+    constexpr uint32_t context = 38u * 1024u;
+    constexpr auto marker = "[Old tool result content cleared]";
+    const std::string first(10240u, 'x'), second(10240u, 'y');
+    auto request = [&](bool cleared, size_t padding) {
+        auto body = json(R"({"messages":[
+            {"role":"user","content":"read both logs"},
+            {"role":"assistant","content":[
+                {"type":"tool_use","id":"one","name":"Read","input":{}},
+                {"type":"tool_use","id":"two","name":"Read","input":{}}]},
+            {"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"one"},
+                {"type":"tool_result","tool_use_id":"two"}]}
+        ]})");
+        auto& results = body.find_mut("messages")->mutable_array().back().find_mut("content")->mutable_array();
+        results[0].set("content", cleared ? marker : first);
+        results[1].set("content", cleared ? marker : second);
+        if (padding) results.push_back(JsonValue::make_object({{"type", "text"}, {"text", std::string(padding, 'p')}}));
+        return body.dump_compact();
+    };
+    for (bool use_config : {false, true}) {
+        struct Engine : s16_engine_s { uint32_t reported_context; } eng;
+        eng.reported_context = use_config ? 0u : context;
+        auto api = make_mock_api_table();
+        api.engine_info = [](const s16_engine_t* e, s16_engine_info_t* info) {
+            const auto status = mock_info(e, info);
+            info->max_model_len = static_cast<const Engine*>(e)->reported_context;
+            return status;
+        };
+        api.engine_submit = [](s16_engine_t* e, const int32_t* toks, uint32_t n, const s16_submit_opts_t* opts) {
+            if (n + opts->max_new_tokens > context) return S16_ERR_INVALID_ARG;
+            return mock_submit(e, toks, n, opts);
+        };
+        HttpServerConfig cfg{};
+        cfg.port = 0;
+        cfg.smooth_sse_pacing = false;
+        if (use_config) cfg.max_model_len = context;
+        HttpServer srv(api, &eng, cfg);
+        S16_CHECK(srv.start());
+        const auto port = srv.bound_port();
+        auto last_prompt = [&]() {
+            std::lock_guard<std::mutex> lk(eng.mu);
+            return srv.tokenizer().decode(eng.submitted_prompts.back());
+        };
+        S16_CHECK(http_request_raw(port, "POST", "/v1/messages", request(false, 0)).status_code == 200);
+        // 38K minus 32K allows one 10 KiB result at three bytes/token, never both.
+        S16_CHECK(http_request_raw(port, "POST", "/v1/messages", request(true, 0)).status_code == 200);
+        const auto partial = last_prompt();
+        S16_CHECK(partial.find(first) != std::string::npos && partial.find(second) == std::string::npos);
+        S16_CHECK(partial.find(marker) != std::string::npos);
+        // With 30 KiB of trailing text even one result would overflow the mock engine.
+        constexpr size_t padding = 30u * 1024u;
+        S16_CHECK(http_request_raw(port, "POST", "/v1/messages", request(false, padding)).status_code == 400);
+        S16_CHECK(http_request_raw(port, "POST", "/v1/messages", request(true, padding)).status_code == 200);
+        const auto guarded = last_prompt();
+        S16_CHECK(guarded.find(marker) != guarded.rfind(marker));
+        const auto metrics = json(http_request_raw(port, "GET", "/metrics?format=json").body);
+        S16_CHECK(metrics.get_or_null("tool_result_lru_hits_total").as_uint64() == 1u);
+
+        // The message-only estimate allows the first result, but the tool
+        // declaration fills the remaining context after tokenization.
+        auto large_schema = json(request(true, 0));
+        auto tool = json(R"({"name":"Read","input_schema":{"type":"object"}})");
+        tool.set("description", std::string(padding, 'd'));
+        large_schema.set("tools", JsonValue::Array{tool});
+        const auto wire = large_schema.dump_compact();
+        const auto reply = http_request_raw(port, "POST", "/v1/messages", wire);
+        S16_CHECK(reply.status_code == 200);
+        const auto fallback = last_prompt();
+        S16_CHECK(fallback.find(marker) != fallback.rfind(marker));
+        const auto count = http_request_raw(port, "POST", "/v1/messages/count_tokens", wire);
+        S16_CHECK(count.status_code == 200);
+        const auto usage = json(reply.body).get_or_null("usage");
+        S16_CHECK(json(count.body).get_or_null("input_tokens").as_uint64() ==
+                  usage.get_or_null("input_tokens").as_uint64() +
+                  usage.get_or_null("cache_read_input_tokens").as_uint64());
+        srv.stop();
+    }
+}
+
 void test_system_message_policy() {
-    constexpr auto key = "S16_SYSTEM_MESSAGE_POLICY";
-    const char* old = std::getenv(key);
-    const std::string saved = old ? old : "";
     const auto history = json(R"([
         {"role":"system","content":"base"},
         {"role":"developer","content":"more"},
@@ -976,9 +1230,16 @@ void test_system_message_policy() {
         {"role":"user","content":"next request"},
         {"role":"system","content":"update_c"}
     ])");
-    for (const char* mode : {"", "fold", "chronological"}) {
-        S16_CHECK((*mode ? ::setenv(key, mode, 1) : ::unsetenv(key)) == 0);
-        const bool chronological = std::string_view(mode) == "chronological";
+    constexpr struct {
+        const char *policy, *alias;
+        bool chronological;
+    } policies[] = {
+        {nullptr, nullptr, true}, {"", nullptr, true}, {"other", nullptr, true},
+        {nullptr, "chronological", true}, {nullptr, "fold", false}, {"", "fold", false},
+        {"chronological", "fold", true}, {"fold", "chronological", false}
+    };
+    for (const auto& [policy, alias, chronological] : policies) {
+        ScopedEnv primary("S16_SYSTEM_MESSAGE_POLICY", policy), fallback("S16_SYSTEM_MESSAGES", alias);
         s16_engine_s eng;
         HttpServerConfig cfg{};
         cfg.port = 0u;
@@ -1045,7 +1306,6 @@ void test_system_message_policy() {
         }
         srv.stop();
     }
-    S16_CHECK((old ? ::setenv(key, saved.c_str(), 1) : ::unsetenv(key)) == 0);
 }
 
 constexpr std::string_view kChatPath = "/v1/chat/completions";
@@ -1901,9 +2161,19 @@ void test_agent_tool_policy_streams_and_history() {
     };
     auto check_prompt = [&]() {
         const auto text = last_prompt();
-        S16_CHECK(text.find("change_a") < text.find("initial"));
-        S16_CHECK(text.find("change_b") < text.find("initial"));
-        S16_CHECK(text.find("Tool reference: Read") != std::string::npos);
+        const auto initial = text.find("initial");
+        const auto result = text.find("Tool reference: Read");
+        const auto first_update = text.find("change_a");
+        const auto second_update = text.find("change_b");
+        S16_CHECK(initial < result && result != std::string::npos);
+        S16_CHECK(first_update < second_update && second_update != std::string::npos);
+        const char* mode = std::getenv("S16_SYSTEM_MESSAGE_POLICY");
+        if (!mode || !*mode) mode = std::getenv("S16_SYSTEM_MESSAGES");
+        if (mode && std::string_view(mode) == "fold") {
+            S16_CHECK(second_update < initial);
+        } else {
+            S16_CHECK(result < first_update);
+        }
         S16_CHECK(text.find("opaque_bytes") == std::string::npos);
         S16_CHECK(text.find("hosted_") == std::string::npos);
         S16_CHECK(text.find("Deferred") == std::string::npos);
@@ -2465,6 +2735,8 @@ int main() {
     S16_RUN_TEST(test_prefill_wait_and_parser_accounting);
     S16_RUN_TEST(test_agent_tool_policy_streams_and_history);
     S16_RUN_TEST(test_system_message_policy);
+    S16_RUN_TEST(test_cleared_tool_result_prefix_reuse);
+    S16_RUN_TEST(test_cleared_tool_result_headroom);
     S16_RUN_TEST(test_live_dlopen_16rank_cluster_http_sse_e2e);
     std::printf("=== ALL %d LIVE HTTP/SSE E2E TESTS PASSED ===\n", g_tests_run);
     return 0;

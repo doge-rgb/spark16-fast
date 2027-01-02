@@ -5,7 +5,7 @@
 >
 > **Enabled by default.** Contiguous prefills run eagerly. Eligible distributed prefills use adaptive 8/16-way DSA, Q8 scoring, radix11 Top-2048 and automatic MLA broadcast or owner gather/scatter. W13 prefetch uses 32-column tiles. Decode uses KDA ancestor masks, exact row counts, per-slot lexical bypass and tree limits of `24/12/4/3/2`. The planner charges drafting once. Fair prefill scheduling and `10 s` SSE heartbeats are enabled.
 >
-> **Opt-in settings.** Registered routed-down gather, 64-column W13, `262,144`-element RS16 shards, fixed DSA or MLA modes, larger decode budgets, EP1/TP16 and chronological system messages remain optional. The default `163,840`-element RS16 shard had zero retransmits in the A/B test. The larger shard overflowed the switch buffer.
+> **Opt-in settings.** Registered routed-down gather, 64-column W13, `262,144`-element RS16 shards, fixed DSA or MLA modes, larger decode budgets, EP1/TP16 and legacy system message folding remain optional. The default `163,840`-element RS16 shard had zero retransmits in the A/B test. The larger shard overflowed the switch buffer.
 
 The runbook below preserves the original Wave 10 experiments and promotion criteria. Use the original build to replay A0. The [current launcher settings](running-spark16.md#5-wave-106-launch-defaults) differ from that baseline. The qualification explicitly selected `--dense-mxfp8 --max-slots 32`.
 
@@ -79,7 +79,7 @@ make BACKEND=direct test-direct-gpu-parity
 | --- | --- | --- | --- |
 | C1 | `S16_SP16_MIN_ROWS=64\|128\|256\|512` | Warm suffix lengths `32`, `80`, `128`, `192`, `256` on `8K` & `32K` cached prefixes (`32,688 / 32,768` reused) | Recall Phase 3c showed `SP16=64` beat `SP16=256` at `M=106..149`; confirm exact crossover on `EP=2/TP=8` + Wave 10 `RS16` and pick empirical winner |
 | C2 | `S16_MLA_LONG_MODE=auto` vs `owner` vs `broadcast` (`S16_MLA_REPLICA_TOKENS=32768\|0`) | Warm suffix `80..256` on `32K` & `64K` (tests `use_mla_replica` vs `owner` vs `broadcast`) | Verify `auto` (replica `< 256` rows) remains fastest on `<= 32K` and check `64K` warm behavior |
-| C3 | `S16_SYSTEM_MESSAGE_POLICY=chronological` vs `fold` | Multi-turn Claude Code / OpenAI Chat / Responses trace with mid-conversation system updates & tool calls | Confirm `prefix_cache_hit_tokens` rises on Turn 2+ without breaking tool-call/result adjacency or response quality |
+| C3 | `S16_SYSTEM_MESSAGE_POLICY=chronological` (default) vs `fold` (legacy) | Multi-turn Claude Code / OpenAI Chat / Responses trace with mid-conversation system updates & tool calls | Confirm `prefix_cache_hit_tokens` rises on Turn 2+ without breaking tool-call/result adjacency or response quality |
 
 ---
 

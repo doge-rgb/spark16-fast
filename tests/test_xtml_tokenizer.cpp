@@ -11,6 +11,7 @@
 #include <cstring>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -222,7 +223,7 @@ void test_tiktoken_bpe_and_anti_injection_provenance() {
 }
 
 /* ============================================================================
- * 4. Exact Kimi K3.1 Pro XTML Wire Encoder & SHA-256 <think> LRU Cache Tests
+ * 4. Exact Kimi K3.1 Pro XTML Wire Encoder & LRU Cache Tests
  * ============================================================================ */
 
 void test_xtml_wire_encoder_and_think_lru() {
@@ -376,6 +377,111 @@ void test_xtml_wire_encoder_and_think_lru() {
         if (tok.specials().is_control_or_special_id(tid)) ++actual_specials;
     }
     S16_CHECK(actual_specials == expected_specials);
+}
+
+void test_tool_result_lru() {
+    S16_CHECK(is_cleared_tool_result_tombstone(" \t[Old tool result content cleared]\r\n"));
+    S16_CHECK(!is_cleared_tool_result_tombstone("[Old tool result content cleared] extra"));
+    S16_CHECK(!is_cleared_tool_result_tombstone(""));
+
+    std::string text;
+    bool error = false;
+    ToolResultLruCache cache(2u);
+    S16_CHECK(cache.size() == 0u && cache.hits() == 0u && cache.stores() == 0u);
+    cache.remember("", "call", "  失败\n", true);
+    cache.remember("tenant", "call", "other", false);
+    S16_CHECK(cache.lookup("", "call", text, error) && text == "  失败\n" && error);
+    cache.remember("", "next", "new", false);
+    S16_CHECK(!cache.lookup("tenant", "call", text, error));
+    S16_CHECK(cache.lookup("", "call", text, error) && text == "  失败\n" && error);
+
+    // Both pairs would produce the same key if the separator could occur in either field.
+    cache.remember(std::string("a\0b", 3u), "c", "private", false);
+    S16_CHECK(!cache.lookup("a", std::string("b\0c", 3u), text, error));
+    S16_CHECK(cache.size() == 2u && cache.hits() == 2u && cache.stores() == 3u);
+
+    ToolResultLruCache bounded(8u, 1000u);
+    const std::string body(400u, 'x');
+    const std::string shorter(100u, 'a');
+    bounded.remember("", "a", body, true);
+    bounded.remember("", "b", body, true);
+    bounded.remember("", "a", shorter, false);
+    bounded.remember("", "c", body, false);
+    S16_CHECK(bounded.lookup("", "a", text, error) && text == shorter && !error);
+    S16_CHECK(bounded.lookup("", "b", text, error) && text == body && error);
+    // Growing the most recent entry must evict both of the other entries.
+    const std::string large(950u, 'y');
+    bounded.remember("", "b", large, false);
+    S16_CHECK(!bounded.lookup("", "c", text, error));
+    S16_CHECK(!bounded.lookup("", "a", text, error));
+    S16_CHECK(bounded.lookup("", "b", text, error) && text == large && !error);
+    S16_CHECK(bounded.size() == 1u && bounded.hits() == 3u && bounded.stores() == 5u);
+
+    ToolResultLruCache defaults;
+    for (int i = 0; i <= 4096; ++i) {
+        defaults.remember("", std::to_string(i), "ok", false);
+    }
+    S16_CHECK(!defaults.lookup("", "0", text, error));
+    S16_CHECK(defaults.lookup("", "1", text, error));
+
+    std::string limit(2u * 1024u * 1024u, 'z');
+    defaults.remember("", "fits", limit, false);
+    limit.push_back('z');
+    defaults.remember("", "too-large", limit, false);
+    S16_CHECK(!defaults.lookup("", "too-large", text, error));
+    S16_CHECK(defaults.lookup("", "fits", text, error) && text.size() == limit.size() - 1u);
+
+    ToolResultLruCache disabled(4096u, 0u);
+    disabled.remember("", "call", "hidden", true);
+    S16_CHECK(!disabled.lookup("", "call", text, error));
+    S16_CHECK(disabled.size() == 0u && disabled.hits() == 0u && disabled.stores() == 0u);
+
+    ChatMessage tool;
+    tool.role = "tool";
+    tool.tool_call_id = "mixed";
+    tool.parts = {ContentPart::text("original")};
+    defaults.normalize("", tool);
+    const auto marker = ContentPart::text("[Old tool result content cleared]");
+    for (const auto& extra : {ContentPart::text("details"), ContentPart::image("image")}) {
+        tool.parts = {marker, extra};
+        defaults.normalize("", tool);
+        S16_CHECK(tool.content.empty() && tool.parts.size() == 2u);
+        S16_CHECK(tool.parts.front().text_or_uri == marker.text_or_uri);
+    }
+    // A skipped restore retains the original marker and error status. An
+    // exact fit counts once and restores the cached flag with the text.
+    const auto hits = defaults.hits();
+    const auto stores = defaults.stores();
+    tool.parts = {marker};
+    tool.is_error = true;
+    S16_CHECK(defaults.normalize("", tool, 7u) == 0u);
+    S16_CHECK(tool.is_error && tool.parts.size() == 1u && tool.parts.front().text_or_uri == marker.text_or_uri);
+    S16_CHECK(defaults.hits() == hits);
+    S16_CHECK(defaults.normalize("", tool, 8u) == 8u);
+    S16_CHECK(!tool.is_error && tool.content == "original" && tool.parts.empty());
+    tool.content = marker.text_or_uri;
+    defaults.normalize("", tool);
+    S16_CHECK(tool.content == "original");
+    S16_CHECK(defaults.hits() == hits + 2u && defaults.stores() == stores);
+}
+
+void test_tool_result_lru_concurrent_tenants() {
+    ToolResultLruCache cache(2u);
+    auto replay = [&](const std::string& salt) {
+        for (int i = 0; i < 100; ++i) {
+            const std::string body = salt + std::to_string(i);
+            const bool failed = i % 2 == 0;
+            cache.remember(salt, "same-id", body, failed);
+            std::string text;
+            bool error = false;
+            S16_CHECK(cache.lookup(salt, "same-id", text, error));
+            S16_CHECK(text == body && error == failed);
+        }
+    };
+    std::thread worker(replay, "first");
+    replay("second");
+    worker.join();
+    S16_CHECK(cache.size() == 2u && cache.hits() == 200u && cache.stores() == 200u);
 }
 
 /* ============================================================================
@@ -931,6 +1037,8 @@ int main() {
     S16_RUN_TEST(test_rfc8259_json_and_sorted_serializer);
     S16_RUN_TEST(test_tiktoken_bpe_and_anti_injection_provenance);
     S16_RUN_TEST(test_xtml_wire_encoder_and_think_lru);
+    S16_RUN_TEST(test_tool_result_lru);
+    S16_RUN_TEST(test_tool_result_lru_concurrent_tenants);
     S16_RUN_TEST(test_xtml_streaming_parser_and_provenance);
     S16_RUN_TEST(test_agent_history_and_midturn_tool_updates);
     S16_RUN_TEST(test_agent_streaming_policy_and_arguments);

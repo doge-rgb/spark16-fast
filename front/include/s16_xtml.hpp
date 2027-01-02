@@ -128,6 +128,50 @@ private:
     std::atomic<uint64_t> stores_{0};
 };
 
+bool is_cleared_tool_result_tombstone(std::string_view text) noexcept;
+
+// Recover plain tool outputs that Claude Code clears between turns. The
+// byte budget includes the salt and call ID as well as the original body.
+class ToolResultLruCache {
+public:
+    static constexpr size_t kMaxEntries = 4096u;
+    static constexpr size_t kMaxBytes = 64u << 20;
+    static constexpr size_t kMaxEntryBytes = 2u << 20;
+
+    explicit ToolResultLruCache(size_t max_entries = kMaxEntries, size_t max_bytes = kMaxBytes) noexcept;
+
+    bool enabled() const noexcept { return max_entries_ && max_bytes_; }
+    void remember(std::string_view salt, std::string_view call_id, std::string_view text, bool is_error);
+    bool lookup(std::string_view salt, std::string_view call_id, std::string& text, bool& is_error,
+                size_t max_restore_bytes = kMaxEntryBytes);
+    // Return bytes restored, or zero for a store, miss or skipped restoration.
+    size_t normalize(std::string_view salt, ChatMessage& message, size_t max_restore_bytes = kMaxEntryBytes);
+
+    size_t size() const;
+    uint64_t hits() const noexcept { return hits_.load(std::memory_order_relaxed); }
+    uint64_t stores() const noexcept { return stores_.load(std::memory_order_relaxed); }
+
+private:
+    struct Entry {
+        std::string key;
+        std::string text;
+        bool is_error;
+        size_t bytes() const noexcept { return key.size() + text.size(); }
+    };
+    std::string make_key(std::string_view salt, std::string_view call_id) const;
+
+    const size_t max_entries_;
+    const size_t max_bytes_;
+    mutable std::mutex mu_;
+    size_t total_bytes_ = 0u;
+    std::list<Entry> lru_;
+    // Views reference immutable list keys, stable across splice. Erase the
+    // view before removing its entry from the list.
+    std::unordered_map<std::string_view, std::list<Entry>::iterator> index_;
+    std::atomic<uint64_t> hits_{0};
+    std::atomic<uint64_t> stores_{0};
+};
+
 /* ============================================================================
  * 3. XTML Wire Encoder (`build_xtml_prompt`)
  * ============================================================================ */

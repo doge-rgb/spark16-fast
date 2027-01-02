@@ -1115,9 +1115,7 @@ void DistributedKvKdaStore::commit_tree_truncation(
 
 uint32_t DistributedKvKdaStore::capture_kda_snapshot(uint32_t slot, bool compress_bf16) {
     if (slot >= slot_kda_ssm.size()) return kInvalidKdaSnapshotId;
-    uint32_t sid = kda_snap_pool.alloc_snapshot();
-    while (sid == kInvalidKdaSnapshotId && radix_cache.evict_lru_leaves(1u))
-        sid = kda_snap_pool.alloc_snapshot();
+    const auto sid = radix_cache.alloc_snapshot_for_slot(slot_page_tables[slot]);
     if (sid == kInvalidKdaSnapshotId) return kInvalidKdaSnapshotId;
     auto& dst = saved_kda_snapshots[sid];
     dst.compressed_bf16 = compress_bf16;

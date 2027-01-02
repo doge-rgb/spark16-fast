@@ -4353,7 +4353,9 @@ s16_status_t vt_bind_fabric_and_alloc_state(
 
     // Size the FP32 delta pool for the actual tree limit. Raw conv projections remain BF16.
     r->delta_pool_rows = decode_pool_rows(max_slots, r->init_cfg.max_tree_nodes);
-    /* Size Radix KDA snapshot pool conservatively within UMA floor (64 snapshots = 0.865 GiB BF16 including conv) */
+    // 64 lossless snapshots cost 1.674 GiB for FP32 SSM + BF16 conv and
+    // 0.162 GiB for DSpark rings. Thin the 8K grid to 16K at 1M to stay
+    // above the 10 GiB UMA floor with the full KV pool mapped.
     r->max_kda_snaps   = KdaSnapshotPool::gpu_capacity(r->max_kv_pages);
 
     // State is allocated once at bind, before whole or segment capture.

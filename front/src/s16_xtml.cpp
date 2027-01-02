@@ -335,6 +335,95 @@ size_t ThinkLruCache::size() const {
     return lru_list_.size();
 }
 
+bool is_cleared_tool_result_tombstone(std::string_view text) noexcept {
+    return trim_ascii(text) == "[Old tool result content cleared]";
+}
+
+ToolResultLruCache::ToolResultLruCache(size_t max_entries, size_t max_bytes) noexcept
+    : max_entries_(std::min(max_entries, kMaxEntries)),
+      max_bytes_(std::min(max_bytes, kMaxBytes)) {}
+
+std::string ToolResultLruCache::make_key(std::string_view salt, std::string_view call_id) const {
+    // JSON strings can contain NUL. Never let either field spoof the separator.
+    if (!max_entries_ || call_id.empty() || salt.size() >= max_bytes_ ||
+        call_id.size() >= max_bytes_ - salt.size() ||
+        salt.find('\0') != salt.npos || call_id.find('\0') != call_id.npos) return {};
+    std::string key(salt);
+    key.push_back('\0');
+    key.append(call_id);
+    return key;
+}
+
+void ToolResultLruCache::remember(std::string_view salt, std::string_view call_id,
+                                  std::string_view text, bool is_error) {
+    if (text.empty() || text.size() > kMaxEntryBytes || is_cleared_tool_result_tombstone(text)) return;
+    auto key = make_key(salt, call_id);
+    if (key.empty() || key.size() + text.size() > max_bytes_) return;
+
+    std::lock_guard<std::mutex> lk(mu_);
+    if (auto it = index_.find(key); it != index_.end()) {
+        auto& entry = *it->second;
+        const auto old_bytes = entry.bytes();
+        if (entry.text != text) entry.text = std::string(text);
+        entry.is_error = is_error;
+        total_bytes_ -= old_bytes;
+        lru_.splice(lru_.begin(), lru_, it->second);
+    } else {
+        lru_.push_front({std::move(key), std::string(text), is_error});
+        try {
+            index_.emplace(lru_.front().key, lru_.begin());
+        } catch (...) {
+            lru_.pop_front();
+            throw;
+        }
+    }
+    total_bytes_ += lru_.front().bytes();
+    while (total_bytes_ > max_bytes_ || lru_.size() > max_entries_) {
+        total_bytes_ -= lru_.back().bytes();
+        index_.erase(lru_.back().key);
+        lru_.pop_back();
+    }
+    stores_.fetch_add(1u, std::memory_order_relaxed);
+}
+
+bool ToolResultLruCache::lookup(std::string_view salt, std::string_view call_id,
+                                std::string& text, bool& is_error, size_t max_restore_bytes) {
+    const auto key = make_key(salt, call_id);
+    if (key.empty()) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = index_.find(key);
+    // Check under the lock before copying or promoting a potentially large result.
+    if (it == index_.end() || it->second->text.size() > max_restore_bytes) return false;
+    lru_.splice(lru_.begin(), lru_, it->second);
+    text = it->second->text;
+    is_error = it->second->is_error;
+    hits_.fetch_add(1u, std::memory_order_relaxed);
+    return true;
+}
+
+size_t ToolResultLruCache::size() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return lru_.size();
+}
+
+size_t ToolResultLruCache::normalize(std::string_view salt, ChatMessage& message, size_t max_restore_bytes) {
+    if (!enabled() || message.role != "tool" || message.tool_call_id.empty()) return 0u;
+    if (!message.parts.empty() &&
+        (message.parts.size() != 1u || message.parts.front().kind != ContentPart::Kind::kText)) return 0u;
+
+    const auto& text = message.parts.empty() ? message.content : message.parts.front().text_or_uri;
+    if (is_cleared_tool_result_tombstone(text)) {
+        if (max_restore_bytes && lookup(salt, message.tool_call_id, message.content, message.is_error,
+                                        max_restore_bytes)) {
+            message.parts.clear();
+            return message.content.size();
+        }
+    } else if (!text.empty()) {
+        remember(salt, message.tool_call_id, text, message.is_error);
+    }
+    return 0u;
+}
+
 /* ============================================================================
  * 3. Exact Kimi K3.1 Pro XTML Wire Encoder
  * ============================================================================ */

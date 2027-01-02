@@ -302,8 +302,9 @@ size_t first_prefill_slot(const s16_engine_s& eng) noexcept {
     return first;
 }
 
-// Checkpoints use exact row offsets. Only the large single-slot WY scan
-// needs 16-row boundaries. A hit always leaves one row to produce logits.
+} // namespace
+
+// A hit always leaves one row to produce logits.
 WirePrefillSlice plan_prefill_slice(const RequestSlotState& sl, uint32_t count,
                                    const S16ModelConfig& cfg, const EngineVocabTable& vocab) {
     WirePrefillSlice s{};
@@ -317,22 +318,30 @@ WirePrefillSlice plan_prefill_slice(const RequestSlotState& sl, uint32_t count,
     s.top_k = sl.top_k;
     if (sl.req_flags & S16_REQ_FLAG_NO_PREFIX_CACHE) return s;
 
-    constexpr uint32_t interval = 8192u;
+    constexpr uint32_t interval = kRadixCheckpointTokens;
+    // The whole slice reserves IDs before publishing any of them. Leave
+    // room for the prefix grid even when several editable suffixes compete
+    // for the last ID. The final turn tip can recycle a suffix after prefill.
+    constexpr uint32_t capacity = KdaSnapshotPool::gpu_capacity(UINT32_MAX);
+    uint32_t stride = interval;
+    while (uint64_t{capacity} * stride < sl.prompt_len) stride *= 2u;
+    const uint32_t available = capacity - s.start_pos / stride;
     const uint32_t stop = s.start_pos + count;
+    uint32_t n = 0u;
     auto add = [&](uint32_t pos) {
-        if (pos <= s.start_pos || pos > stop || pos >= sl.prompt_len) return;
-        if (count > 256u && !(count % kKvPageTokens)) {
+        if (n >= available || n >= std::size(s.snap_rows) ||
+            pos <= s.start_pos || pos > stop || pos >= sl.prompt_len) return;
+        // Prefer WY-aligned suffixes, but never shift an absolute grid point
+        // when resuming from an unaligned turn tip.
+        if (pos % interval && count > 256u && !(count % kKvPageTokens)) {
             pos -= (pos - s.start_pos) % 16u;
             if (pos == s.start_pos) return;
         }
-        for (auto& offset : s.snap_rows) {
-            if (offset == pos - s.start_pos) return;
-            if (!offset) {
-                offset = pos - s.start_pos;
-                return;
-            }
-        }
+        const uint32_t offset = pos - s.start_pos;
+        if (std::find(s.snap_rows, s.snap_rows + n, offset) == s.snap_rows + n)
+            s.snap_rows[n++] = offset;
     };
+    add((s.start_pos / interval + 1u) * interval);
     // Keep a small editable suffix. On a short request a second checkpoint
     // is available for the common system/template prefix, even on page 0.
     const uint32_t tail = sl.prompt_len >= 512u ? 16u : 1u;
@@ -350,7 +359,6 @@ WirePrefillSlice plan_prefill_slice(const RequestSlotState& sl, uint32_t count,
         }
         add(last - kKvPageTokens);
     }
-    add((s.start_pos / interval + 1u) * interval);
     // Seed the request's own salted XTML preamble on its first prefill.
     // This skips the user's content and never shares across cache salts.
     if (!s.start_pos) {
@@ -376,11 +384,11 @@ WirePrefillSlice plan_prefill_slice(const RequestSlotState& sl, uint32_t count,
         }
         add((sl.prompt_len - 2u * kKvPageTokens) / 16u * 16u);
     }
-    const size_t n = std::count_if(std::begin(s.snap_rows), std::end(s.snap_rows),
-                                   [](uint32_t r) { return r != 0u; });
     std::sort(s.snap_rows, s.snap_rows + n);
     return s;
 }
+
+namespace {
 
 // Both commands carry any pending truncations. The first one commits all
 // accepted rows on every rank before a snapshot can observe the slot.
@@ -937,7 +945,9 @@ s16_status_t scheduler_driver_step(
             uint32_t count = sl.prompt_len - sl.prefill_cursor;
             if (!sample) {
                 count = std::min(max_slice, 8192u);
-                if (count >= kKvPageTokens) count -= count % kKvPageTokens;
+                // End on a page boundary so subsequent WY slices stay aligned
+                // even if this one started at a partial-page cache hit.
+                if (count >= kKvPageTokens) count -= (sl.prefill_cursor + count) % kKvPageTokens;
             } else if (count > max_slice - rows || (j && count > 512u)) {
                 continue;
             }

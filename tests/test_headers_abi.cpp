@@ -685,6 +685,7 @@ void test_owner_cache_delta_log_kda_and_radix() {
     S16_CHECK(KdaSnapshotPool::gpu_capacity(4u) == 16u);
     S16_CHECK(KdaSnapshotPool::gpu_capacity(48u) == 48u);
     S16_CHECK(KdaSnapshotPool::gpu_capacity(4096u) == 64u);
+    S16_CHECK(64u * kda_geom.radix_snapshot_bytes_f32() == 1797488640ULL); // 1.674 GiB
     kda_snaps.init(16u, true);
 
     const uint32_t p0 = kv_pool.alloc_page();
@@ -753,6 +754,124 @@ void test_owner_cache_delta_log_kda_and_radix() {
     S16_CHECK(!radix.match_longest_valid_prefix(8u, prompt.data(), 140u).matched_tokens);
     S16_CHECK(radix.evict_lru_leaves(16u) == 5u);
     S16_CHECK(!kv_pool.used_pages() && !kda_snaps.used_snapshots());
+
+    // A partial sibling sharing the slot's tail page is still a disposable
+    // leaf. The full-page tip is the last resort when no internal IDs remain.
+    kda_snaps.init(3u, false);
+    const std::vector<uint32_t> slot_pages{kv_pool.alloc_page(), kv_pool.alloc_page()};
+    for (uint32_t len : {64u, 128u, 92u}) {
+        const auto id = radix.alloc_snapshot_for_slot(slot_pages);
+        S16_CHECK(radix.insert_exact_checkpoint(7u, prompt.data(), len, slot_pages.data(), id));
+        S16_CHECK(kda_snaps.release(id));
+    }
+    for (uint32_t id : {2u, 0u, 1u}) S16_CHECK(radix.alloc_snapshot_for_slot(slot_pages) == id);
+    for (uint32_t id = 0; id < 3u; ++id) S16_CHECK(kda_snaps.release(id));
+    for (auto pid : slot_pages) S16_CHECK(kv_pool.release_page(pid));
+    S16_CHECK(radix.evict_lru_leaves(2u) == 1u);
+    S16_CHECK(!kv_pool.used_pages() && !kda_snaps.used_snapshots());
+}
+
+void test_long_session_radix_snapshot_retention() {
+    using namespace s16;
+    constexpr uint32_t grid = kRadixCheckpointTokens;
+    constexpr uint32_t length = 1024u * 1024u;
+    OwnerCacheVmmPool kv;
+    kv.init(OwnerCacheGeometry::from_config(S16ModelConfig::kimi_k31_pro()), 1049600u);
+    S16_CHECK(kv.max_pages() == 16400u && KdaSnapshotPool::gpu_capacity(16400u) == 64u);
+    KdaSnapshotPool snaps;
+    snaps.init(KdaSnapshotPool::gpu_capacity(kv.max_pages()), false);
+    HybridRadixPrefixCache radix;
+    radix.init(&kv, &snaps);
+    std::vector<int32_t> tokens(length + 1u, 42);
+    std::vector<uint32_t> pages;
+    std::array<uint32_t, length / grid + 1u> grid_ids{};
+    auto match = [&](uint32_t len) {
+        return radix.match_longest_valid_prefix(7u, tokens.data(), len);
+    };
+    auto checkpoint = [&](uint32_t len) {
+        while (pages.size() * kKvPageTokens < len) {
+            pages.push_back(kv.alloc_page());
+            S16_CHECK(pages.back() != kInvalidPageId);
+        }
+        const auto id = radix.alloc_snapshot_for_slot(pages);
+        S16_CHECK(id < 64u);
+        S16_CHECK(radix.insert_exact_checkpoint(7u, tokens.data(), len, pages.data(), id));
+        S16_CHECK(snaps.release(id));
+        const auto tip = match(len + 1u);
+        S16_CHECK(tip.matched_tokens == len && tip.kda_snapshot_id == id);
+        return id;
+    };
+    auto check_grid = [&](uint32_t end, uint32_t stride) {
+        S16_CHECK(!snaps.free_snapshots());
+        for (uint32_t pos = stride; pos <= end; pos += stride) {
+            const auto hit = match(pos + 1u);
+            S16_CHECK(hit.matched_tokens == pos && hit.kda_snapshot_id == grid_ids[pos / grid]);
+        }
+    };
+
+    // Alternate off-grid turn tips and 8K checkpoints through 512K. At the
+    // boundary the final grid point is itself the exact turn tip.
+    for (uint32_t pos = grid; pos <= length / 2u; pos += grid) {
+        checkpoint(pos - grid / 2u);
+        grid_ids[pos / grid] = checkpoint(pos);
+    }
+    check_grid(length / 2u, grid);
+
+    // Keep inserting 8K checkpoints through 1M. Even the earliest 16K
+    // anchor must survive when the previous 1016K tip is superseded.
+    for (uint32_t pos = length / 2u + grid; pos <= length; pos += grid)
+        grid_ids[pos / grid] = checkpoint(pos);
+    check_grid(length, 2u * grid);
+
+    // Reclaim the last 32K of cached pages, then fork at 992K. Two exact
+    // partial-page turns fit alongside the remaining 62 grid checkpoints.
+    // A third branch must displace the oldest tip without eroding the grid.
+    constexpr uint32_t fork = length - 4u * grid;
+    constexpr uint32_t trim = (length - fork) / kKvPageTokens;
+    S16_CHECK(radix.evict_lru_leaves(trim) == trim && snaps.free_snapshots() == 2u);
+    const auto main_pages = pages;
+    pages.resize(fork / kKvPageTokens);
+    for (uint32_t tail : {13u, 31u, 47u}) {
+        tokens[fork] = static_cast<int32_t>(tail);
+        checkpoint(fork + tail);
+        S16_CHECK(kv.release_page(pages.back()));
+        pages.pop_back();
+    }
+    check_grid(fork, 2u * grid);
+    for (uint32_t tail : {13u, 31u, 47u}) {
+        tokens[fork] = static_cast<int32_t>(tail);
+        S16_CHECK(match(length).matched_tokens == (tail == 13u ? fork : fork + tail));
+    }
+    tokens[fork] = 42;
+    pages = main_pages;
+    for (uint32_t pos = fork + 2u * grid; pos <= length; pos += 2u * grid)
+        grid_ids[pos / grid] = checkpoint(pos);
+    check_grid(length, 2u * grid);
+
+    // Pending packed-prefill reservations force the next two dyadic tiers.
+    // Verify deterministic ID reuse within each tier on every rank.
+    std::vector<uint32_t> pending;
+    for (uint32_t stride : {2u * grid, 4u * grid}) {
+        for (uint32_t pos = stride; pos < length; pos += 2u * stride) {
+            const auto id = radix.alloc_snapshot_for_slot(pages);
+            S16_CHECK(id == grid_ids[pos / grid]);
+            pending.push_back(id);
+        }
+        check_grid(length, 2u * stride);
+    }
+    // Refresh through 896K. The stale 960K snapshot yields before a more
+    // recent 64K checkpoint, while the full-page turn tip remains protected.
+    S16_CHECK(match(896u * 1024u + 1u).matched_tokens == 896u * 1024u);
+    const auto stale = radix.alloc_snapshot_for_slot(pages);
+    S16_CHECK(stale == grid_ids[960u * 1024u / grid]);
+    S16_CHECK(snaps.release(stale));
+    S16_CHECK(match(length + 1u).matched_tokens == length);
+    S16_CHECK(radix.live_cached_blocks() == pages.size());
+
+    for (auto id : pending) S16_CHECK(snaps.release(id));
+    for (auto pid : pages) S16_CHECK(kv.release_page(pid));
+    S16_CHECK(radix.evict_lru_leaves(UINT32_MAX) == pages.size());
+    S16_CHECK(!kv.used_pages() && !snaps.used_snapshots());
 }
 
 } // namespace
@@ -766,6 +885,7 @@ int main() {
     S16_RUN_TEST(test_k2k8_topology_and_rdma_schedules);
     S16_RUN_TEST(test_cluster_thermal_pacing);
     S16_RUN_TEST(test_owner_cache_delta_log_kda_and_radix);
+    S16_RUN_TEST(test_long_session_radix_snapshot_retention);
     std::printf("=== ALL %d TEST SUITES PASSED 100%% ===\n", g_tests_run);
     return 0;
 }

@@ -176,9 +176,13 @@ These figures describe an example configuration with 64 slots, a 16-node tree li
 | Target and draft weights | `90.87 + 0.29 GiB` | Device allocations | The [simulator](../sim/s16sim/uma_budget.py) assumes evenly sharded checkpoints. Replicated tensors can change the actual footprint. |
 | Direct-MR ring and scratch | `0.80 GiB` | `cuMemCreate(HOST_NUMA)` and device allocations | Planning allowance with a 2 MiB collective payload. The coherent region is registered across four protection domains. |
 | Eight-way `OwnerCache` | `5.08 GiB` at 1,049,600 tokens | Device VMM or fallback allocation | Three owned MLA layers and all 24 DSA key arrays per rank, with a planning allowance for metadata. |
-| Draft state | `0.322 GiB` | Device allocation | BF16 sliding-window K/V rings per slot and snapshot, plus pending rank-local fusion inputs. |
-| **69-Layer KDA + Delta Log** | `2.585 GiB` (`C=64, W=16`) | `cudaMalloc` | Calculated from `26.785 MiB/slot` committed state and `955,512 B` per reserved verification row. |
+| Draft state | `0.324 GiB` | Device allocation | 64 active and 64 snapshot rings of 2,648,320 bytes each, plus pending rank-local fusion inputs. |
+| **69-Layer KDA + Delta Log** | `2.585 GiB` (`C=64, W=16`) | `cudaMalloc` | Full-width estimate at `26.785 MiB/slot` and `955,512 B` per verification row. The production runner caps the shared log at 256 rows. |
 | **Radix KDA snapshots** | `1.674 GiB` (64 snapshots) | Device allocation | Each `26.785 MiB` snapshot stores FP32 recurrent and BF16 convolution state at an exact token boundary. |
+
+With all 1,049,600 KV tokens mapped and 64 lossless snapshots, rank 0 had
+`10.34 GiB` of `MemAvailable`. That leaves `0.34 GiB` above the UMA floor
+and `0.215 GiB` above the `10.125 GiB` check in `prewarm_whole_pass_graphs`.
 
 ### 3.3 Collective synchronization
 
@@ -264,11 +268,30 @@ output rows. Each live stream needs its own HTTP worker. The cluster launcher
 starts eight more workers than slots. Generation handlers leave at least four
 workers available for other endpoints, including probes and cancellation.
 
-Each prefill slice can store up to three checkpoints. Candidates include
-the common XTML header, a 16-row boundary near the end of the prompt,
-paragraph and turn boundaries, and 8,192-token intervals. A completed turn
-also parks the exact committed length, which excludes the unevaluated
-anchor. Pending draft projections are flushed before saving its DSpark ring.
+Each prefill slice can store up to three checkpoints. The scheduler gives
+the next absolute 8,192-token boundary priority over the common XTML
+header, editable suffixes and paragraph breaks. It reserves all IDs for
+the slice before the forward pass, so it limits suffix reservations to
+the space left by earlier grid checkpoints. A completed turn also parks
+the exact committed length, which excludes the unevaluated anchor.
+Pending draft projections are flushed before saving its DSpark ring.
+
+Each GPU reserves one snapshot per KV page, with a minimum of 16 and a
+maximum of 64. When allocating a snapshot, the cache protects the full KV
+page shared with the extending slot. It evicts unpinned leaves first, then
+the least recently used unpinned internal snapshot. Once the slot extends
+past the shared tip, the old tip's snapshot can also be recycled without
+dropping its KV page. KV page allocation still evicts leaves in LRU order.
+
+At equal recency, dyadic thinning removes checkpoints off the 8,192-token
+grid first, then odd multiples of 8,192, then odd multiples of 16,384 and
+so on. All ranks use the node index to break remaining ties and recycle
+the same snapshot IDs. A single growing prefix retains the exact turn tip
+and every 8K checkpoint through 512K tokens. Beyond 512K it retains the tip
+and every 16K checkpoint across the full prefix up to 1,048,576 tokens.
+At 512K and 1M the tip itself is the 64th grid checkpoint. Branches and
+in-flight reservations share the same pool, so further thinning favors
+the 32K and 64K grids across the prefix.
 
 ### Critical Hybrid Prefix-Cache Invariants ([`../include/s16_kv_state.hpp`](../include/s16_kv_state.hpp))
 - **Partial pages.** A partial terminal and a full page may share the same physical storage. Each terminal compares only its own token IDs. On a hit, the slot shares complete pages and copies the tail's MLA and DSA entries to a private page before writing the suffix. If eviction has already given the slot exclusive ownership, it can reuse the page.

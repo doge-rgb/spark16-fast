@@ -743,11 +743,8 @@ static uint32_t capture_slot_kda_snapshot_any_backend(s16_engine_s* eng, uint32_
     auto* gpu      = gpu_engine::lookup_engine_gpu_runner(eng);
     const auto* vt = gpu_engine::query_gpu_backend_vtable();
     if (gpu && vt && vt->capture_kda_snapshot) {
-        uint32_t sid = eng->kv_kda.kda_snap_pool.alloc_snapshot();
-        while (sid == kInvalidKdaSnapshotId) {
-            if (!eng->kv_kda.radix_cache.evict_lru_leaves(1u)) return kInvalidKdaSnapshotId;
-            sid = eng->kv_kda.kda_snap_pool.alloc_snapshot();
-        }
+        const auto sid = eng->kv_kda.radix_cache.alloc_snapshot_for_slot(eng->kv_kda.slot_page_tables[slot]);
+        if (sid == kInvalidKdaSnapshotId) return kInvalidKdaSnapshotId;
         if (!vt->capture_kda_snapshot(gpu, eng->rdma_seq, slot, sid)) {
             eng->kv_kda.kda_snap_pool.release(sid);
             return kInvalidKdaSnapshotId;
@@ -981,9 +978,7 @@ bool execute_prefill_batch(s16_engine_s* eng, uint16_t flags, uint32_t n,
         for (uint32_t j = 0; j < 3u && s.snap_rows[j]; ++j) {
             const uint32_t r = s.snap_rows[j];
             if (r > s.count || (j && r <= s.snap_rows[j - 1u])) return false;
-            auto id = reserved.pool.alloc_snapshot();
-            while (id == kInvalidKdaSnapshotId && eng->kv_kda.radix_cache.evict_lru_leaves(1u))
-                id = reserved.pool.alloc_snapshot();
+            const auto id = eng->kv_kda.radix_cache.alloc_snapshot_for_slot(eng->kv_kda.slot_page_tables[s.slot]);
             if (id == kInvalidKdaSnapshotId) break;
             reserved.ids.push_back(id);
             span.snap_ids[j] = id;

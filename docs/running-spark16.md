@@ -134,7 +134,7 @@ By default each GPU stores three of the 24 MLA layers and exchanges absorbed que
 
 - Confirm all 16 ranks are healthy and report zero RDMA faults. Check the authenticated endpoint from a LAN client, including after a restart.
 - Record first-token latency, generated token counts, cache hits, clock and temperature samples, memory minima and interface counter deltas. Keep credentials, prompts and model output out of receipts.
-- Isolate tenants with a per-tenant `cache_salt` or disable prefix sharing with `--no-prefix-cache`.
+- Give each tenant a distinct `cache_salt` or disable prefix sharing with `--no-prefix-cache`. Unsalted requests share the radix prefix cache. Use unique tool call IDs within each session.
 - At shutdown, signal only the tracked coordinator and workers for this deployment. Check that the processes have exited, then repeat the start and health checks. Leave unrelated processes and persistent system settings unchanged.
 
 ## 5. Wave 10.6 launch defaults
@@ -167,4 +167,28 @@ Set [distributed controls](wave10-pass-a.md#launch-controls) on the launcher so 
 | `S16_PER_SLOT_LEXICAL_BYPASS` | `1` | Skip neural drafting independently for covered slots. Set `0` to require coverage of all slots. |
 | `S16_PREFILL_FAIR_SCHED` | `1` | Favor short tails and age waiting requests. Set `0` for slot order. |
 | `S16_SSE_PING_SECONDS` | `10` | Send heartbeats on idle streams. Set `0` to disable. |
-| `S16_SYSTEM_MESSAGE_POLICY` | `fold` | Use `chronological` to preserve the order of later system updates. |
+| `S16_TOOL_RESULT_LRU_MB` | `64` | Keep up to 4,096 plain tool results of at most 2 MiB each in memory. Set a total budget of 0–64 MiB. Zero disables storage and restoration. |
+| `S16_PRESERVE_CLEARED_TOOL_RESULTS` | `1` | Set this or `CIS_PRESERVE_CLEARED_TOOL_RESULTS` to `0`, `false`, `no` or `off` (case insensitive) to disable storage and restoration. Either switch can disable the cache. |
+| `S16_SYSTEM_MESSAGE_POLICY` | `chronological` | Keep later system updates in place or immediately after the tool exchange they interrupt. Set `fold` to move ordinary updates to the start. The launcher checks `S16_SYSTEM_MESSAGES` when the policy is unset and rejects empty or unknown values. A direct `s16-serve` launch also checks the alias when the policy is empty. |
+
+When a client sends `[Old tool result content cleared]`, the server looks up
+the original text and error flag by tool call ID and session before encoding
+or counting tokens. A nonempty `cache_salt` takes priority. Otherwise the
+server uses `metadata.user_id` or, if that is empty, a hash of the leading
+system messages and first user prompt. Clients with identical openings can
+share this fallback scope. Supply distinct salts for tenant isolation.
+
+The cache accepts plain strings and single text blocks and skips multimodal
+requests. A miss leaves the marker intact. For contexts larger than 32,768
+tokens, the server also skips results that would leave less than 32,768
+tokens of estimated headroom. It estimates one token per three text bytes
+and charges each restoration against the same request budget. Smaller
+contexts use the full configured limit. If the encoded prompt still reaches
+the model limit after a restore, `/v1/messages` and `/v1/messages/count_tokens`
+retry with the original markers. Check `tool_result_lru_hits_total`,
+`tool_result_lru_stores_total` and `tool_result_lru_entries` at
+`/metrics?format=json` or with the `s16_` prefix at `/metrics`.
+
+Use `"no_prefix_cache": true` or `"cache_control": "no-cache"` in the request
+body to skip both reading and writing tool results and prefix snapshots for
+that request.

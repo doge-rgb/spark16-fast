@@ -11,6 +11,9 @@
 
 namespace s16::engine {
 
+WirePrefillSlice plan_prefill_slice(const RequestSlotState& sl, uint32_t count,
+                                   const S16ModelConfig& cfg, const EngineVocabTable& vocab);
+
 // A verified copy of four draft tokens produces five outputs with the bonus.
 constexpr uint32_t lexical_tree_cap(uint32_t limit, uint32_t previous_outputs) noexcept {
     return std::min(limit, previous_outputs >= 5u ? 24u : 8u);

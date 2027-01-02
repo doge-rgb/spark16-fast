@@ -63,7 +63,7 @@ void print_usage(const char* prog) {
         "  --api-key <token>         Require Authorization: Bearer <token>\n"
         "                            S16_ADMIN_KEY overrides this key for /v1/requests and /v1/cancel\n"
         "                            S16_SSE_PING_SECONDS sets the heartbeat (0 disables, default 10)\n"
-        "  --no-prefix-cache         Disable cross-request HybridRadixPrefixCache sharing\n"
+        "  --no-prefix-cache         Disable prefix sharing and tool result caching\n"
         "  --no-sse-pace             Disable adaptive speculative burst SSE smoothing\n"
         "  --help, -h                Show this help message and exit\n",
         prog);
@@ -282,6 +282,7 @@ int main(int argc, char** argv) {
     }
 
     http_cfg.http_threads = std::max(http_cfg.http_threads, init_cfg.max_slots + HttpServerConfig::worker_headroom);
+    http_cfg.max_model_len = init_cfg.max_model_len;
     HttpServer server(loader.api(), engine, http_cfg);
     if (!server.start(&err)) {
         std::fprintf(stderr, "Error starting HTTP/SSE server: %s\n", err.c_str());

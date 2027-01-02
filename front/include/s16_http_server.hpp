@@ -84,6 +84,7 @@ struct HttpServerConfig {
     uint32_t    sse_ping_seconds        = ping_seconds_from_env();
     std::string admin_key               = admin_key_from_env();
     uint32_t    request_read_timeout_ms = 60000u; /* Total for headers and body */
+    uint32_t    max_model_len           = S16_K31_MAX_POSITION_EMBEDDINGS; /* Fallback if engine_info omits it */
 };
 
 struct HttpRequest {
@@ -189,6 +190,15 @@ private:
     bool handle_post_anthropic_messages(int client_fd, const HttpRequest& req, bool& keep_alive, ParsingConnection& parsing);
     bool handle_post_anthropic_count_tokens(int client_fd, const HttpRequest& req, bool keep_alive);
 
+    uint32_t context_limit() const noexcept {
+        return engine_info_.max_model_len > 0 ? engine_info_.max_model_len : cfg_.max_model_len;
+    }
+    // Returns whether any cleared tool results were restored.
+    bool normalize_messages(const JsonValue& body, std::vector<ChatMessage>& messages,
+                            size_t history_size = 0u);
+    bool encode_anthropic_prompt(const JsonValue& body, XtmlEncodeOptions& opts,
+                                 XtmlEncodedPrompt& encoded, std::string& err);
+
     /* Submits encoded prompt to Engine Driver Thread and registers PaceHub stream */
     s16_status_t submit_to_driver(
         ParsingConnection& preparing,
@@ -212,8 +222,9 @@ private:
     s16_engine_info_t   engine_info_{};
     TiktokenTokenizer   tokenizer_{};
     bool tokenizer_load_failed_ = false;
-    bool chronological_system_messages_ = false;
+    bool chronological_system_messages_ = true;
     ThinkLruCache       think_cache_;
+    ToolResultLruCache  tool_result_cache_;
     ResponseStore       response_store_;
     PaceHub             pace_hub_{};
 
