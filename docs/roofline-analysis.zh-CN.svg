@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1480" height="1040" viewBox="0 0 1480 1040" xml:lang="zh-CN" role="img" aria-labelledby="title description" stroke-linecap="round" stroke-linejoin="round">
-  <title id="title">16 台 DGX Spark（GB10 sm_121a @ 2,200 MHz）— 物理 Roofline 理论上限与实测折线对比（2027-01-02）</title>
-  <desc id="description">16 台 GB10 的算力、解码、冷预填充和首 token 延迟。上下文长度为 1M 时，Wave 10.6 冷预填充吞吐量为 652.6 tok/s。复用前缀后，首 token 延迟从 1,580.2 秒降至 530.9 毫秒，提速 2,976.2×。</desc>
+  <title id="title">16 台 DGX Spark（GB10 sm_121a @ 2,200 MHz）— Roofline 理论上限与实测性能</title>
+  <desc id="description">16 台 GB10 的算力、解码、冷预填充和首 token 延迟。上下文长度为 1M 时，spark16-fast 冷预填充吞吐量为 652.6 tok/s。复用前缀后，首 token 延迟从 1,580.2 秒降至 530.9 毫秒，提速 2,976.2×。</desc>
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; font-variant-numeric: tabular-nums; white-space: pre; }
     .mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
@@ -8,29 +8,27 @@
   </style>
   <rect x="1" y="1" width="1478" height="1038" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="2"/>
   <g id="header">
-    <text x="32" y="33" text-anchor="start" font-size="24" font-weight="750" fill="#0f172a">16 台 DGX Spark（GB10 sm_121a @ 2,200 MHz）— 物理 Roofline 理论上限与实测折线对比（2027-01-02）</text>
+    <text x="32" y="33" text-anchor="start" font-size="24" font-weight="750" fill="#0f172a">16 台 DGX Spark（GB10 sm_121a @ 2,200 MHz）— Roofline 理论上限与实测性能</text>
     <text x="33" y="58" text-anchor="start" font-size="15.5" font-weight="510" fill="#475569">LPDDR5X 持续带宽 3.92 TB/s  ·  MXFP8×MXFP4/MXFP8 算力 3.42 PFLOPS  ·  BF16 算力 1.71 PFLOPS  ·  跨岛 RoCEv2 带宽 1.6 Tb/s  ·  VRM 温控阈值 81.5 °C</text>
-    <path d="M322 74 L322 103" fill="none" stroke="#e2e8f0" stroke-width="1.5"/>
-    <path d="M704 74 L704 103" fill="none" stroke="#e2e8f0" stroke-width="1.5"/>
-    <path d="M1197 74 L1197 103" fill="none" stroke="#e2e8f0" stroke-width="1.5"/>
-    <rect x="32" y="79" width="46" height="18" rx="4" fill="#e0f2fe"/>
-    <path d="M34 88 L76 88" fill="none" stroke="#0f172a" stroke-width="2.4" stroke-dasharray="6 5"/>
-    <text x="90" y="81" text-anchor="start" font-size="15" font-weight="690" fill="#0f172a">物理 Roofline 上限</text>
-    <text x="90" y="102" text-anchor="start" font-size="14" font-weight="520" fill="#475569">理论区间</text>
-    <path d="M350 88 L394 88" fill="none" stroke="#0284c7" stroke-width="3"/>
-    <circle cx="372" cy="88" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"/>
-    <text x="408" y="81" text-anchor="start" font-size="15" font-weight="690" fill="#0f172a">spark16-fast Zero-CUDA Direct</text>
-    <text x="408" y="102" text-anchor="start" font-size="14" font-weight="520" fill="#475569">2027-01-02  ·  Wave 10.6 MXFP8</text>
-    <path d="M734 88 L778 88" fill="none" stroke="#6366f1" stroke-width="2.5"/>
-    <circle cx="756" cy="88" r="6.6" fill="#ffffff" stroke="#6366f1" stroke-width="2.35"/>
-    <text x="792" y="81" text-anchor="start" font-size="15" font-weight="690" fill="#0f172a">spark16-fast Zero-CUDA Direct</text>
-    <text x="792" y="102" text-anchor="start" font-size="14" font-weight="520" fill="#475569">2027-01-01  ·  Wave 9B MXFP8 / Wave 10 前的趋势</text>
-    <path d="M1223 88 L1267 88" fill="none" stroke="#d97706" stroke-width="2.5"/>
-    <path d="M1245 82.1 l5.9 5.9 -5.9 5.9 -5.9 -5.9 Z" fill="#d97706" stroke="#ffffff" stroke-width="1.3"/>
-    <path d="M1279.3,83.3 l9.4 9.4 M1279.3,92.7 l9.4 -9.4" fill="none" stroke="#ffffff" stroke-width="6.5"/>
-    <path d="M1279.3,83.3 l9.4 9.4 M1279.3,92.7 l9.4 -9.4" fill="none" stroke="#dc2626" stroke-width="3.5"/>
-    <text x="1303" y="81" text-anchor="start" font-size="15" font-weight="690" fill="#0f172a">SGLang</text>
-    <text x="1303" y="102" text-anchor="start" font-size="14" font-weight="520" fill="#475569">BF16 基线</text>
+    <rect x="24" y="68" width="1432" height="38" rx="8" fill="#f8fafc"/>
+    <path d="M529 76 V98 M983 76 V98" stroke="#cbd5e1" stroke-width="1.5"/>
+    <g id="legend-roofline">
+      <rect x="42" y="78" width="46" height="18" rx="4" fill="#e0f2fe"/>
+      <path d="M44 87 H86" stroke="#0f172a" stroke-width="2.4" stroke-dasharray="6 5"/>
+      <text x="101" y="92" font-size="15" font-weight="660" fill="#0f172a">硬件 Roofline 上限 / 估算区间</text>
+    </g>
+    <g id="legend-spark16-fast">
+      <path d="M564 87 H608" stroke="#0284c7" stroke-width="3"/>
+      <circle cx="586" cy="87" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"/>
+      <text x="621" y="92" font-size="15" font-weight="660" fill="#0f172a">spark16-fast Zero-CUDA Direct (MXFP8)</text>
+    </g>
+    <g id="legend-sglang">
+      <path d="M1018 87 H1062" stroke="#d97706" stroke-width="2.65"/>
+      <path d="M1040 81.1 l5.9 5.9 -5.9 5.9 -5.9 -5.9 Z" fill="#d97706" stroke="#ffffff" stroke-width="1.3"/>
+      <text x="1075" y="92" font-size="15" font-weight="660" fill="#0f172a">SGLang（BF16 基线）</text>
+      <path d="M1282 82 l10 10 M1282 92 l10 -10" stroke="#dc2626" stroke-width="3.5"/>
+      <text x="1304" y="92" font-size="14" font-weight="610" fill="#b91c1c">OOM / VRM 过热</text>
+    </g>
   </g>
   <g id="panel-a" transform="translate(24 116)">
     <title>算力 Roofline</title>
@@ -135,13 +133,13 @@
       <path d="M162.51 297.287 l5.9 5.9 -5.9 5.9 -5.9 -5.9 Z" fill="#d97706" stroke="#ffffff" stroke-width="1.3"><title>SGLang · C=1 DSpark8 · 3.1 FLOP/B · 5.88 TFLOPS</title></path>
       <path d="M202.061 276.712 l5.9 5.9 -5.9 5.9 -5.9 -5.9 Z" fill="#d97706" stroke="#ffffff" stroke-width="1.3"><title>SGLang · C=8 · 5.2 FLOP/B · 10.41 TFLOPS</title></path>
       <path d="M461.635 183.643 l5.9 5.9 -5.9 5.9 -5.9 -5.9 Z" fill="#d97706" stroke="#ffffff" stroke-width="1.3"><title>SGLang · 65K 冷预填充 · 155 FLOP/B · 137.9 TFLOPS</title></path>
-      <circle cx="137.665" cy="312.345" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>Wave 10.6 · C=1 W=1 · 2.24 FLOP/B · 4.56 TFLOPS · 21.8 tok/s</title></circle>
-      <circle cx="182" cy="290.083" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>Wave 10.6 · C=1 W=24 · 4.0 FLOP/B · 8.46 TFLOPS · 40.5 tok/s</title></circle>
-      <circle cx="243.152" cy="262.174" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>Wave 10.6 · C=8 · 8.9 FLOP/B · 18.36 TFLOPS · 88.0 tok/s</title></circle>
-      <circle cx="262.081" cy="250.115" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>Wave 10.6 · C=16 · 11.4 FLOP/B · 25.66 TFLOPS · 123.0 tok/s</title></circle>
-      <circle cx="276.69" cy="242.241" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>Wave 10.6 · C=32 · 13.8 FLOP/B · 31.93 TFLOPS · 153.0 tok/s</title></circle>
-      <circle cx="479.189" cy="189.99" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>Wave 10.6 · 1M 冷预填充 · 195 FLOP/B · 136.2 TFLOPS · 652.6 tok/s</title></circle>
-      <circle cx="490.13" cy="179.986" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>Wave 10.6 · 32K 冷预填充 · 225 FLOP/B · 179.8 TFLOPS · 861.7 tok/s</title></circle>
+      <circle cx="137.665" cy="312.345" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>spark16-fast · C=1 W=1 · 2.24 FLOP/B · 4.56 TFLOPS · 21.8 tok/s</title></circle>
+      <circle cx="182" cy="290.083" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>spark16-fast · C=1 W=24 · 4.0 FLOP/B · 8.46 TFLOPS · 40.5 tok/s</title></circle>
+      <circle cx="243.152" cy="262.174" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>spark16-fast · C=8 · 8.9 FLOP/B · 18.36 TFLOPS · 88.0 tok/s</title></circle>
+      <circle cx="262.081" cy="250.115" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>spark16-fast · C=16 · 11.4 FLOP/B · 25.66 TFLOPS · 123.0 tok/s</title></circle>
+      <circle cx="276.69" cy="242.241" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>spark16-fast · C=32 · 13.8 FLOP/B · 31.93 TFLOPS · 153.0 tok/s</title></circle>
+      <circle cx="479.189" cy="189.99" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>spark16-fast · 1M 冷预填充 · 195 FLOP/B · 136.2 TFLOPS · 652.6 tok/s</title></circle>
+      <circle cx="490.13" cy="179.986" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>spark16-fast · 32K 冷预填充 · 225 FLOP/B · 179.8 TFLOPS · 861.7 tok/s</title></circle>
       <text x="128" y="255" text-anchor="middle" font-size="14" font-weight="665" fill="#0369a1" class="halo">W=1 · 4.56</text>
       <text x="202" y="225" text-anchor="middle" font-size="14" font-weight="665" fill="#0369a1" class="halo">W=24 · 8.46</text>
       <text x="325" y="305" text-anchor="start" font-size="14" font-weight="665" fill="#0369a1" class="halo">C=8 · 18.36</text>
@@ -157,7 +155,7 @@
   </g>
   <g id="panel-b" transform="translate(750 116)">
     <title>解码与多流吞吐量</title>
-    <desc>前两项为解码速度，随后为 high 档代码生成和多流端到端吞吐量。理论区间在对数坐标上插值，百分比为 Wave 10.6 的达成率。</desc>
+    <desc>前两项为解码速度，随后为 high 档代码生成和多流端到端吞吐量。理论区间在对数坐标上插值，百分比为 spark16-fast 的达成率。</desc>
     <rect x="0" y="0" width="706" height="442" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
     <rect x="18" y="14" width="30" height="30" rx="7" fill="#0f172a"/>
     <text x="33" y="35" text-anchor="middle" font-size="17" font-weight="750" fill="#ffffff">B</text>
@@ -231,25 +229,17 @@
       <path d="M567 87 H601 L629 98" fill="none" stroke="#64748b" stroke-width="1.2"/>
     </g>
     <g id="decode-measurements">
-      <polyline points="76,350.486 173.167,290.671 270.333,269.56 367.5,254.145 464.667,248.057" fill="none" stroke="#d97706" stroke-width="2.65"/>
+      <polyline points="76,350.486 173.167,290.408 270.333,269.56 367.5,254.145 464.667,248.057" fill="none" stroke="#d97706" stroke-width="2.65"/>
       <polyline points="76,309.191 173.167,263.416 270.333,229.279 367.5,223.546 464.667,206.067 561.833,181.308 659,165.127" fill="none" stroke="#0284c7" stroke-width="3.5"/>
-      <polyline points="76,307.748 173.167,258.97 270.333,228.775 367.5,227.505 464.667,209.237 561.833,183.47 659,164.837" fill="none" stroke="#6366f1" stroke-width="2.25" stroke-dasharray="5 5"/>
-      <circle cx="76" cy="307.748" r="6.6" fill="#ffffff" stroke="#6366f1" stroke-width="2.35"><title>Wave 9B · C=1 W=1 · 22.27 tok/s</title></circle>
-      <circle cx="173.167" cy="258.97" r="6.6" fill="#ffffff" stroke="#6366f1" stroke-width="2.35"><title>Wave 9B · C=1 W=24 · 43.05 tok/s</title></circle>
-      <circle cx="270.333" cy="228.775" r="6.6" fill="#ffffff" stroke="#6366f1" stroke-width="2.35"><title>Wave 9B · C=1 代码 · 64.74 tok/s</title></circle>
-      <circle cx="367.5" cy="227.505" r="6.6" fill="#ffffff" stroke="#6366f1" stroke-width="2.35"><title>Wave 9B · C=4 · 65.86 tok/s</title></circle>
-      <circle cx="464.667" cy="209.237" r="6.6" fill="#ffffff" stroke="#6366f1" stroke-width="2.35"><title>Wave 9B · C=8 · 84.30 tok/s</title></circle>
-      <circle cx="561.833" cy="183.47" r="6.6" fill="#ffffff" stroke="#6366f1" stroke-width="2.35"><title>Wave 9B · C=16 · 119.41 tok/s</title></circle>
-      <circle cx="659" cy="164.837" r="6.6" fill="#ffffff" stroke="#6366f1" stroke-width="2.35"><title>Wave 9B · C=32 · 153.60 tok/s</title></circle>
-      <circle cx="76" cy="309.191" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>Wave 10.6 · C=1 W=1 · 21.84 tok/s</title></circle>
-      <circle cx="173.167" cy="263.416" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>Wave 10.6 · C=1 W=24 · 40.54 tok/s</title></circle>
-      <circle cx="270.333" cy="229.279" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>Wave 10.6 · C=1 代码 · 64.30 tok/s</title></circle>
-      <circle cx="367.5" cy="223.546" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>Wave 10.6 · C=4 · 69.48 tok/s</title></circle>
-      <circle cx="464.667" cy="206.067" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>Wave 10.6 · C=8 · 87.99 tok/s</title></circle>
-      <circle cx="561.833" cy="181.308" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>Wave 10.6 · C=16 · 122.95 tok/s</title></circle>
-      <circle cx="659" cy="165.127" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>Wave 10.6 · C=32 · 153.00 tok/s</title></circle>
+      <circle cx="76" cy="309.191" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>spark16-fast · C=1 W=1 · 21.84 tok/s</title></circle>
+      <circle cx="173.167" cy="263.416" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>spark16-fast · C=1 W=24 · 40.54 tok/s</title></circle>
+      <circle cx="270.333" cy="229.279" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>spark16-fast · C=1 代码 · 64.30 tok/s</title></circle>
+      <circle cx="367.5" cy="223.546" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>spark16-fast · C=4 · 69.48 tok/s</title></circle>
+      <circle cx="464.667" cy="206.067" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>spark16-fast · C=8 · 87.99 tok/s</title></circle>
+      <circle cx="561.833" cy="181.308" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>spark16-fast · C=16 · 122.95 tok/s</title></circle>
+      <circle cx="659" cy="165.127" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>spark16-fast · C=32 · 153.00 tok/s</title></circle>
       <path d="M76 344.586 l5.9 5.9 -5.9 5.9 -5.9 -5.9 Z" fill="#d97706" stroke="#ffffff" stroke-width="1.3"><title>SGLang · C=1 W=1 · 12.50 tok/s</title></path>
-      <path d="M173.167 284.771 l5.9 5.9 -5.9 5.9 -5.9 -5.9 Z" fill="#d97706" stroke="#ffffff" stroke-width="1.3"><title>SGLang · C=1 W=24 · 28.05 tok/s</title></path>
+      <path d="M173.167 284.508 l5.9 5.9 -5.9 5.9 -5.9 -5.9 Z" fill="#d97706" stroke="#ffffff" stroke-width="1.3"><title>SGLang · C=1 DSpark8 · 28.15 tok/s</title></path>
       <path d="M270.333 263.66 l5.9 5.9 -5.9 5.9 -5.9 -5.9 Z" fill="#d97706" stroke="#ffffff" stroke-width="1.3"><title>SGLang · C=1 代码 · 37.31 tok/s</title></path>
       <path d="M367.5 248.245 l5.9 5.9 -5.9 5.9 -5.9 -5.9 Z" fill="#d97706" stroke="#ffffff" stroke-width="1.3"><title>SGLang · C=4 · 45.95 tok/s</title></path>
       <path d="M464.667 242.157 l5.9 5.9 -5.9 5.9 -5.9 -5.9 Z" fill="#d97706" stroke="#ffffff" stroke-width="1.3"><title>SGLang · C=8 · 49.89 tok/s</title></path>
@@ -261,24 +251,21 @@
       <text x="561.833" y="166.308" text-anchor="middle" font-size="15" font-weight="730" fill="#0369a1" class="halo">122.95</text>
       <text x="659" y="150.127" text-anchor="middle" font-size="15" font-weight="730" fill="#0369a1" class="halo">153.00</text>
       <text x="110" y="355.486" text-anchor="middle" font-size="14" font-weight="620" fill="#9a4508" class="halo">12.50</text>
-      <text x="173.167" y="317.671" text-anchor="middle" font-size="14" font-weight="620" fill="#9a4508" class="halo">28.05</text>
+      <text x="173.167" y="317.408" text-anchor="middle" font-size="14" font-weight="620" fill="#9a4508" class="halo">28.15</text>
       <text x="270.333" y="296.56" text-anchor="middle" font-size="14" font-weight="620" fill="#9a4508" class="halo">37.31</text>
       <text x="367.5" y="281.145" text-anchor="middle" font-size="14" font-weight="620" fill="#9a4508" class="halo">45.95</text>
       <text x="464.667" y="275.057" text-anchor="middle" font-size="14" font-weight="620" fill="#9a4508" class="halo">49.89</text>
       <path d="M556.533,242.757 l10.6 10.6 M556.533,253.357 l10.6 -10.6" fill="none" stroke="#ffffff" stroke-width="6.5"/>
       <path d="M556.533,242.757 l10.6 10.6 M556.533,253.357 l10.6 -10.6" fill="none" stroke="#dc2626" stroke-width="3.5"><title>SGLang · OOM</title></path>
       <text x="575.833" y="253.057" text-anchor="start" font-size="14" font-weight="680" fill="#b91c1c" class="halo">OOM (C &gt; 8)</text>
-      <rect x="289" y="303" width="397" height="44" rx="8" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
-      <text x="302" y="330" text-anchor="start" font-size="14" font-weight="620" fill="#475569">C=32 TTFT 中位数</text>
-      <circle cx="472" cy="325" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"/>
-      <text x="484" y="330" text-anchor="start" font-size="15" font-weight="710" fill="#0369a1">3,106 ms</text>
-      <circle cx="582" cy="325" r="5.2" fill="#ffffff" stroke="#6366f1" stroke-width="2.35"/>
-      <text x="594" y="330" text-anchor="start" font-size="15" font-weight="710" fill="#4338ca">4,363 ms</text>
+      <rect x="373" y="303" width="286" height="44" rx="8" fill="#f0f9ff" stroke="#bae6fd"/>
+      <text x="394" y="331" font-size="15" font-weight="620" fill="#0f172a">C=32 中位 TTFT</text>
+      <text x="638" y="331" text-anchor="end" font-size="17" font-weight="710" fill="#0369a1">3,106 ms</text>
     </g>
   </g>
   <g id="panel-c" transform="translate(24 576)">
     <title>长上下文冷预填充吞吐量</title>
-    <desc>VRM 温控下的理论区间从 32K 延伸至 1M。两条曲线的 128K 数据均来自单独测试。点线为 Wave 10 之前的 O(L) 外推。SGLang 在 112,640 个 token 处中止。</desc>
+    <desc>VRM 温控下的理论区间从 32K 延伸至 1M。spark16-fast 在 1M 时达到 652.6 tok/s。SGLang 在 112,640 个 token 处因 VRM 温度达到 85.5 °C 而中止。</desc>
     <rect x="0" y="0" width="706" height="442" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
     <rect x="18" y="14" width="30" height="30" rx="7" fill="#0f172a"/>
     <text x="33" y="35" text-anchor="middle" font-size="17" font-weight="750" fill="#ffffff">C</text>
@@ -310,7 +297,7 @@
       <text x="326.722" y="392" text-anchor="middle" font-size="14" font-weight="590" fill="#475569">65K</text>
       <path d="M409.373 64 L409.373 367" fill="none" stroke="#e2e8f0" stroke-width="1"/>
       <path d="M409.373 367 L409.373 372" fill="none" stroke="#94a3b8" stroke-width="1.15"/>
-      <text x="409.373" y="392" text-anchor="middle" font-size="14" font-weight="590" fill="#475569">128K 测试</text>
+      <text x="409.373" y="392" text-anchor="middle" font-size="14" font-weight="590" fill="#475569">128K</text>
       <path d="M659 64 L659 367" fill="none" stroke="#e2e8f0" stroke-width="1"/>
       <path d="M659 367 L659 372" fill="none" stroke="#94a3b8" stroke-width="1.15"/>
       <text x="659" y="392" text-anchor="middle" font-size="14" font-weight="590" fill="#475569">1M</text>
@@ -326,22 +313,16 @@
       <text x="646" y="123" text-anchor="end" font-size="14.5" font-weight="680" fill="#0f172a">2,800–4,300</text>
     </g>
     <g id="prefill-measurements">
-      <polyline points="409.373,249.933 659,310.315" fill="none" stroke="#6366f1" stroke-width="2.75" stroke-dasharray="1.5 6"><title>Wave 10 之前的 O(L) 外推</title></polyline>
-      <circle cx="659" cy="310.315" r="5" fill="#ffffff" stroke="#6366f1" stroke-width="2.1"><title>1M 外推值约 227 tok/s</title></circle>
-      <polyline points="76,224.568 243.148,218.868 409.373,249.933" fill="none" stroke="#6366f1" stroke-width="2.5"/>
       <polyline points="76,242.613 243.148,237.764 326.722,236.422" fill="none" stroke="#d97706" stroke-width="2.65"/>
       <polyline points="76,228.233 243.148,218.078 326.722,220.097 409.373,225.107 659,237.296" fill="none" stroke="#0284c7" stroke-width="3.5"/>
-      <circle cx="76" cy="224.568" r="6.6" fill="#ffffff" stroke="#6366f1" stroke-width="2.35"><title>Wave 9B / Wave 10 之前 · 8,192 个 token · 784.5 tok/s</title></circle>
-      <circle cx="243.148" cy="218.868" r="6.6" fill="#ffffff" stroke="#6366f1" stroke-width="2.35"><title>Wave 9B / Wave 10 之前 · 32,768 个 token · 851.9 tok/s</title></circle>
-      <circle cx="409.373" cy="249.933" r="6.6" fill="#ffffff" stroke="#6366f1" stroke-width="2.35"><title>Wave 9B / Wave 10 之前 · 130,072 个 token · 543.6 tok/s · 128K 单独测试</title></circle>
       <path d="M76 236.713 l5.9 5.9 -5.9 5.9 -5.9 -5.9 Z" fill="#d97706" stroke="#ffffff" stroke-width="1.3"><title>SGLang · 8,192 个 token · 604.3 tok/s</title></path>
       <path d="M243.148 231.864 l5.9 5.9 -5.9 5.9 -5.9 -5.9 Z" fill="#d97706" stroke="#ffffff" stroke-width="1.3"><title>SGLang · 32,768 个 token · 648.2 tok/s</title></path>
       <path d="M326.722 230.522 l5.9 5.9 -5.9 5.9 -5.9 -5.9 Z" fill="#d97706" stroke="#ffffff" stroke-width="1.3"><title>SGLang · 65,536 个 token · 660.9 tok/s</title></path>
-      <circle cx="76" cy="228.233" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>Wave 10.6 · 8,192 个 token · 744.0 tok/s</title></circle>
-      <circle cx="243.148" cy="218.078" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>Wave 10.6 · 32,768 个 token · 861.7 tok/s</title></circle>
-      <circle cx="326.722" cy="220.097" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>Wave 10.6 · 65,536 个 token · 836.9 tok/s</title></circle>
-      <circle cx="409.373" cy="225.107" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>Wave 10.6 · 130,072 个 token · 778.4 tok/s · 128K 单独测试</title></circle>
-      <circle cx="659" cy="237.296" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>Wave 10.6 · 1,031,168 个 token · 652.6 tok/s</title></circle>
+      <circle cx="76" cy="228.233" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>spark16-fast · 8,192 个 token · 744.0 tok/s</title></circle>
+      <circle cx="243.148" cy="218.078" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>spark16-fast · 32,768 个 token · 861.7 tok/s</title></circle>
+      <circle cx="326.722" cy="220.097" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>spark16-fast · 65,536 个 token · 836.9 tok/s</title></circle>
+      <circle cx="409.373" cy="225.107" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>spark16-fast · 130,072 个 token · 778.4 tok/s</title></circle>
+      <circle cx="659" cy="237.296" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>spark16-fast · 1,031,168 个 token · 652.6 tok/s</title></circle>
       <text x="105" y="205.233" text-anchor="middle" font-size="15" font-weight="715" fill="#0369a1" class="halo">744.0</text>
       <text x="243.148" y="200.078" text-anchor="middle" font-size="15" font-weight="715" fill="#0369a1" class="halo">861.7</text>
       <text x="326.722" y="202.097" text-anchor="middle" font-size="15" font-weight="715" fill="#0369a1" class="halo">836.9</text>
@@ -349,21 +330,18 @@
       <text x="105" y="266.613" text-anchor="middle" font-size="14" font-weight="625" fill="#9a4508" class="halo">604.3</text>
       <text x="243.148" y="261.764" text-anchor="middle" font-size="14" font-weight="625" fill="#9a4508" class="halo">648.2</text>
       <text x="326.722" y="260.422" text-anchor="middle" font-size="14" font-weight="625" fill="#9a4508" class="halo">660.9</text>
-      <text x="409.373" y="273.933" text-anchor="middle" font-size="14" font-weight="660" fill="#4338ca" class="halo">543.6</text>
-      <text x="659" y="169" text-anchor="end" font-size="14.5" font-weight="620" fill="#475569" class="halo">1M  ·  26 分 20 秒  ·  VRM 77.7 °C</text>
-      <text x="659" y="197" text-anchor="end" font-size="21" font-weight="760" fill="#0369a1" class="halo">652.6 tok/s</text>
-      <text x="659" y="221" text-anchor="end" font-size="14.5" font-weight="645" fill="#0369a1" class="halo">较外推值提速 2.85×</text>
+      <text x="659" y="181" text-anchor="end" font-size="14.5" font-weight="620" fill="#475569" class="halo">1M  ·  26 分 20 秒  ·  VRM 77.7 °C</text>
+      <text x="659" y="212" text-anchor="end" font-size="21" font-weight="760" fill="#0369a1" class="halo">652.6 tok/s</text>
       <rect x="221.024" y="291" width="336" height="32" rx="7" fill="#fef2f2" stroke="#fecaca" stroke-width="1"/>
       <text x="374.024" y="312" text-anchor="end" font-size="14" font-weight="640" fill="#b91c1c">SGLang VRM 过热</text>
       <text x="410.024" y="312" text-anchor="start" font-size="14" font-weight="640" fill="#b91c1c">112.6K  ·  85.5 °C</text>
       <path d="M386.824,301.8 l10.4 10.4 M386.824,312.2 l10.4 -10.4" fill="none" stroke="#ffffff" stroke-width="6.5"/>
       <path d="M386.824,301.8 l10.4 10.4 M386.824,312.2 l10.4 -10.4" fill="none" stroke="#dc2626" stroke-width="3.5"><title>SGLang 在 112,640 个 token 处中止</title></path>
-      <text x="659" y="352" text-anchor="end" font-size="15" font-weight="660" fill="#4338ca" class="halo">Wave 10 之前的 O(L) 外推  ·  约 227 tok/s（约 75 分钟）</text>
     </g>
   </g>
   <g id="panel-d" transform="translate(750 576)">
     <title>冷预填充与换问后的首 token 延迟（TTFT）</title>
-    <desc>128K 数据来自单独测试。换问后新增 80 个未缓存的 token。180–250 毫秒的理论区间仅适用于 32K。上下文长度为 1M 时，实测首 token 延迟从 1,580.2 秒降至 530.9 毫秒，提速 2,976.2×。</desc>
+    <desc>换问后新增 80 个未缓存的 token。180–250 毫秒的理论区间仅适用于 32K。上下文长度为 1M 时，实测首 token 延迟从 1,580.2 秒降至 530.9 毫秒，提速 2,976.2×。</desc>
     <rect x="0" y="0" width="706" height="442" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
     <rect x="18" y="14" width="30" height="30" rx="7" fill="#0f172a"/>
     <text x="33" y="35" text-anchor="middle" font-size="17" font-weight="750" fill="#ffffff">D</text>
@@ -407,7 +385,7 @@
       <text x="326.722" y="392" text-anchor="middle" font-size="14" font-weight="590" fill="#475569">65K</text>
       <path d="M409.373 64 L409.373 367" fill="none" stroke="#e2e8f0" stroke-width="1"/>
       <path d="M409.373 367 L409.373 372" fill="none" stroke="#94a3b8" stroke-width="1.15"/>
-      <text x="409.373" y="392" text-anchor="middle" font-size="14" font-weight="590" fill="#475569">128K 测试</text>
+      <text x="409.373" y="392" text-anchor="middle" font-size="14" font-weight="590" fill="#475569">128K</text>
       <path d="M659 64 L659 367" fill="none" stroke="#e2e8f0" stroke-width="1"/>
       <path d="M659 367 L659 372" fill="none" stroke="#94a3b8" stroke-width="1.15"/>
       <text x="659" y="392" text-anchor="middle" font-size="14" font-weight="590" fill="#475569">1M</text>
@@ -415,46 +393,46 @@
     </g>
     <text x="368" y="423" text-anchor="middle" font-size="15" font-weight="615" fill="#0f172a">上下文长度（token 数，对数刻度）</text>
     <g id="ttft-warm-roofline">
-      <rect x="221.148" y="340.068" width="44" height="9.655" rx="0" fill="#d1fae5"/>
-      <path d="M221.148 349.724 L265.148 349.724" fill="none" stroke="#047857" stroke-width="1.7" stroke-dasharray="4 4"/>
-      <path d="M221.148 340.068 L265.148 340.068" fill="none" stroke="#047857" stroke-width="1.7" stroke-dasharray="4 4"/>
-      <text x="654" y="353" text-anchor="end" font-size="14" font-weight="640" fill="#047857" class="halo">32K 换问理论区间  ·  180–250 ms</text>
+      <rect x="230.148" y="340.068" width="26" height="9.655" fill="#e0f2fe"/>
+      <path d="M230.148 349.724 L256.148 349.724" fill="none" stroke="#0f172a" stroke-width="1.7" stroke-dasharray="4 4"/>
+      <path d="M230.148 340.068 L256.148 340.068" fill="none" stroke="#0f172a" stroke-width="1.7" stroke-dasharray="4 4"/>
+      <text x="654" y="353" text-anchor="end" font-size="14" font-weight="640" fill="#0f172a" class="halo">32K 换问理论区间  ·  180–250 ms</text>
     </g>
     <g id="ttft-measurements">
       <polyline points="76,222.716 243.148,184.019 326.722,164.216" fill="none" stroke="#d97706" stroke-width="2.6" stroke-dasharray="7 5"/>
       <polyline points="76,317.597 243.148,317.055 326.722,318.15" fill="none" stroke="#d97706" stroke-width="2.6"/>
       <polyline points="76,228.817 243.148,192.384 326.722,171.154 409.373,148.877 659,82.842" fill="none" stroke="#0284c7" stroke-width="3.35"/>
-      <polyline points="76,328.308 243.148,327.762 326.722,326.923 659,317.927" fill="none" stroke="#059669" stroke-width="3.35"/>
+      <polyline points="76,328.285 243.148,327.731 326.722,326.908 659,317.933" fill="none" stroke="#059669" stroke-width="3.35"/>
       <path d="M76 216.816 l5.9 5.9 -5.9 5.9 -5.9 -5.9 Z" fill="#d97706" stroke="#ffffff" stroke-width="1.3"><title>SGLang · 冷 · 8,192 个 token · 13.55 s</title></path>
       <path d="M243.148 178.119 l5.9 5.9 -5.9 5.9 -5.9 -5.9 Z" fill="#d97706" stroke="#ffffff" stroke-width="1.3"><title>SGLang · 冷 · 32,768 个 token · 50.55 s</title></path>
       <path d="M326.722 158.316 l5.9 5.9 -5.9 5.9 -5.9 -5.9 Z" fill="#d97706" stroke="#ffffff" stroke-width="1.3"><title>SGLang · 冷 · 65,536 个 token · 99.16 s</title></path>
-      <path d="M76 311.697 l5.9 5.9 -5.9 5.9 -5.9 -5.9 Z" fill="#d97706" stroke="#ffffff" stroke-width="1.3"><title>SGLang · 热 · 8,192 个 token · 0.537 s</title></path>
-      <path d="M243.148 311.155 l5.9 5.9 -5.9 5.9 -5.9 -5.9 Z" fill="#d97706" stroke="#ffffff" stroke-width="1.3"><title>SGLang · 热 · 32,768 个 token · 0.547 s</title></path>
-      <path d="M326.722 312.25 l5.9 5.9 -5.9 5.9 -5.9 -5.9 Z" fill="#d97706" stroke="#ffffff" stroke-width="1.3"><title>SGLang · 热 · 65,536 个 token · 0.527 s</title></path>
-      <circle cx="76" cy="228.817" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>Wave 10.6 · 冷 · 8,192 个 token · 11.01 s</title></circle>
-      <circle cx="243.148" cy="192.384" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>Wave 10.6 · 冷 · 32,768 个 token · 38.03 s</title></circle>
-      <circle cx="326.722" cy="171.154" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>Wave 10.6 · 冷 · 65,536 个 token · 78.31 s</title></circle>
-      <circle cx="409.373" cy="148.877" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>Wave 10.6 · 冷 · 130,072 个 token · 167.1 s · 128K 单独测试</title></circle>
-      <circle cx="659" cy="82.842" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>Wave 10.6 · 冷 · 1,031,168 个 token · 1580.2 s</title></circle>
-      <circle cx="76" cy="328.308" r="4.9" fill="#059669" stroke="#ffffff" stroke-width="1.45"><title>Wave 10.6 · 热 · 8,192 个 token · 0.373 s · 373.3 ms</title></circle>
-      <circle cx="243.148" cy="327.762" r="4.9" fill="#059669" stroke="#ffffff" stroke-width="1.45"><title>Wave 10.6 · 热 · 32,768 个 token · 0.380 s · 380.4 ms</title></circle>
-      <circle cx="326.722" cy="326.923" r="4.9" fill="#059669" stroke="#ffffff" stroke-width="1.45"><title>Wave 10.6 · 热 · 65,536 个 token · 0.391 s · 391.2 ms</title></circle>
-      <circle cx="659" cy="317.927" r="4.9" fill="#059669" stroke="#ffffff" stroke-width="1.45"><title>Wave 10.6 · 热 · 1,031,168 个 token · 0.531 s · 530.9 ms</title></circle>
-      <text x="105" y="252.817" text-anchor="middle" font-size="14.5" font-weight="690" fill="#0369a1" class="halo">11.01</text>
-      <text x="243.148" y="216.384" text-anchor="middle" font-size="14.5" font-weight="690" fill="#0369a1" class="halo">38.03</text>
-      <text x="326.722" y="195.154" text-anchor="middle" font-size="14.5" font-weight="690" fill="#0369a1" class="halo">78.31</text>
-      <text x="409.373" y="172.877" text-anchor="middle" font-size="14.5" font-weight="690" fill="#0369a1" class="halo">167.1</text>
-      <text x="105" y="196.716" text-anchor="middle" font-size="14" font-weight="650" fill="#9a4508" class="halo">13.55</text>
-      <text x="243.148" y="169.019" text-anchor="middle" font-size="14" font-weight="650" fill="#9a4508" class="halo">50.55</text>
-      <text x="326.722" y="149.216" text-anchor="middle" font-size="14" font-weight="650" fill="#9a4508" class="halo">99.16</text>
-      <text x="105" y="302.597" text-anchor="middle" font-size="14" font-weight="625" fill="#9a4508" class="halo">0.537</text>
-      <text x="243.148" y="302.055" text-anchor="middle" font-size="14" font-weight="625" fill="#9a4508" class="halo">0.547</text>
-      <text x="326.722" y="303.15" text-anchor="middle" font-size="14" font-weight="625" fill="#9a4508" class="halo">0.527</text>
-      <text x="105" y="353" text-anchor="middle" font-size="14.5" font-weight="695" fill="#047857" class="halo">0.373</text>
-      <text x="211" y="353" text-anchor="end" font-size="14.5" font-weight="695" fill="#047857" class="halo">0.380</text>
-      <text x="326.722" y="353" text-anchor="middle" font-size="14.5" font-weight="695" fill="#047857" class="halo">0.391</text>
-      <text x="641" y="79" text-anchor="end" font-size="16.5" font-weight="710" fill="#0369a1" class="halo">1,580.2 秒  ·  26.3 分钟</text>
-      <text x="645" y="304" text-anchor="end" font-size="16" font-weight="700" fill="#047857" class="halo">0.531 秒  ·  530.9 毫秒</text>
+      <path d="M76 311.697 l5.9 5.9 -5.9 5.9 -5.9 -5.9 Z" fill="#d97706" stroke="#ffffff" stroke-width="1.3"><title>SGLang · 热 · 8,192 个 token · 537 ms</title></path>
+      <path d="M243.148 311.155 l5.9 5.9 -5.9 5.9 -5.9 -5.9 Z" fill="#d97706" stroke="#ffffff" stroke-width="1.3"><title>SGLang · 热 · 32,768 个 token · 547 ms</title></path>
+      <path d="M326.722 312.25 l5.9 5.9 -5.9 5.9 -5.9 -5.9 Z" fill="#d97706" stroke="#ffffff" stroke-width="1.3"><title>SGLang · 热 · 65,536 个 token · 527 ms</title></path>
+      <circle cx="76" cy="228.817" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>spark16-fast · 冷 · 8,192 个 token · 11.01 s</title></circle>
+      <circle cx="243.148" cy="192.384" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>spark16-fast · 冷 · 32,768 个 token · 38.03 s</title></circle>
+      <circle cx="326.722" cy="171.154" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>spark16-fast · 冷 · 65,536 个 token · 78.31 s</title></circle>
+      <circle cx="409.373" cy="148.877" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>spark16-fast · 冷 · 130,072 个 token · 167.1 s</title></circle>
+      <circle cx="659" cy="82.842" r="4.9" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"><title>spark16-fast · 冷 · 1,031,168 个 token · 1,580.2 s</title></circle>
+      <circle cx="76" cy="328.285" r="4.9" fill="#059669" stroke="#ffffff" stroke-width="1.45"><title>spark16-fast · 热 · 8,192 个 token · 373.3 ms</title></circle>
+      <circle cx="243.148" cy="327.731" r="4.9" fill="#059669" stroke="#ffffff" stroke-width="1.45"><title>spark16-fast · 热 · 32,768 个 token · 380.4 ms</title></circle>
+      <circle cx="326.722" cy="326.908" r="4.9" fill="#059669" stroke="#ffffff" stroke-width="1.45"><title>spark16-fast · 热 · 65,536 个 token · 391.2 ms</title></circle>
+      <circle cx="659" cy="317.933" r="4.9" fill="#059669" stroke="#ffffff" stroke-width="1.45"><title>spark16-fast · 热 · 1,031,168 个 token · 530.9 ms</title></circle>
+      <text x="105" y="252.817" text-anchor="middle" font-size="14.5" font-weight="690" fill="#0369a1" class="halo">11.01 s</text>
+      <text x="243.148" y="216.384" text-anchor="middle" font-size="14.5" font-weight="690" fill="#0369a1" class="halo">38.03 s</text>
+      <text x="326.722" y="195.154" text-anchor="middle" font-size="14.5" font-weight="690" fill="#0369a1" class="halo">78.31 s</text>
+      <text x="409.373" y="172.877" text-anchor="middle" font-size="14.5" font-weight="690" fill="#0369a1" class="halo">167.1 s</text>
+      <text x="105" y="196.716" text-anchor="middle" font-size="14" font-weight="650" fill="#9a4508" class="halo">13.55 s</text>
+      <text x="243.148" y="169.019" text-anchor="middle" font-size="14" font-weight="650" fill="#9a4508" class="halo">50.55 s</text>
+      <text x="326.722" y="149.216" text-anchor="middle" font-size="14" font-weight="650" fill="#9a4508" class="halo">99.16 s</text>
+      <text x="105" y="302.597" text-anchor="middle" font-size="14" font-weight="625" fill="#9a4508" class="halo">537 ms</text>
+      <text x="243.148" y="302.055" text-anchor="middle" font-size="14" font-weight="625" fill="#9a4508" class="halo">547 ms</text>
+      <text x="326.722" y="303.15" text-anchor="middle" font-size="14" font-weight="625" fill="#9a4508" class="halo">527 ms</text>
+      <text x="76" y="353" text-anchor="start" font-size="13.5" font-weight="695" fill="#047857" class="halo">373.3 ms</text>
+      <text x="221" y="353" text-anchor="end" font-size="13.5" font-weight="695" fill="#047857" class="halo">380.4 ms</text>
+      <text x="326.722" y="353" text-anchor="middle" font-size="13.5" font-weight="695" fill="#047857" class="halo">391.2 ms</text>
+      <text x="641" y="79" text-anchor="end" font-size="16.5" font-weight="710" fill="#0369a1" class="halo">1,580.2 秒  ·  26.34 分钟</text>
+      <text x="645" y="304" text-anchor="end" font-size="16" font-weight="700" fill="#047857" class="halo">530.9 ms</text>
       <path d="M97 88 L125 88" fill="none" stroke="#0284c7" stroke-width="2.8"/>
       <circle cx="111" cy="88" r="4.6" fill="#0284c7" stroke="#ffffff" stroke-width="1.45"/>
       <path d="M136 88 L164 88" fill="none" stroke="#d97706" stroke-width="2.3" stroke-dasharray="7 4"/>
@@ -470,9 +448,9 @@
       <text x="410.024" y="251" text-anchor="start" font-size="14" font-weight="640" fill="#b91c1c">112.6K  ·  85.5 °C</text>
       <path d="M386.824,240.8 l10.4 10.4 M386.824,251.2 l10.4 -10.4" fill="none" stroke="#ffffff" stroke-width="6.5"/>
       <path d="M386.824,240.8 l10.4 10.4 M386.824,251.2 l10.4 -10.4" fill="none" stroke="#dc2626" stroke-width="3.5"><title>SGLang 在 112,640 个 token 处中止</title></path>
-      <path d="M659 97.842 L659 302.927" fill="none" stroke="#047857" stroke-width="2.2"/>
+      <path d="M659 97.842 L659 302.933" fill="none" stroke="#047857" stroke-width="2.2"/>
       <polygon points="659,94.842 653.5,104.842 664.5,104.842" fill="#047857"/>
-      <polygon points="659,305.927 653.5,295.927 664.5,295.927" fill="#047857"/>
+      <polygon points="659,305.933 653.5,295.933 664.5,295.933" fill="#047857"/>
       <text x="640" y="195" text-anchor="end" font-size="26" font-weight="760" fill="#047857" class="halo">2,976.2×</text>
       <text x="640" y="223" text-anchor="end" font-size="15" font-weight="650" fill="#047857" class="halo">1M 换问加速比</text>
     </g>
