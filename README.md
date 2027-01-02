@@ -90,6 +90,8 @@ TTFT runs from HTTP dispatch to the first nonempty streamed token, including rea
 
 At the `2,200 MHz` cap, the 16 GB10 nodes sustain `3.92 TB/s` of LPDDR5X bandwidth. The model assumes `3.42 PFLOPS` for MXFP8×MXFP4 or MXFP8×MXFP8, `1.71 PFLOPS` for BF16 and `1.6 Tb/s` of cross-island bandwidth per direction. Each token requires `208.71 GFLOPs` of active matrix operations plus DSA indexing across 24 sparse MLA layers. At `M=1` the busier island reads about `5.83 GB` per node.
 
+![16-Node DGX Spark GB10 Roofline Analysis and Scaling Curves](docs/roofline-analysis.svg)
+
 | Workload | Estimated roofline | Measured on 2027-01-02 | Share of roofline | What limits performance |
 | --- | --- | --- | ---: | --- |
 | Greedy `C=1, W=1` | 33–37 tok/s | 21.84 Decode / 21.65 E2E tok/s | 59%–66% | Weight reads, expert imbalance and collective latency across 371 segments |

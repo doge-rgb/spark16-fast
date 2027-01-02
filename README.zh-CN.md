@@ -90,6 +90,8 @@ TTFT 从客户端发出 HTTP 请求开始计时，直到收到首个非空流式
 
 GPC 频率上限为 `2,200 MHz` 时，16 台 GB10 的 LPDDR5X 持续带宽合计为 `3.92 TB/s`。模型按 MXFP8×MXFP4 或 MXFP8×MXFP8 算力 `3.42 PFLOPS`、BF16 算力 `1.71 PFLOPS` 和单向跨岛带宽 `1.6 Tb/s` 估算。每个 token 需要 `208.71 GFLOPs` 的矩阵运算，另有 24 层稀疏 MLA 的 DSA 索引开销。`M=1` 时，负载较高的岛上每台机器约需读取 `5.83 GB` 数据。
 
+![16 台 DGX Spark GB10 Roofline 理论上限与实测折线对比](docs/roofline-analysis.zh-CN.svg)
+
 | 场景 | 估算上限 | 2027-01-02 实测 | 达成率 | 主要限制 |
 | --- | --- | --- | ---: | --- |
 | 贪婪解码 `C=1, W=1` | 33–37 tok/s | 21.84 Decode / 21.65 E2E tok/s | 59%–66% | 权重读取、专家负载不均及 371 段集合通信延迟 |

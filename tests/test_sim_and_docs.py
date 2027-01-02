@@ -21,8 +21,8 @@ Verifies:
   5. Subprocess execution of `python3 -m sim.s16sim.cli`, `bash -n scripts/*.sh`,
      `fleet_preflight.py --offline-selftest`, `qualify_spark16.py --offline-selftest`,
      and `cluster_start.sh` / `cluster_stop.sh` / `pack_and_distribute.sh --dry-run`.
-  6. Documentation integrity & repository hygiene: all Markdown relative file links
-     and `#anchor` headings across `README.md` & `docs/*.md`, Mermaid diagram rules,
+  6. Documentation integrity & repository hygiene: Markdown links, images and
+     `#anchor` headings across both READMEs and `docs/*.md`, Mermaid diagram rules,
      newest-first SGLang baseline ordering, `not measured` status compliance, zero
      mutable container tags, zero persistent daemons/timers/swap/cache-drop loops, and zero
      private IPs, forbidden real hostnames, secrets, or deferred work markers.
@@ -754,6 +754,7 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
     def test_documentation_completeness_links_and_mermaid(self) -> None:
         required_docs = [
             REPO_ROOT / "README.md",
+            REPO_ROOT / "README.zh-CN.md",
             REPO_ROOT / "docs" / "roofline-and-targets.md",
             REPO_ROOT / "docs" / "proven-ops-lessons.md",
             REPO_ROOT / "docs" / "architecture.md",
@@ -772,7 +773,7 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
             self.assertGreater(len(txt), 1500, f"doc unexpectedly short: {doc}")
             anchors_cache[doc.resolve()] = _collect_markdown_anchors(txt)
 
-        link_pat = re.compile(r"(?<!!)\[([^\]]+)\]\(([^)]+)\)")
+        link_pat = re.compile(r"(!?)\[[^\]]*\]\(([^)]+)\)")
         supported_mermaid = {
             "flowchart",
             "graph",
@@ -824,14 +825,15 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
                 if in_fence:
                     continue
 
-                for m in link_pat.finditer(line):
-                    target_raw = m.group(2).strip().split()[0]
+                for image, target in link_pat.findall(line):
+                    target_raw = target.strip().split()[0]
                     if target_raw.startswith(("http://", "https://", "mailto:", "conversation://")):
                         continue
+                    check_target = Path.is_file if image else Path.exists
                     if target_raw.startswith("file://"):
                         file_part = unquote(target_raw[len("file://") :]).split("#", 1)[0]
                         self.assertTrue(
-                            Path(file_part).exists(),
+                            check_target(Path(file_part)),
                             f"{doc.name}:{line_no}: broken file:// link {target_raw}",
                         )
                         continue
@@ -840,7 +842,7 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
                     path_part = unquote(path_part)
                     target_path = (doc.parent / path_part).resolve() if path_part else doc.resolve()
                     self.assertTrue(
-                        target_path.exists(),
+                        check_target(target_path),
                         f"{doc.name}:{line_no}: broken Markdown link {target_raw!r} -> {target_path}",
                     )
                     if frag and target_path.suffix.lower() == ".md":
