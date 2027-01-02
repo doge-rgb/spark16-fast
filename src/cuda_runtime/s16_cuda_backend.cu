@@ -85,10 +85,17 @@ uint64_t query_linux_mem_available_bytes() noexcept {
     return 0ULL;
 }
 
+static bool has_uma_headroom(size_t requested_bytes, uint64_t floor_bytes) noexcept {
+    const uint64_t avail = query_linux_mem_available_bytes();
+    return avail > floor_bytes && requested_bytes < avail - floor_bytes;
+}
+
 bool verify_uma_allocation_headroom(size_t requested_bytes, uint64_t floor_bytes) noexcept {
-    const uint64_t eff_floor = std::max<uint64_t>(floor_bytes, S16_GB10_UMA_SAFE_FLOOR_BYTES);
-    const uint64_t avail     = query_linux_mem_available_bytes();
-    return avail > eff_floor && requested_bytes < avail - eff_floor;
+    return has_uma_headroom(requested_bytes, std::max<uint64_t>(floor_bytes, S16_GB10_UMA_SAFE_FLOOR_BYTES));
+}
+
+bool verify_uma_allocation_headroom(size_t requested_bytes, RuntimeGraphUmaFloor floor) noexcept {
+    return has_uma_headroom(requested_bytes, floor.bytes);
 }
 
 /* ============================================================================
@@ -535,7 +542,7 @@ bool S16CudaMultiStreamRuntime::begin_segment_capture(int32_t bucket_idx, uint32
 
 bool S16CudaMultiStreamRuntime::end_segment_capture(int32_t bucket_idx, uint32_t seg_idx,
                                                      size_t available_bytes, bool complete,
-                                                     uint64_t uma_floor) noexcept {
+                                                     RuntimeGraphUmaFloor uma_floor) noexcept {
     if (!initialized_ || bucket_idx < 0 ||
         static_cast<size_t>(bucket_idx) >= sm121::kNumGraphBuckets) {
         return false;

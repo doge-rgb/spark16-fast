@@ -587,6 +587,8 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
             "S16_PER_SLOT_LEXICAL_BYPASS": ("1", "0", "1", "2"),
             "S16_PREFILL_FAIR_SCHED": ("1", "0", "1", "2"),
             "S16_SSE_PING_SECONDS": ("10", "0", "300", "-1", "301"),
+            "S16_LOOP_GUARD": ("1", "0", "1", "2"),
+            "S16_ALLOW_EMPTY_THINK": ("0", "0", "1", "2"),
             "S16_TOOL_RESULT_LRU_MB": ("64", "0", "64", "-1", "65"),
             "S16_SYSTEM_MESSAGE_POLICY": ("chronological", "fold", "chronological", "other"),
         }

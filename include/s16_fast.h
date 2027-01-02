@@ -56,6 +56,7 @@ extern "C" {
 #define S16_REQ_FLAG_NO_PREFIX_CACHE (1u << 4)
 #define S16_REQ_FLAG_SPEC_TREE       (1u << 5)
 #define S16_REQ_FLAG_SEED_SET        (1u << 6) /* Treat seed=0 as explicit */
+#define S16_REQ_FLAG_PENALIZE_RECENT_TAIL (1u << 7) /* Seed penalties from the last 512 prompt tokens */
 
 /* s16_step_token_t::token_flags */
 #define S16_TOK_FLAG_IS_SPECIAL      (1u << 0) /* Genuine special/XTML control token provenance */

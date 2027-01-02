@@ -1427,6 +1427,118 @@ void test_forked_dsa_crossover_and_compaction() {
     s16_engine_destroy(eng);
 }
 
+void test_recent_tail_penalty_seed() {
+    s16_engine_t eng{};
+    eng.model_cfg = S16ModelConfig::kimi_k31_pro();
+    eng.init_cfg.world_size = 1u;
+    eng.init_cfg.max_model_len = 1024u;
+    eng.slots.resize(1u);
+    s16::gpu_engine::init_kv_kda_metadata_only_for_gpu(
+        eng.kv_kda, eng.model_cfg, eng.topo, 0u, 1u, 1u, 1024u);
+
+    std::vector<int32_t> prompt = {7, 8, S16_TOK_BOS, S16_TOK_LEGACY_EOS, S16_TOK_EOS,
+        S16_TOK_XTML_OPEN, S16_TOK_XTML_CLOSE, S16_TOK_XTML_SEP, S16_TOK_MEDIA_BEGIN,
+        S16_TOK_MEDIA_CONTENT, S16_TOK_MEDIA_PAD, S16_TOK_MEDIA_END};
+    prompt.resize(513u, 23);  // 7 is outside the window. Repeated 23 receives a single penalty.
+    s16_submit_opts_t opts{};
+    opts.request_id = 1u;
+    opts.max_new_tokens = 4u;
+    opts.req_flags = S16_REQ_FLAG_NO_PREFIX_CACHE | S16_REQ_FLAG_PENALIZE_RECENT_TAIL;
+    S16_CHECK(s16_engine_submit(&eng, prompt.data(), prompt.size(), &opts) == S16_OK);
+    std::vector<uint32_t> expected(eng.model_cfg.vocab_size);
+    expected[8] = expected[23] = 1u;
+    S16_CHECK(eng.slots[0].generated_tok_counts == expected);
+    S16_CHECK(s16_engine_cancel(&eng, opts.request_id) == S16_OK);
+
+    opts.req_flags = S16_REQ_FLAG_NO_PREFIX_CACHE;
+    S16_CHECK(s16_engine_submit(&eng, prompt.data(), prompt.size(), &opts) == S16_OK);
+    expected[8] = expected[23] = 0u;
+    S16_CHECK(eng.slots[0].generated_tok_counts == expected);
+    S16_CHECK(s16_engine_cancel(&eng, opts.request_id) == S16_OK);
+}
+
+void test_initial_think_token() {
+    ScopedSetting allow_empty("S16_ALLOW_EMPTY_THINK", nullptr);
+    s16_init_cfg_t cfg{};
+    cfg.abi_version = S16_ABI_VERSION;
+    cfg.struct_size = sizeof(cfg);
+    cfg.world_size = cfg.ep_size = cfg.moe_tp_size = cfg.max_slots = cfg.max_tree_nodes = 1u;
+    cfg.kv_pool_tokens = 256u;
+    cfg.init_flags = S16_INIT_FLAG_CPU_BACKEND | S16_INIT_FLAG_MICRO_16RANK;
+    for (bool opt_out : {false, true}) {
+        if (opt_out) allow_empty.set("1");
+        s16_engine_t* eng = nullptr;
+        S16_CHECK(s16_engine_create(&cfg, &eng) == S16_OK && eng);
+        const auto& model = eng->model_cfg;
+        const int32_t close = model.xtml_close_token_id;
+        const int32_t prompt[] = {model.xtml_open_token_id, 't', 'h', 'i', 'n', 'k', model.xtml_sep_token_id};
+        s16_submit_opts_t opts{};
+        opts.req_flags = S16_REQ_FLAG_THINKING_ON | S16_REQ_FLAG_NO_PREFIX_CACHE | S16_REQ_FLAG_IGNORE_EOS;
+        opts.max_new_tokens = 3u;
+        auto submit = [&] {
+            ++opts.request_id;
+            S16_CHECK(s16_engine_submit(eng, prompt, std::size(prompt), &opts) == S16_OK);
+        };
+        auto step = [&] {
+            s16_step_token_t out{};
+            uint32_t n = 0u;
+            S16_CHECK(s16_engine_step(eng, &out, 1u, &n) == S16_OK && n == 1u);
+            return out.token_id;
+        };
+        auto cancel = [&] { S16_CHECK(s16_engine_cancel(eng, opts.request_id) == S16_OK); };
+        auto only_close = [&] {
+            auto& sl = eng->slots[0];
+            sl.has_grammar = true;
+            sl.grammar_allowed_vocab.assign(model.vocab_size, 0u);
+            sl.grammar_allowed_vocab[close] = 1u;
+        };
+
+        // Move the winning LM head row to <|close|> so the unfiltered
+        // greedy path will deterministically produce an empty thought.
+        submit();
+        const int32_t winner = step();
+        cancel();
+        auto& head = eng->weights.lm_head_vocab_shard;
+        auto win = head.begin() + winner * model.hidden_size;
+        if (winner != close)
+            std::swap_ranges(win, win + model.hidden_size, head.begin() + close * model.hidden_size);
+        eng->weights.build_certified_lm_head(model);
+
+        opts.thinking_effort = 3u;
+        submit();
+        S16_CHECK((step() == close) == opt_out);
+        S16_CHECK(eng->last_fwd.certified_argmax_ids.back() == close);
+        if (!opt_out) {
+            only_close();
+            S16_CHECK(step() == close);  // Token 1 may close normally.
+        }
+        cancel();
+        if (!opt_out) {
+            submit();
+            only_close();
+            S16_CHECK(step() == close);  // Never suppress the last legal token.
+            cancel();
+            opts.max_new_tokens = 2u;
+            submit();
+            S16_CHECK(step() == close);
+            cancel();
+            opts.max_new_tokens = 3u;
+            opts.thinking_effort = 1u;
+            submit();
+            S16_CHECK(step() == close);
+            cancel();
+            opts.thinking_effort = 4u;
+            opts.temperature = 0.7f;
+            opts.top_p = 0.00001f;
+            opts.req_flags |= S16_REQ_FLAG_GRAMMAR_ACTIVE;
+            submit();
+            S16_CHECK(eng->vocab_table.is_valid_ordinary_token(step()));
+            cancel();
+        }
+        s16_engine_destroy(eng);
+    }
+}
+
 void test_tree_penalty_bit_exact() {
     using namespace s16;
     // The draft repeats an already-counted token. Rounding the base and
@@ -2054,6 +2166,8 @@ int main() {
     S16_RUN_TEST(test_sp16_threshold_frozen_at_init);
     S16_RUN_TEST(test_fair_prefill);
     S16_RUN_TEST(test_per_slot_lexical_parity);
+    S16_RUN_TEST(test_recent_tail_penalty_seed);
+    S16_RUN_TEST(test_initial_think_token);
     S16_RUN_TEST(test_tree_penalty_bit_exact);
     S16_RUN_TEST(test_forked_dsa_crossover_and_compaction);
     S16_RUN_TEST(test_lexical_first_draft_bypass);

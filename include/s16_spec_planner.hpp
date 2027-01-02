@@ -1131,6 +1131,7 @@ struct SchedulerConfig {
     bool exact_rows = true;
     bool per_slot_lexical_bypass = true;
     bool fair_prefill = true;
+    bool allow_empty_think = false;
     bool profile = false;
 
     static SchedulerConfig from_env() noexcept;
@@ -1148,6 +1149,7 @@ struct RequestSlotState {
     uint32_t                   generated_tokens     = 0u;
     uint64_t                   step_counter         = 0ULL;
     bool                       in_think_channel     = false;
+    uint8_t                    thinking_effort      = 0u;
     bool                       saw_xtml_open        = false;
     bool                       saw_xtml_close       = false;
     std::string                xtml_close_hdr_buf{};
@@ -1157,7 +1159,7 @@ struct RequestSlotState {
     std::vector<uint8_t>       grammar_allowed_vocab; /* Optional static mask fallback */
     EngineDeferredGrammarState grammar_state{};       /* Exact per-node JSON Schema + XTML state */
     std::vector<int32_t>       tokens;                /* prompt + committed generated tokens */
-    std::vector<uint32_t>      generated_tok_counts;  /* [vocab_size] committed output histogram */
+    std::vector<uint32_t>      generated_tok_counts;  /* [vocab_size] committed output + optional prompt tail */
     uint32_t                   dspark_pending_rows  = 0u;
     // Committed output count (including the bonus) on the last literal-only step.
     uint32_t                   prev_lexical_accepted = 0u;
@@ -1301,7 +1303,8 @@ void prepare_penalized_filtered_tree_logits(
     WireTreeCmd& out_verify_cmd,
     const S16ModelConfig* grammar_cfg = nullptr,
     const EngineVocabTable* grammar_vocab = nullptr,
-    const EngineDeferredGrammarState* base_grammar_state = nullptr);
+    const EngineDeferredGrammarState* base_grammar_state = nullptr,
+    int32_t suppress_root_token = -1);
 
 } // namespace s16::engine
 

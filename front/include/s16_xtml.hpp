@@ -90,7 +90,8 @@ struct ChatMessage {
 
 class ThinkLruCache {
 public:
-    explicit ThinkLruCache(size_t max_entries = 8192u) noexcept
+    static constexpr size_t kDefaultMaxEntries = 16384u; // Two keys per assistant tool turn.
+    explicit ThinkLruCache(size_t max_entries = kDefaultMaxEntries) noexcept
         : max_entries_(max_entries) {}
 
     /* Computes primary canonical key: SHA256(role + "\0" + trimmed_content + "\0" + canon_tools) */
@@ -116,7 +117,7 @@ public:
     uint64_t stores() const noexcept { return stores_.load(std::memory_order_relaxed); }
 
 private:
-    void put_locked(const std::string& key, const std::string& reasoning);
+    void put_locked(const std::string& key, std::string_view reasoning);
     bool get_locked(const std::string& key, std::string& out_reasoning);
 
     size_t max_entries_;
@@ -183,6 +184,7 @@ struct XtmlEncodeOptions {
     JsonValue   tools                 = nullptr; /* Array of OpenAI/unwrapped tool specs */
     std::string tool_choice_mode      = "auto";  /* "auto" | "none" | "required" | "named" */
     std::string named_tool_choice     = "";
+    std::string final_tool_notice{};  /* Request-local suffix, excluded from stored history. */
     std::string response_format_type  = "text";  /* "text" | "json_object" | "json_schema" */
     JsonValue   response_json_schema  = nullptr;
     bool        parallel_tool_calls   = true;

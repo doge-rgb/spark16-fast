@@ -79,7 +79,7 @@ struct HttpServerConfig {
     std::string tokenizer_path          = "";    /* Optional tiktoken.model path */
     bool        smooth_sse_pacing       = true;
     bool        disable_prefix_cache    = false; /* Multi-tenant --no-prefix-cache guard */
-    size_t      think_lru_capacity      = 8192u;
+    size_t      think_lru_capacity      = ThinkLruCache::kDefaultMaxEntries;
     size_t      response_store_capacity = 4096u;
     uint32_t    sse_ping_seconds        = ping_seconds_from_env();
     std::string admin_key               = admin_key_from_env();
@@ -196,8 +196,13 @@ private:
     // Returns whether any cleared tool results were restored.
     bool normalize_messages(const JsonValue& body, std::vector<ChatMessage>& messages,
                             size_t history_size = 0u);
+    enum class LoopTier : uint8_t { kNone, kL1, kL2 };
+    LoopTier apply_loop_guard(const JsonValue& body, const std::vector<ChatMessage>& messages,
+                              XtmlEncodeOptions& opts) const;
+    void set_generation_options(s16_submit_opts_t& opts, LoopTier tier, bool has_grammar);
     bool encode_anthropic_prompt(const JsonValue& body, XtmlEncodeOptions& opts,
-                                 XtmlEncodedPrompt& encoded, std::string& err);
+                                 XtmlEncodedPrompt& encoded, std::string& err,
+                                 LoopTier* generation_tier = nullptr);
 
     /* Submits encoded prompt to Engine Driver Thread and registers PaceHub stream */
     s16_status_t submit_to_driver(
@@ -223,6 +228,7 @@ private:
     TiktokenTokenizer   tokenizer_{};
     bool tokenizer_load_failed_ = false;
     bool chronological_system_messages_ = true;
+    bool loop_guard_enabled_ = true;
     ThinkLruCache       think_cache_;
     ToolResultLruCache  tool_result_cache_;
     ResponseStore       response_store_;
@@ -261,6 +267,8 @@ private:
     std::atomic<uint64_t> unfinished_posts_{0ULL};
     std::atomic<uint64_t> http_requests_total_{0ULL};
     std::atomic<uint64_t> grammar_requests_total_{0ULL};
+    std::atomic<uint64_t> loop_guard_l1_total_{0ULL};
+    std::atomic<uint64_t> loop_guard_l2_total_{0ULL};
 };
 
 } // namespace s16::front

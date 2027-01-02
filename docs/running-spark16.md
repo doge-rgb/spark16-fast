@@ -128,6 +128,12 @@ rung. It requires more than 10 GiB of available memory on every rank, a peak
 VRM reading at or below 81.5 °C, and complete sensor data at most 15 seconds
 old. Refreshing the HTTP metrics cache does not reset `sensor_age_ms`.
 
+Direct shares a 320 MiB pinned-memory budget across graph caches. With the
+default 10 GiB allocation floor, whole-pass capture requires more than
+8 GiB plus 16 MiB available before recording and checks the actual graph
+size before instantiation. If the precheck fails, decoding continues eagerly.
+Startup and ordinary allocations retain the 10 GiB minimum.
+
 By default each GPU stores three of the 24 MLA layers and exchanges absorbed queries and contexts with its switch-local owner. On bounded workloads, `--replicate-mla` on **all** ranks keeps the 24 layers local and runs attention on each rank’s six heads. This removes 48 transfers. Each additional token in the page pool costs 21 × 656 = 13,776 extra bytes per rank, or 1.68 GiB at `--kv-pool-tokens 131072`. Leave replication off for large pools unless the measured memory budget covers the extra pages and peak activation workspace with more than 10 GiB still available. The startup check includes the ownership setting.
 
 `--max-tree-nodes` sets a capacity limit. Record actual tree sizes and accepted path lengths. Use `--max-tree-nodes 1` for a dedicated non-speculative configuration. Size the KV pool for the workload and measured memory headroom. The [architecture guide](architecture.md) gives per-slot and per-tree memory costs.
@@ -167,6 +173,8 @@ Set [distributed controls](wave10-pass-a.md#launch-controls) on the launcher so 
 | `S16_PER_SLOT_LEXICAL_BYPASS` | `1` | Skip neural drafting independently for covered slots. Set `0` to require coverage of all slots. |
 | `S16_PREFILL_FAIR_SCHED` | `1` | Favor short tails and age waiting requests. Set `0` for slot order. |
 | `S16_SSE_PING_SECONDS` | `10` | Send heartbeats on idle streams. Set `0` to disable. |
+| `S16_LOOP_GUARD` | `1` | Detect repeated tool calls, results and status text. Set `0` to disable. |
+| `S16_ALLOW_EMPTY_THINK` | `0` | Set `1` to allow an immediate close of the thinking channel. By default, medium, high and max effort block the first close token when at least three output tokens are available and another legal token has a finite score. |
 | `S16_TOOL_RESULT_LRU_MB` | `64` | Keep up to 4,096 plain tool results of at most 2 MiB each in memory. Set a total budget of 0–64 MiB. Zero disables storage and restoration. |
 | `S16_PRESERVE_CLEARED_TOOL_RESULTS` | `1` | Set this or `CIS_PRESERVE_CLEARED_TOOL_RESULTS` to `0`, `false`, `no` or `off` (case insensitive) to disable storage and restoration. Either switch can disable the cache. |
 | `S16_SYSTEM_MESSAGE_POLICY` | `chronological` | Keep later system updates in place or immediately after the tool exchange they interrupt. Set `fold` to move ordinary updates to the start. The launcher checks `S16_SYSTEM_MESSAGES` when the policy is unset and rejects empty or unknown values. A direct `s16-serve` launch also checks the alias when the policy is empty. |
@@ -192,3 +200,28 @@ retry with the original markers. Check `tool_result_lru_hits_total`,
 Use `"no_prefix_cache": true` or `"cache_control": "no-cache"` in the request
 body to skip both reading and writing tool results and prefix snapshots for
 that request.
+
+### Repeated tool calls and status updates
+
+The loop guard checks generation requests to `/v1/messages`,
+`/v1/chat/completions` and `/v1/responses`. Token counting and requests
+with prefix caching disabled bypass the guard. A new user message starts a
+fresh history. A successful file edit or a different successful Bash command
+resets the tool counts. The server matches calls by name and canonical
+arguments, then compares the returned text and error flags in call order.
+
+| Tier | Any one of these conditions triggers the tier | Minimum presence / frequency penalties |
+| --- | --- | --- |
+| L1 | 2 identical call/result pairs, 3 identical calls, or 2 consecutive identical status updates | 0.45 / 0.35 |
+| L2 | 3 identical call/result pairs, 4 identical calls, or 3 consecutive identical status updates | 0.60 / 0.45 |
+
+Only the highest matching tier applies. Status text must be at least 48 bytes
+after trimming. Each distinct ordinary token in the last 512 prompt tokens
+counts once toward the penalties. The guard adds a notice only if the final
+message is a tool result. L2 also changes automatic tool choice to `none`
+for this generation. Explicit required or named tool choices stay in force.
+Check `loop_guard_l1_total` and `loop_guard_l2_total` at `/metrics?format=json`
+or use the `s16_` prefix at `/metrics`.
+
+The reasoning cache holds 16,384 keys, enough for 8,192 assistant turns with
+two keys each. `think_lru_stores_total` counts inserted or changed keys.

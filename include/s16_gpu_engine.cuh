@@ -377,6 +377,10 @@ namespace s16::cuda_runtime {
 uint64_t query_linux_mem_available_bytes() noexcept;
 bool verify_uma_allocation_headroom(size_t requested_bytes, uint64_t floor_bytes) noexcept;
 
+// Only bounded runtime graph allocations can use the lower trip-guard floor.
+struct RuntimeGraphUmaFloor { uint64_t bytes; };
+bool verify_uma_allocation_headroom(size_t requested_bytes, RuntimeGraphUmaFloor floor) noexcept;
+
 class DeviceWeightSlabAllocator {
 public:
     DeviceWeightSlabAllocator() = default;
@@ -483,7 +487,7 @@ public:
     bool has_captured_segment(int32_t bucket_idx, uint32_t seg_idx) const noexcept;
     bool begin_segment_capture(int32_t bucket_idx, uint32_t seg_idx);
     bool end_segment_capture(int32_t bucket_idx, uint32_t seg_idx, size_t available_bytes,
-                             bool complete, uint64_t uma_floor) noexcept;
+                             bool complete, RuntimeGraphUmaFloor uma_floor) noexcept;
     size_t segment_bytes() const noexcept { return segment_bytes_; }
     cudaError_t launch_captured_segment(int32_t bucket_idx, uint32_t seg_idx) noexcept;
 

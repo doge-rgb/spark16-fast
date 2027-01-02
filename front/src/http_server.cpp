@@ -703,6 +703,63 @@ bool request_disables_prefix_cache(const JsonValue& body) {
            control.get_or_null("type").as_string() == "no-cache";
 }
 
+bool edits_files(std::string_view name) {
+    return name == "Edit" || name == "Write" || name == "MultiEdit" || name == "NotebookEdit" ||
+           name == "apply_patch" || name == "str_replace_editor" || name == "str_replace_based_edit_tool";
+}
+
+// Match only the immediately following result run. Parallel results can arrive
+// out of order, and a missing or unrelated result cannot complete a call.
+std::vector<const ChatMessage*> matched_results(const std::vector<ChatMessage>& messages, size_t turn) {
+    const auto& calls = messages[turn].tool_calls;
+    const size_t first = turn + 1u;
+    size_t end = first;
+    while (end < messages.size() && messages[end].role == "tool") ++end;
+    if (calls.empty() || end - first != calls.size()) return {};
+    if (calls.size() == 1u) {
+        const auto& result = messages[first];
+        if (!result.tool_call_id.empty() && result.tool_call_id != calls.front().id) return {};
+        return {&result};
+    }
+
+    std::vector<const ChatMessage*> results;
+    results.reserve(calls.size());
+    // Use positional order for ID-less runs. Otherwise require a one-to-one match.
+    if (messages[first].tool_call_id.empty()) {
+        for (size_t i = first; i < end; ++i) {
+            if (!messages[i].tool_call_id.empty()) return {};
+            results.push_back(&messages[i]);
+        }
+        return results;
+    }
+    std::unordered_map<std::string_view, const ChatMessage*> by_id;
+    for (size_t i = first; i < end; ++i) {
+        const auto& id = messages[i].tool_call_id;
+        if (id.empty() || !by_id.emplace(id, &messages[i]).second) return {};
+    }
+    for (const auto& call : calls) {
+        auto match = by_id.extract(call.id);
+        if (match.empty()) return {};
+        results.push_back(match.mapped());
+    }
+    return results;
+}
+
+Sha256::Digest tool_io_signature(std::string_view call_sig, const std::vector<const ChatMessage*>& results) {
+    Sha256 hash;
+    hash.update(call_sig);
+    auto field = [&](std::string_view text) {
+        hash.update_u64_le(text.size());
+        hash.update(text);
+    };
+    for (const auto* result : results) {
+        hash.update_u8(result->is_error);
+        if (result->parts.empty()) field(result->content);
+        else field(result->flattened_text());
+    }
+    return hash.finalize();
+}
+
 size_t tool_result_cache_bytes_from_env() {
     for (const char* name : {"CIS_PRESERVE_CLEARED_TOOL_RESULTS", "S16_PRESERVE_CLEARED_TOOL_RESULTS"}) {
         if (const char* value = std::getenv(name)) {
@@ -1096,6 +1153,7 @@ HttpServer::HttpServer(
     const char* policy = std::getenv("S16_SYSTEM_MESSAGE_POLICY");
     if (!policy || !*policy) policy = std::getenv("S16_SYSTEM_MESSAGES");
     if (policy) chronological_system_messages_ = std::string_view(policy) != "fold";
+    if (const char* guard = std::getenv("S16_LOOP_GUARD")) loop_guard_enabled_ = std::string_view(guard) != "0";
     std::memset(&engine_info_, 0, sizeof(engine_info_));
     if (engine_ && api_.engine_info) {
         (void)api_.engine_info(engine_, &engine_info_);
@@ -1936,6 +1994,8 @@ bool HttpServer::handle_get_metrics(
         j.set("tool_result_lru_entries", static_cast<uint64_t>(tool_result_cache_.size()));
         j.set("response_store_entries", static_cast<uint64_t>(response_store_.size()));
         j.set("grammar_requests_total", grammar_requests_total_.load(std::memory_order_relaxed));
+        j.set("loop_guard_l1_total", loop_guard_l1_total_.load(std::memory_order_relaxed));
+        j.set("loop_guard_l2_total", loop_guard_l2_total_.load(std::memory_order_relaxed));
         return send_http_response(
             client_fd, 200, "application/json; charset=utf-8", j.dump_compact(), keep_alive);
     }
@@ -1991,6 +2051,8 @@ bool HttpServer::handle_get_metrics(
     gauge_u64("s16_tool_result_lru_entries",      "gauge",   tool_result_cache_.size());
     gauge_u64("s16_grammar_requests_total",    "counter",
               grammar_requests_total_.load(std::memory_order_relaxed));
+    gauge_u64("s16_loop_guard_l1_total", "counter", loop_guard_l1_total_.load(std::memory_order_relaxed));
+    gauge_u64("s16_loop_guard_l2_total", "counter", loop_guard_l2_total_.load(std::memory_order_relaxed));
 
     return send_http_response(
         client_fd, 200, "text/plain; version=0.0.4; charset=utf-8", prom.str(), keep_alive);
@@ -2040,6 +2102,88 @@ bool HttpServer::normalize_messages(const JsonValue& body, std::vector<ChatMessa
     return restored_any;
 }
 
+HttpServer::LoopTier HttpServer::apply_loop_guard(const JsonValue& body,
+        const std::vector<ChatMessage>& messages, XtmlEncodeOptions& opts) const {
+    if (!loop_guard_enabled_ || cfg_.disable_prefix_cache || request_disables_prefix_cache(body))
+        return LoopTier::kNone;
+
+    size_t same_prose = 0, same_call = 0, same_io = 0;
+    std::string latest_prose;
+    for (auto it = messages.rbegin(); it != messages.rend() && it->role != "user"; ++it) {
+        if (it->role != "assistant") continue;
+        const auto text = it->flattened_text();
+        const auto prose = trim_sv(text);
+        if (prose.size() < 48u || (same_prose && prose != latest_prose)) break;
+        if (!same_prose) latest_prose = prose;
+        if (++same_prose == 3u) break;
+    }
+
+    // Scan backwards so we only need counts for the latest completed turn.
+    // A successful edit or a different successful Bash call can change the
+    // state being inspected, so observations before it no longer count.
+    std::string latest_call;
+    std::vector<const ChatMessage*> latest_results;
+    Sha256::Digest latest_io{};
+    for (size_t i = messages.size(); i > 0 && same_prose < 3u; ) {
+        const auto& turn = messages[--i];
+        if (turn.role == "user") break;
+        if (turn.role != "assistant" || turn.tool_calls.empty()) continue;
+        auto results = matched_results(messages, i);
+        if (results.empty()) continue;
+        // The primary key canonicalizes the ordered calls and ignores opaque IDs.
+        const auto call_sig = ThinkLruCache::compute_primary_key("assistant", {}, turn.tool_calls);
+        if (latest_call.empty()) latest_call = call_sig;
+        bool reset = false;
+        for (size_t j = 0; j < results.size(); ++j) {
+            const auto& name = turn.tool_calls[j].name;
+            if (!results[j]->is_error && (edits_files(name) || (name == "Bash" && call_sig != latest_call))) {
+                reset = true;
+                break;
+            }
+        }
+        if (reset) break;
+        if (call_sig != latest_call) continue;
+        // A single Read can return megabytes. Hash results only for repeated calls.
+        if (++same_call == 1u) {
+            latest_results = std::move(results);
+            same_io = 1u;
+            continue;
+        }
+        if (same_call >= 4u) break;
+        if (same_call == 2u) latest_io = tool_io_signature(latest_call, latest_results);
+        if (tool_io_signature(call_sig, results) == latest_io) ++same_io;
+        if (same_io >= 3u) break;
+    }
+
+    if (same_io < 2u && same_call < 3u && same_prose < 2u) return LoopTier::kNone;
+    const bool l2 = same_io >= 3u || same_call >= 4u || same_prose >= 3u;
+    if (l2 && opts.tool_choice_mode == "auto") opts.tool_choice_mode = "none";
+    // Render the notice only on the final tool result, after sorting parallel
+    // results. Keep it out of the result cache and previous_response_id history.
+    if (messages.back().role == "tool") {
+        opts.final_tool_notice = l2
+            ? "\n[Loop guard: repeated attempts detected. Stop retrying, summarize the blocker "
+              "and choose a different approach.]"
+            : "\n[Loop guard: identical tool call/result or repeated status output detected. "
+              "Do not repeat your previous status paragraph or re-run the same failing command; "
+              "diagnose the error or switch approach.]";
+    }
+    return l2 ? LoopTier::kL2 : LoopTier::kL1;
+}
+
+void HttpServer::set_generation_options(s16_submit_opts_t& opts, LoopTier tier, bool has_grammar) {
+    if (has_grammar) {
+        grammar_requests_total_.fetch_add(1ULL, std::memory_order_relaxed);
+        opts.req_flags |= S16_REQ_FLAG_GRAMMAR_ACTIVE;
+    }
+    if (tier == LoopTier::kNone) return;
+    const bool l2 = tier == LoopTier::kL2;
+    opts.presence_penalty = std::max(opts.presence_penalty, l2 ? 0.60f : 0.45f);
+    opts.frequency_penalty = std::max(opts.frequency_penalty, l2 ? 0.45f : 0.35f);
+    opts.req_flags |= S16_REQ_FLAG_PENALIZE_RECENT_TAIL;
+    (l2 ? loop_guard_l2_total_ : loop_guard_l1_total_).fetch_add(1ULL, std::memory_order_relaxed);
+}
+
 bool HttpServer::handle_post_chat_completions(
     int client_fd,
     const HttpRequest& req,
@@ -2071,12 +2215,13 @@ bool HttpServer::handle_post_chat_completions(
         }
     }
 
+    normalize_messages(body, messages);
+    const auto tier = is_generation_request(req) ? apply_loop_guard(body, messages, xopts) : LoopTier::kNone;
     std::string grammar_schema_str;
     if (!request_grammar(xopts, grammar_schema_str, parse_err)) {
         return send_json_error(client_fd, 400, "invalid_request_error", parse_err, keep_alive);
     }
 
-    normalize_messages(body, messages);
     XtmlEncodedPrompt encoded;
     if (!encode_xtml_prompt(tokenizer_, messages, xopts, &think_cache_, encoded, &parse_err)) {
         return send_json_error(client_fd, 400, "invalid_request_error", parse_err, keep_alive);
@@ -2103,10 +2248,7 @@ bool HttpServer::handle_post_chat_completions(
     if (!populate_common_submit_opts(req_id, body, tokenizer_, encoded, 1024u, sopts, &parse_err)) {
         return send_json_error(client_fd, 400, "invalid_request_error", parse_err, keep_alive);
     }
-    if (!grammar_schema_str.empty()) {
-        grammar_requests_total_.fetch_add(1ULL, std::memory_order_relaxed);
-        sopts.req_flags |= S16_REQ_FLAG_GRAMMAR_ACTIVE;
-    }
+    set_generation_options(sopts, tier, !grammar_schema_str.empty());
 
     const uint32_t reported_prompt_toks = encoded.reported_prompt_tokens;
     std::shared_ptr<PaceStreamHandle> stream;
@@ -2563,12 +2705,13 @@ bool HttpServer::handle_post_responses(
         }
     }
 
+    normalize_messages(body, history, history_size);
+    const auto tier = apply_loop_guard(body, history, xopts);
     std::string grammar_schema_str;
     if (!request_grammar(xopts, grammar_schema_str, parse_err)) {
         return send_json_error(client_fd, 400, "invalid_request_error", parse_err, keep_alive);
     }
 
-    normalize_messages(body, history, history_size);
     // Responses instructions apply only to this request, even when a caller
     // later links to it using previous_response_id.
     const auto& instructions = body.get_or_null("instructions").as_string();
@@ -2602,10 +2745,7 @@ bool HttpServer::handle_post_responses(
     if (!populate_common_submit_opts(req_id, body, tokenizer_, encoded, 1024u, sopts, &parse_err)) {
         return send_json_error(client_fd, 400, "invalid_request_error", parse_err, keep_alive);
     }
-    if (!grammar_schema_str.empty()) {
-        grammar_requests_total_.fetch_add(1ULL, std::memory_order_relaxed);
-        sopts.req_flags |= S16_REQ_FLAG_GRAMMAR_ACTIVE;
-    }
+    set_generation_options(sopts, tier, !grammar_schema_str.empty());
 
     std::shared_ptr<PaceStreamHandle> stream;
     const s16_status_t sub_st = submit_to_driver(
@@ -2874,17 +3014,22 @@ bool convert_anthropic_request_to_xtml(
 } // namespace
 
 bool HttpServer::encode_anthropic_prompt(const JsonValue& body, XtmlEncodeOptions& opts,
-                                         XtmlEncodedPrompt& encoded, std::string& err) {
+                                         XtmlEncodedPrompt& encoded, std::string& err,
+                                         LoopTier* generation_tier) {
     std::vector<ChatMessage> messages;
     if (!convert_anthropic_request_to_xtml(body, messages, opts, &err)) return false;
     const bool restored = normalize_messages(body, messages);
+    if (generation_tier) *generation_tier = apply_loop_guard(body, messages, opts);
     if (!encode_xtml_prompt(tokenizer_, messages, opts, &think_cache_, encoded, &err)) return false;
     if (!restored || encoded.token_ids.size() < context_limit()) return true;
 
     // Dense text or a large tool declaration can defeat the byte estimate.
     // The scheduler needs one free token. Retry with the original markers
     // before submission, using the same fallback for count_tokens.
-    if (!convert_anthropic_request_to_xtml(body, messages, opts, &err)) return false;
+    // Keep the policy derived from actual outputs, even when we have to
+    // render the smaller tombstones instead.
+    XtmlEncodeOptions original_opts;
+    if (!convert_anthropic_request_to_xtml(body, messages, original_opts, &err)) return false;
     apply_system_message_policy(messages, chronological_system_messages_);
     return encode_xtml_prompt(tokenizer_, messages, opts, &think_cache_, encoded, &err);
 }
@@ -2929,7 +3074,8 @@ bool HttpServer::handle_post_anthropic_messages(
 
     XtmlEncodeOptions xopts{};
     XtmlEncodedPrompt encoded;
-    if (!encode_anthropic_prompt(body, xopts, encoded, err)) {
+    LoopTier tier;
+    if (!encode_anthropic_prompt(body, xopts, encoded, err, &tier)) {
         return send_json_error(
             client_fd, 400, "invalid_request_error", err, keep_alive, true);
     }
@@ -2950,10 +3096,7 @@ bool HttpServer::handle_post_anthropic_messages(
     if (!request_grammar(xopts, grammar_schema_str, err)) {
         return send_json_error(client_fd, 400, "invalid_request_error", err, keep_alive, true);
     }
-    if (!grammar_schema_str.empty()) {
-        grammar_requests_total_.fetch_add(1ULL, std::memory_order_relaxed);
-        sopts.req_flags |= S16_REQ_FLAG_GRAMMAR_ACTIVE;
-    }
+    set_generation_options(sopts, tier, !grammar_schema_str.empty());
 
     std::shared_ptr<PaceStreamHandle> stream;
     const s16_status_t sub_st = submit_to_driver(

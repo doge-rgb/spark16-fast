@@ -256,21 +256,23 @@ std::string ThinkLruCache::compute_tools_fallback_key(
     return "tc:" + Sha256::to_hex(sha.finalize());
 }
 
-void ThinkLruCache::put_locked(const std::string& key, const std::string& reasoning) {
+void ThinkLruCache::put_locked(const std::string& key, std::string_view reasoning) {
     if (key.empty() || max_entries_ == 0u) return;
     auto it = map_.find(key);
     if (it != map_.end()) {
-        it->second->second = reasoning;
         lru_list_.splice(lru_list_.begin(), lru_list_, it->second);
-        return;
+        if (it->second->second == reasoning) return;
+        it->second->second = reasoning;
+    } else {
+        if (lru_list_.size() >= max_entries_) {
+            const std::string& victim = lru_list_.back().first;
+            map_.erase(victim);
+            lru_list_.pop_back();
+        }
+        lru_list_.emplace_front(key, reasoning);
+        map_[lru_list_.front().first] = lru_list_.begin();
     }
-    if (lru_list_.size() >= max_entries_) {
-        const std::string& victim = lru_list_.back().first;
-        map_.erase(victim);
-        lru_list_.pop_back();
-    }
-    lru_list_.emplace_front(key, reasoning);
-    map_[lru_list_.front().first] = lru_list_.begin();
+    stores_.fetch_add(1u, std::memory_order_relaxed);
 }
 
 bool ThinkLruCache::get_locked(const std::string& key, std::string& out_reasoning) {
@@ -292,14 +294,9 @@ void ThinkLruCache::remember(
 
     const std::string k1 = compute_primary_key("assistant", content, tool_calls);
     const std::string k2 = compute_tools_fallback_key(tool_calls);
-    const std::string rc(reasoning_content);
-
     std::lock_guard<std::mutex> lk(mu_);
-    put_locked(k1, rc);
-    if (!k2.empty()) {
-        put_locked(k2, rc);
-    }
-    stores_.fetch_add(1u, std::memory_order_relaxed);
+    put_locked(k1, reasoning_content);
+    put_locked(k2, reasoning_content);
 }
 
 void ThinkLruCache::remember(const ChatMessage& assistant_msg) {
@@ -777,6 +774,7 @@ bool encode_xtml_prompt(
             });
             if (m.is_error) push_ordinary("Error: ");
             if (!emit_content(m)) return false;
+            if (mi + 1u == messages.size()) push_ordinary(opts.final_tool_notice);
             close_tag("message");
             end_of_msg();
         } else {

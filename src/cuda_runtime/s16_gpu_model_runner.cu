@@ -5285,6 +5285,15 @@ struct CollectiveSlice {
     size_t routed = 0u;       // after all padded SP hidden packets
 };
 
+// Graphs share kPinnedGraphLimit and tolerate the same runtime variation as UmaTripGuard.
+constexpr cuda_runtime::RuntimeGraphUmaFloor runtime_graph_uma_floor(uint64_t allocation_floor) noexcept {
+    constexpr uint64_t slack = 2ULL << 30;
+    return {allocation_floor > slack ? allocation_floor - slack : allocation_floor / 2ULL};
+}
+static_assert(runtime_graph_uma_floor(10ULL << 30).bytes == (8ULL << 30));
+static_assert(runtime_graph_uma_floor(2ULL << 30).bytes == (1ULL << 30));
+static_assert(runtime_graph_uma_floor(0u).bytes == 0u);
+
 struct CollectivePass {
     GpuRunnerHandle* r;
     uint64_t& inout_rdma_seq;
@@ -5300,6 +5309,7 @@ struct CollectivePass {
     ForwardCollective pending_step{};
     ForwardStage stage = ForwardStage::Embed;
     bool launch_ok = true;
+    bool graph_uma_limited = false;
     bool eager_doorbell = false;
     double attn_us = 0, ffn_us = 0, kda_us = 0, rdma_us_accum = 0;
     BoundaryProfile boundary{};
@@ -5862,7 +5872,7 @@ bool ForwardPass::enqueue_slice(SpRows mb, Phase phase, uint32_t layer, uint32_t
             body_fn();
             check_launch(cudaGetLastError());
             const bool captured = r->streams.end_segment_capture(
-                graph_bkt, sid, kPinnedGraphLimit - r->graph_bytes(), launch_ok, r->uma_floor);
+                graph_bkt, sid, kPinnedGraphLimit - r->graph_bytes(), launch_ok, runtime_graph_uma_floor(r->uma_floor));
             if (!launch_ok && segment_error != cudaErrorNotSupported) return;
             if (captured) {
                 launch_ok = r->streams.launch_captured_segment(graph_bkt, sid) == cudaSuccess;
@@ -7243,6 +7253,9 @@ bool ForwardPass::capture_whole_pass_graph(WholePassGraph& graph) {
 
 template <class Enqueue>
 bool CollectivePass::capture_graph(WholePassGraph& graph, Enqueue&& enqueue) {
+    const auto graph_floor = runtime_graph_uma_floor(r->uma_floor);
+    graph_uma_limited = !cuda_runtime::verify_uma_allocation_headroom(16ULL << 20, graph_floor);
+    if (graph_uma_limited) return false;
     if (cudaStreamBeginCapture(cstream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return false;
     recording = &graph;
     bool ok = enqueue();
@@ -7266,14 +7279,12 @@ bool CollectivePass::capture_graph(WholePassGraph& graph, Enqueue&& enqueue) {
     // Charge the actual rounded QMD and pushbuffer spans before instantiation.
     if (ok && status == cudaSuccess && captured) {
         const size_t bytes = direct::graph_pinned_bytes(captured);
-        // Reserve another 64 MiB above the production floor for optional graphs.
-        constexpr uint64_t graph_floor = S16_GB10_UMA_SAFE_FLOOR_BYTES + (64ULL << 20);
         // Segments are the fallback path. Drop them first under pressure.
         if (r->streams.segment_bytes() && r->graph_bytes() + bytes > kPinnedGraphLimit)
             r->streams.invalidate_all_graphs();
         ok = reserve_graph_bytes(bytes + r->streams.segment_bytes(), r->whole_graphs, r->dspark_whole_graphs,
                                  r->dspark_markov_graphs, r->dspark_markov_chain_graphs) &&
-             cuda_runtime::verify_uma_allocation_headroom(bytes, std::max(graph_floor, r->uma_floor));
+             cuda_runtime::verify_uma_allocation_headroom(bytes, graph_floor);
         if (ok) graph.pinned_bytes = bytes;
     }
 #else
@@ -7428,6 +7439,7 @@ const WholePassGraph* ForwardPass::cached_whole_pass_graph() {
     }
     return lookup_or_capture(cache, key, r->whole_graph_clock, [&](WholePassGraph& graph) {
         const bool ok = capture_whole_pass_graph(graph);
+        if (graph_uma_limited) return false;
         const cudaError_t err = ok ? cudaSuccess : cudaGetLastError();
         if (!ok || r->profile) {
             std::fprintf(stderr, "[whole_graph] rank=%u M=%u spans=%u vis=%u %s steps=%zu err=%d replica=%d pinned=%zu\n",
@@ -7823,6 +7835,7 @@ bool vt_run_dspark_draft_gpu(
     auto cached_graph = [&](auto& cache, auto key, auto&& enqueue) -> const WholePassGraph* {
         return lookup_or_capture(cache, key, r->whole_graph_clock, [&](WholePassGraph& graph) {
             if (pass.capture_graph(graph, enqueue)) return true;
+            if (pass.graph_uma_limited) return false;
             const cudaError_t err = cudaGetLastError();
             std::fprintf(stderr, "[dspark] rank=%u capture failed count=%u B=%u steps=%zu err=%d\n",
                          R, count, B, graph.steps.size(), static_cast<int>(err));

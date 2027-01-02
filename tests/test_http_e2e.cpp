@@ -978,6 +978,220 @@ struct ScopedEnv {
     }
 };
 
+void test_result_aware_loop_guard() {
+    ScopedEnv guard("S16_LOOP_GUARD");
+    s16_engine_s eng;
+    HttpServerConfig cfg{};
+    cfg.port = 0u;
+    cfg.smooth_sse_pacing = false;
+    HttpServer srv(make_mock_api_table(), &eng, cfg);
+    S16_CHECK(srv.start());
+    const auto port = srv.bound_port();
+    auto post = [&](std::string_view path, const JsonValue& body) {
+        const auto reply = http_request_raw(port, "POST", path, body.dump_compact());
+        S16_CHECK(reply.status_code == 200);
+        return json(reply.body);
+    };
+    auto counters = [&](uint64_t l1, uint64_t l2) {
+        const auto metrics = json(http_request_raw(port, "GET", "/metrics?format=json").body);
+        const auto prom = http_request_raw(port, "GET", "/metrics").body;
+        auto check = [&](const std::string& key, uint64_t expected) {
+            S16_CHECK(metrics.get_or_null(key).as_uint64(UINT64_MAX) == expected);
+            S16_CHECK(prom.find("s16_" + key + " " + std::to_string(expected) + "\n") != std::string::npos);
+        };
+        check("loop_guard_l1_total", l1);
+        check("loop_guard_l2_total", l2);
+    };
+    auto submitted = [&](float presence, float frequency, std::string_view choice = "auto") {
+        std::lock_guard<std::mutex> lk(eng.mu);
+        S16_CHECK(!eng.submitted_opts.empty() && eng.registered_grammars.size() == eng.submitted_opts.size());
+        const auto& opts = eng.submitted_opts.back();
+        S16_CHECK(opts.presence_penalty == presence && opts.frequency_penalty == frequency);
+        S16_CHECK(((opts.req_flags & S16_REQ_FLAG_PENALIZE_RECENT_TAIL) != 0u) == (presence > 0.f));
+        S16_CHECK(json(eng.registered_grammars.back()).get_or_null("s16_tool_choice").as_string() == choice);
+        return srv.tokenizer().decode(eng.submitted_prompts.back());
+    };
+    auto check_notice = [](std::string_view prompt, std::string_view last_result) {
+        const auto tail = prompt.rfind(last_result);
+        S16_CHECK(tail != std::string_view::npos);
+        const auto notice = prompt.find("\n[Loop guard:");
+        S16_CHECK(notice == tail + last_result.size() && notice == prompt.rfind("\n[Loop guard:"));
+    };
+    auto turn = [](JsonValue& body, std::string_view tool, JsonValue args, JsonValue output, bool failed = false) {
+        auto& history = *body.find_mut("messages");
+        const std::string id = "toolu_" + std::to_string(history.size());
+        auto call = JsonValue::make_object({{"type","tool_use"}, {"name",tool}, {"id",id}, {"input",args}});
+        auto result = JsonValue::make_object({{"type","tool_result"}, {"tool_use_id",id},
+                                              {"content",output}, {"is_error",failed}});
+        history.push_back(JsonValue::make_object({{"role","assistant"}, {"content",JsonValue::Array{call}}}));
+        history.push_back(JsonValue::make_object({{"role","user"}, {"content",JsonValue::Array{result}}}));
+    };
+
+    const auto base = json(R"({
+        "messages":[{"role":"user","content":"Fix the build"}],
+        "tools":[{"name":"Read","input_schema":{}},{"name":"Edit","input_schema":{}},
+                 {"name":"Bash","input_schema":{}}]
+    })");
+    const auto path = json(R"({"path":"Makefile"})");
+    for (const auto* action : {"Edit", "Bash"}) {
+        auto work = base;
+        turn(work, "Read", path, "build: test");
+        turn(work, action, std::string_view(action) == "Edit" ? path : json(R"({"command":"make clean"})"), "ok");
+        turn(work, "Read", path, "build: test");
+        post("/v1/messages", work);
+        S16_CHECK(submitted(0.f, 0.f).find("[Loop guard") == std::string::npos);
+    }
+    counters(0, 0);
+
+    auto failed = base;
+    const auto cmd = json(R"({"command":"make","timeout":10})");
+    turn(failed, "Bash", cmd, "missing target", true);
+    post("/v1/messages", failed);
+    const auto prefix = submitted(0.f, 0.f);
+    // A different call ID, key order and text-block representation describe the same failure.
+    turn(failed, "Bash", json(R"({"timeout":10,"command":"make"})"),
+         json(R"([{"type":"text","text":"missing target"}])"), true);
+    const auto count = post("/v1/messages/count_tokens", failed).get_or_null("input_tokens");
+    S16_CHECK(count == post("/v1/tokenize", failed).get_or_null("count"));
+    auto bypass = failed;
+    bypass.set("no_prefix_cache", true);
+    S16_CHECK(count == post("/v1/messages", bypass).get_or_null("usage").get_or_null("input_tokens"));
+    S16_CHECK(submitted(0.f, 0.f).find("[Loop guard") == std::string::npos);
+    counters(0, 0);
+
+    const auto retry = post("/v1/messages", failed);
+    S16_CHECK(retry.get_or_null("usage").get_or_null("cache_read_input_tokens").as_uint64() > 0u);
+    const auto first = submitted(0.45f, 0.35f);
+    S16_CHECK(first.starts_with(prefix));
+    check_notice(first, "missing target");
+    S16_CHECK(first.find("[Loop guard: identical tool call/result") != std::string::npos);
+    counters(1, 0);
+
+    // The double ignores grammar constraints and tries another tool call anyway.
+    turn(failed, "Bash", cmd, "missing target", true);
+    eng.enqueue_xtml_reply("pivot", "The target is missing.", "Bash", "command", "make");
+    const auto pivot = post("/v1/messages", failed);
+    const auto second = submitted(0.60f, 0.45f, "none");
+    S16_CHECK(second.find("tool_choice=none") != std::string::npos);
+    check_notice(second, "missing target");
+    S16_CHECK(pivot.get_or_null("stop_reason").as_string() == "end_turn");
+    for (const auto& block : pivot.get_or_null("content").as_array()) {
+        S16_CHECK(block.get_or_null("type").as_string() != "tool_use");
+    }
+    counters(1, 1);
+
+    auto resume = failed;
+    resume.find_mut("messages")->push_back(json(R"({"role":"user","content":"Try again now"})"));
+    turn(resume, "Bash", cmd, "missing target", true);
+    post("/v1/messages", resume);
+    S16_CHECK(submitted(0.f, 0.f).find("[Loop guard") == std::string::npos);
+    counters(1, 1);
+
+    // Distinct calls and results leave repeated status prose as the only signal.
+    auto chat = json(R"({
+        "tools":[{"type":"function","function":{"name":"Read","parameters":{}}}],
+        "messages":[
+            {"role":"user","content":"check files"},
+            {"role":"assistant","content":"I am reviewing the build scripts to find the missing target.",
+             "tool_calls":[{"id":"a","function":{"name":"Read","arguments":{"path":"a"}}}]},
+            {"role":"tool","tool_call_id":"a","content":"foo"},
+            {"role":"assistant","content":"  I am reviewing the build scripts to find the missing target.\n",
+             "tool_calls":[{"id":"b","function":{"name":"Read","arguments":{"path":"b"}}}]},
+            {"role":"tool","tool_call_id":"b","content":"bar"}
+        ]
+    })");
+    post("/v1/chat/completions", chat);
+    check_notice(submitted(0.45f, 0.35f), "bar");
+    chat.find_mut("messages")->push_back(json(R"({"role":"assistant",
+        "content":"I am reviewing the build scripts to find the missing target."})"));
+    post("/v1/chat/completions", chat);
+    S16_CHECK(submitted(0.60f, 0.45f, "none").find("[Loop guard") == std::string::npos);
+    counters(2, 2);
+
+    // Responses must not persist a temporary notice as part of a previous tool result.
+    auto responses = json(R"({
+        "tools":[{"type":"function","name":"Bash","parameters":{}}],
+        "input":[{"role":"user","content":"test"},
+            {"type":"function_call","call_id":"a","name":"Bash","arguments":{"command":"test"}},
+            {"type":"function_call_output","call_id":"a","output":"oops","is_error":true},
+            {"type":"function_call","call_id":"b","name":"Bash","arguments":{"command":"test"}},
+            {"type":"function_call_output","call_id":"b","output":"oops","is_error":true}]
+    })");
+    eng.enqueue_xtml_reply("retry", "", "Bash", "command", "test");
+    const auto next = post("/v1/responses", responses);
+    check_notice(submitted(0.45f, 0.35f), "oops");
+    const auto& output = next.get_or_null("output").as_array();
+    S16_CHECK(!output.empty() && output.back().get_or_null("type").as_string() == "function_call");
+    responses.set("previous_response_id", next.get_or_null("id"));
+    responses.set("input", JsonValue::Array{JsonValue::make_object({
+        {"type","function_call_output"}, {"call_id",output.back().get_or_null("call_id")},
+        {"output","oops"}, {"is_error",true}})});
+    post("/v1/responses", responses);
+    check_notice(submitted(0.60f, 0.45f, "none"), "oops");
+    counters(3, 3);
+
+    // A failed edit leaves the earlier observation relevant.
+    auto unchanged = base;
+    turn(unchanged, "Read", path, "build: test");
+    turn(unchanged, "Edit", path, "permission denied", true);
+    turn(unchanged, "Read", path, "build: test");
+    post("/v1/messages", unchanged);
+    check_notice(submitted(0.45f, 0.35f), "build: test");
+
+    // A changed error bit or output delays escalation until the call-only thresholds.
+    auto changing = base;
+    turn(changing, "Read", path, "busy", true);
+    turn(changing, "Read", path, "busy");
+    post("/v1/messages", changing);
+    submitted(0.f, 0.f);
+    turn(changing, "Read", path, "ready");
+    post("/v1/messages", changing);
+    submitted(0.45f, 0.35f);
+    turn(changing, "Read", path, "done");
+    changing.set("tool_choice", json(R"({"type":"any"})"));
+    changing.set("presence_penalty", 0.8);
+    eng.enqueue_xtml_reply("next", "", "Read", "path", "other");
+    post("/v1/messages", changing);
+    submitted(0.80f, 0.45f, "required");
+    counters(5, 4);
+
+    // Parallel results may arrive in a different order. Match each by ID
+    // before comparing outputs, and ignore an incomplete or mismatched run.
+    auto parallel = base;
+    parallel.set("messages", json(R"([
+        {"role":"user","content":"Check both files"},
+        {"role":"assistant","tool_calls":[{"id":"p1","name":"Read","arguments":{"path":"a"}},
+                                          {"id":"p2","name":"Read","arguments":{"path":"b"}}]},
+        {"role":"tool","tool_call_id":"p2","content":"second"},
+        {"role":"tool","tool_call_id":"p1","content":"first"},
+        {"role":"assistant","tool_calls":[{"id":"p3","name":"Read","arguments":{"path":"a"}},
+                                          {"id":"p4","name":"Read","arguments":{"path":"b"}}]},
+        {"role":"tool","tool_call_id":"p3","content":"first"},
+        {"role":"tool","tool_call_id":"p4","content":"second"}
+    ])"));
+    post("/v1/chat/completions", parallel);
+    check_notice(submitted(0.45f, 0.35f), "second");
+    parallel.find_mut("messages")->mutable_array().back().set("tool_call_id", "other");
+    post("/v1/chat/completions", parallel);
+    submitted(0.f, 0.f);
+    counters(6, 4);
+    srv.stop();
+
+    for (bool disable_cache : {false, true}) {
+        ScopedEnv mode("S16_LOOP_GUARD", disable_cache ? "1" : "0");
+        cfg.disable_prefix_cache = disable_cache;
+        s16_engine_s isolated;
+        HttpServer disabled(make_mock_api_table(), &isolated, cfg);
+        S16_CHECK(disabled.start());
+        const auto reply = http_request_raw(disabled.bound_port(), "POST", "/v1/messages", failed.dump_compact());
+        S16_CHECK(reply.status_code == 200);
+        disabled.stop();
+        S16_CHECK(isolated.submitted_opts.size() == 1u);
+        S16_CHECK(!(isolated.submitted_opts.back().req_flags & S16_REQ_FLAG_PENALIZE_RECENT_TAIL));
+        S16_CHECK(isolated.tok.decode(isolated.submitted_prompts.back()).find("[Loop guard") == std::string::npos);
+    }
+}
+
 void test_cleared_tool_result_prefix_reuse() {
     ScopedEnv policy("S16_SYSTEM_MESSAGE_POLICY"), alias("S16_SYSTEM_MESSAGES");
     const std::string output = "  diagnostic\n" + std::string(16384u, 'x') + "\n";
@@ -2734,6 +2948,7 @@ int main() {
     S16_RUN_TEST(test_prefill_debounce_deadlines);
     S16_RUN_TEST(test_prefill_wait_and_parser_accounting);
     S16_RUN_TEST(test_agent_tool_policy_streams_and_history);
+    S16_RUN_TEST(test_result_aware_loop_guard);
     S16_RUN_TEST(test_system_message_policy);
     S16_RUN_TEST(test_cleared_tool_result_prefix_reuse);
     S16_RUN_TEST(test_cleared_tool_result_headroom);

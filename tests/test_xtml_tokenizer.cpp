@@ -226,6 +226,43 @@ void test_tiktoken_bpe_and_anti_injection_provenance() {
  * 4. Exact Kimi K3.1 Pro XTML Wire Encoder & LRU Cache Tests
  * ============================================================================ */
 
+void test_think_lru_stores_and_recency() {
+    ThinkLruCache cache(3u);
+    ChatMessage assistant;
+    assistant.role = "assistant";
+    assistant.tool_calls.push_back({"a", "Read", R"({"path":"file"})", {}, 1});
+    assistant.reasoning_content = "Check the file";
+    cache.remember(assistant);
+    S16_CHECK(cache.size() == 2u && cache.stores() == 2u);
+    cache.remember("older", {}, "evict me");
+    for (unsigned i = 0; i < 200u; ++i) cache.remember(assistant);
+    S16_CHECK(cache.stores() == 3u);
+    cache.remember("newer", {}, "retain me");
+    ChatMessage old;
+    old.role = "assistant";
+    old.content = "older";
+    std::string restored;
+    S16_CHECK(!cache.lookup(old, restored));
+    S16_CHECK(cache.lookup(assistant, restored) && restored == assistant.reasoning_content);
+    assistant.reasoning_content = "Check again";
+    cache.remember(assistant);
+    S16_CHECK(cache.stores() == 6u && cache.lookup(assistant, restored) && restored == "Check again");
+    assistant.tool_calls[0].id = "b";
+    cache.remember(assistant); // Only the ID-based key changes.
+    S16_CHECK(cache.stores() == 7u);
+    ThinkLruCache disabled(0u);
+    disabled.remember(assistant);
+    S16_CHECK(disabled.stores() == 0u && disabled.size() == 0u);
+
+    ThinkLruCache full;
+    for (unsigned i = 0u; i < 8192u; ++i) {
+        assistant.tool_calls[0].id = std::to_string(i);
+        assistant.content = "Read file " + std::to_string(i);
+        full.remember(assistant);
+    }
+    S16_CHECK(full.size() == 16384u);
+}
+
 void test_xtml_wire_encoder_and_think_lru() {
     /* Attribute escaping & single-pass unescaping (no `&amp;quot;` double-unescape bug!) */
     S16_CHECK(escape_xtml_attr("a&b\"c") == "a&amp;b&quot;c");
@@ -1036,6 +1073,7 @@ int main() {
     S16_RUN_TEST(test_sha256_and_base64);
     S16_RUN_TEST(test_rfc8259_json_and_sorted_serializer);
     S16_RUN_TEST(test_tiktoken_bpe_and_anti_injection_provenance);
+    S16_RUN_TEST(test_think_lru_stores_and_recency);
     S16_RUN_TEST(test_xtml_wire_encoder_and_think_lru);
     S16_RUN_TEST(test_tool_result_lru);
     S16_RUN_TEST(test_tool_result_lru_concurrent_tenants);

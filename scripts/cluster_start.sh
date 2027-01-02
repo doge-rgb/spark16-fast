@@ -95,6 +95,7 @@ Rank 0 only:
   S16_DECODE_BUDGET_8 (8–256, default 40), S16_DECODE_BUDGET_16 (16–256, default 64)
   S16_DECODE_BUDGET_32 (32–256, default 128), S16_DECODE_SLOT_CAP (auto or 1–24, default auto)
   S16_SSE_PING_SECONDS (0–300, default 10, 0 disables)
+  S16_LOOP_GUARD (0 or 1, default 1), S16_ALLOW_EMPTY_THINK (0 or 1, default 0)
   S16_TOOL_RESULT_LRU_MB (0–64 MiB, default 64, 0 disables)
   S16_PRESERVE_CLEARED_TOOL_RESULTS or CIS_PRESERVE_CLEARED_TOOL_RESULTS
     (0, false, no or off disables tool result caching)
@@ -183,6 +184,8 @@ forward_rank0_range S16_DECODE_SLOT_CAP auto 1 24
 forward_rank0_range S16_PER_SLOT_LEXICAL_BYPASS 1 0 1
 forward_rank0_range S16_PREFILL_FAIR_SCHED 1 0 1
 forward_rank0_range S16_SSE_PING_SECONDS 10 0 300
+forward_rank0_range S16_LOOP_GUARD 1 0 1
+forward_rank0_range S16_ALLOW_EMPTY_THINK 0 0 1
 forward_rank0_range S16_TOOL_RESULT_LRU_MB 64 0 64
 for name in S16_PRESERVE_CLEARED_TOOL_RESULTS CIS_PRESERVE_CLEARED_TOOL_RESULTS; do
     case "${!name-}" in

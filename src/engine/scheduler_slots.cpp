@@ -44,6 +44,7 @@ SchedulerConfig SchedulerConfig::from_env() noexcept {
     cfg.exact_rows = enabled("S16_DECODE_EXACT_ROWS", cfg.exact_rows);
     cfg.per_slot_lexical_bypass = enabled("S16_PER_SLOT_LEXICAL_BYPASS", cfg.per_slot_lexical_bypass);
     cfg.fair_prefill = enabled("S16_PREFILL_FAIR_SCHED", cfg.fair_prefill);
+    cfg.allow_empty_think = enabled("S16_ALLOW_EMPTY_THINK", cfg.allow_empty_think);
     cfg.profile = enabled("S16_PROFILE", cfg.profile);
     return cfg;
 }
@@ -423,7 +424,8 @@ void prepare_penalized_filtered_tree_logits(
     WireTreeCmd& out_verify_cmd,
     const S16ModelConfig* grammar_cfg,
     const EngineVocabTable* grammar_vocab,
-    const EngineDeferredGrammarState* base_grammar_state)
+    const EngineDeferredGrammarState* base_grammar_state,
+    int32_t suppress_root_token)
 {
     const bool is_greedy =
         !std::isfinite(temperature) || (temperature <= 0.0f) || (top_k == 1);
@@ -563,6 +565,17 @@ void prepare_penalized_filtered_tree_logits(
             for (uint32_t j = 1u; j < n; ++j) {
                 const auto v = static_cast<uint32_t>(tree_cmd.nodes[path[j]].token_id);
                 if (v < vocab_size) --counts[v];
+            }
+        }
+
+        // Apply the first-token guard after grammar filtering, before even
+        // greedy selection or nucleus truncation. Keep a sole legal token.
+        if (u == 0u && static_cast<uint32_t>(suppress_root_token) < vocab_size) {
+            for (uint32_t v = 0u; v < vocab_size; ++v) {
+                if (v != static_cast<uint32_t>(suppress_root_token) && std::isfinite(row[v])) {
+                    row[suppress_root_token] = neg_inf;
+                    break;
+                }
             }
         }
 
@@ -766,12 +779,22 @@ s16_status_t scheduler_submit_request(
                                        : opts->verify_mode);
     sl.max_spec_tree_nodes= opts->max_spec_tree_nodes;
     sl.generated_tok_counts.assign(eng->model_cfg.vocab_size, 0u);
+    if (sl.req_flags & S16_REQ_FLAG_PENALIZE_RECENT_TAIL) {
+        // BOS starts the entire special-token range, including both EOS
+        // variants, XTML delimiters and media markers on all model sizes.
+        const uint32_t start = num_tokens - std::min(num_tokens, 512u);
+        for (uint32_t i = start; i < num_tokens; ++i) {
+            const int32_t tok = token_ids[i];
+            if (tok < eng->model_cfg.bos_token_id) sl.generated_tok_counts[tok] = 1u;
+        }
+    }
     sl.num_stop_tokens    = std::min<uint8_t>(opts->num_stop_tokens, 4u);
     for (uint8_t i = 0u; i < sl.num_stop_tokens; ++i) {
         sl.stop_token_ids[i] = opts->stop_token_ids[i];
     }
 
     sl.in_think_channel = ((opts->req_flags & S16_REQ_FLAG_THINKING_ON) != 0u);
+    sl.thinking_effort  = opts->thinking_effort;
     sl.has_grammar      = ((opts->req_flags & S16_REQ_FLAG_GRAMMAR_ACTIVE) != 0u);
     sl.grammar_armed    = sl.has_grammar && !sl.in_think_channel;
     if (sl.has_grammar) {
@@ -935,6 +958,10 @@ s16_status_t scheduler_driver_step(
         const uint32_t rem = eng->slots[first].prompt_len - eng->slots[first].prefill_cursor;
         const bool sample = rem <= max_slice;
         const bool gpu = gpu_engine::lookup_engine_gpu_runner(eng) != nullptr;
+        const auto forbid_empty_think_first_tok = [&config](const RequestSlotState& sl) {
+            return !config.allow_empty_think && sl.in_think_channel && sl.generated_tokens == 0u &&
+                   sl.thinking_effort >= 2u && sl.max_new_tokens > 2u;
+        };
         bool sharded = sample && gpu && !eng->record_probes;
         std::vector<WirePrefillSlice> slices;
         uint32_t rows = 0u;
@@ -953,7 +980,8 @@ s16_status_t scheduler_driver_step(
             }
             slices.push_back(plan_prefill_slice(sl, count, eng->model_cfg, eng->vocab_table));
             rows += count;
-            sharded &= !sl.has_grammar && !(sl.req_flags & S16_REQ_FLAG_RETURN_LOGPROBS) &&
+            sharded &= !forbid_empty_think_first_tok(sl) &&
+                       !sl.has_grammar && !(sl.req_flags & S16_REQ_FLAG_RETURN_LOGPROBS) &&
                        sl.presence_penalty == 0.0f && sl.frequency_penalty == 0.0f &&
                        sl.verify_mode <= static_cast<uint8_t>(SpecVerifyMode::kSharedGumbel);
             if (!sample || rem > 512u || rows == max_slice) break;
@@ -997,8 +1025,9 @@ s16_status_t scheduler_driver_step(
             float* last_logits = sharded ? nullptr : eng->last_fwd.full_logits_f32.data() + logit_row * V;
             int32_t first_tok = fwd.certified_argmax_ids[logit_row];
             if (sharded && sl.temperature > 0.0f && sl.top_k != 1) ++sl.step_counter;
+            const bool guard_think = forbid_empty_think_first_tok(sl);
             const bool need_logit_transform =
-                (sl.temperature > 0.0f && sl.top_k != 1) ||
+                guard_think || (sl.temperature > 0.0f && sl.top_k != 1) ||
                 sl.has_grammar ||
                 sl.presence_penalty != 0.0f ||
                 sl.frequency_penalty != 0.0f;
@@ -1044,7 +1073,8 @@ s16_status_t scheduler_driver_step(
                     verify_cmd,
                     &eng->model_cfg,
                     &eng->vocab_table,
-                    pda_gstate);
+                    pda_gstate,
+                    guard_think ? eng->model_cfg.xtml_close_token_id : -1);
 
                 const auto vo = cpu_ref::verify_speculative_tree_ref(verify_cmd, filtered.data(), V);
                 first_tok = vo.bonus_token_id;

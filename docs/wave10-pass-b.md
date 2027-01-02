@@ -15,6 +15,8 @@ Pass B builds on [Pass A](wave10-pass-a.md) at `d268681`. The settings below ref
 | `S16_PREFILL_FAIR_SCHED` | `1` | Rotate ties, prefer tails within one configured chunk and prioritize the oldest waiter after two missed batches. Set `0` to restore slot order. |
 | `S16_SYSTEM_MESSAGE_POLICY` | `chronological` | Merge only leading ordinary system messages. Updates interrupting a tool exchange follow its contiguous results. Set `fold` to move all ordinary system messages to the start. |
 | `S16_SSE_PING_SECONDS` | `10` | 0–300 seconds of idle time between heartbeats. Zero disables them. |
+| `S16_LOOP_GUARD` | `1` | Detect repeated tool calls, results and status text. Set `0` to disable. |
+| `S16_ALLOW_EMPTY_THINK` | `0` | Set `1` to allow the first generated token to close the thinking channel at any effort level. |
 | `S16_TOOL_RESULT_LRU_MB` | `64` | Set the memory budget for restoring cleared tool results to 0–64 MiB. Zero disables restoration and storage. |
 | `S16_ADMIN_KEY` | unset | Overrides the API key for request inspection and cancellation. The launcher sends credentials to Rank 0 over SSH standard input. |
 
