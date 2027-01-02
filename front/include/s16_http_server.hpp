@@ -68,6 +68,9 @@ bool is_loopback_bind_host(std::string_view host) noexcept;
  * ============================================================================ */
 
 struct HttpServerConfig {
+    static uint32_t ping_seconds_from_env() noexcept;
+    static std::string admin_key_from_env();
+    static constexpr uint32_t worker_headroom = 8u;
     std::string host                    = "127.0.0.1";
     uint16_t    port                    = 8199u; /* 0 = ephemeral OS-assigned port */
     bool        allow_remote_bind       = false; /* Required for 0.0.0.0 / non-loopback */
@@ -78,6 +81,9 @@ struct HttpServerConfig {
     bool        disable_prefix_cache    = false; /* Multi-tenant --no-prefix-cache guard */
     size_t      think_lru_capacity      = 8192u;
     size_t      response_store_capacity = 4096u;
+    uint32_t    sse_ping_seconds        = ping_seconds_from_env();
+    std::string admin_key               = admin_key_from_env();
+    uint32_t    request_read_timeout_ms = 60000u; /* Total for headers and body */
 };
 
 struct HttpRequest {
@@ -139,6 +145,8 @@ private:
 
     struct DriverSubmission {
         std::chrono::steady_clock::time_point ready_at{};
+        int                          client_fd = -1;
+        std::shared_ptr<PaceStreamHandle> stream;
         uint64_t                     request_id = 0ULL;
         std::vector<int32_t>         token_ids{};
         std::vector<PreparedImage>   prepared_images{};
@@ -173,6 +181,8 @@ private:
     bool handle_get_health(int client_fd, bool keep_alive);
     bool handle_get_models(int client_fd, bool keep_alive);
     bool handle_get_metrics(int client_fd, const HttpRequest& req, bool keep_alive);
+    bool handle_get_requests(int client_fd, bool keep_alive);
+    bool handle_post_cancel(int client_fd, const HttpRequest& req, bool keep_alive);
     bool handle_post_chat_completions(int client_fd, const HttpRequest& req, bool& keep_alive, ParsingConnection& parsing);
     bool handle_post_responses(int client_fd, const HttpRequest& req, bool& keep_alive, ParsingConnection& parsing);
     bool handle_get_or_delete_response(int client_fd, const HttpRequest& req, bool keep_alive);
@@ -182,6 +192,8 @@ private:
     /* Submits encoded prompt to Engine Driver Thread and registers PaceHub stream */
     s16_status_t submit_to_driver(
         ParsingConnection& preparing,
+        int client_fd,
+        const std::string& endpoint,
         uint64_t req_id,
         XtmlEncodedPrompt&& encoded,
         const s16_submit_opts_t& opts,
@@ -200,6 +212,7 @@ private:
     s16_engine_info_t   engine_info_{};
     TiktokenTokenizer   tokenizer_{};
     bool tokenizer_load_failed_ = false;
+    bool chronological_system_messages_ = false;
     ThinkLruCache       think_cache_;
     ResponseStore       response_store_;
     PaceHub             pace_hub_{};
@@ -230,6 +243,7 @@ private:
     std::deque<int>                                conn_queue_;
     std::thread                                    accept_thread_;
     std::vector<std::thread>                       worker_threads_;
+    std::atomic<uint32_t>                          generation_workers_{0u};
 
     /* Atomic telemetry counters */
     std::atomic<uint64_t> next_request_id_{1ULL};

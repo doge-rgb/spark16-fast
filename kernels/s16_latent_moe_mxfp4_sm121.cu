@@ -1703,12 +1703,12 @@ template <uint32_t Splits>
 struct MoeWideSmem {
     union {
         uint4 act[2][64][8 * Splits];
-        float epi[2][64][32];
+        float epi[2 * Splits][64][32];
     };
     uint32_t scales[2][64][Splits];
-    uint32_t next;
 };
 static_assert(sizeof(MoeWideSmem<2u>) <= 49152u);
+static_assert(sizeof(MoeWideSmem<2u>) == kMoeWideW13SmemBytes);
 
 template <uint32_t Splits>
 __device__ __forceinline__ uint4 moe_wide_fragment(
@@ -1718,12 +1718,11 @@ __device__ __forceinline__ uint4 moe_wide_fragment(
     return mma_ldmatrix_x4(&smem.act[stage][row + (lane & 15u)][vec]);
 }
 
-template <bool Gate, bool K384>
-__global__
-#ifdef __CUDACC__
-__launch_bounds__(256u)
-#endif
-void s16_moe_lpt_wide_kernel(
+// Panels, K32 steps and m16 rows have statically unrolled register
+// indices. W2 and the original W13 instantiate a single panel.
+template <bool Gate, bool K384, bool Prefetch, uint32_t Panels>
+__device__ __forceinline__ void moe_lpt_wide(
+    MoeWideSmem<K384 ? 1u : 2u>& sm,
     const fp8_e4m3_t* __restrict__ input, const ue8m0_t* __restrict__ scales,
     const int32_t* __restrict__ offsets, const int32_t* __restrict__ rows,
     const int32_t* __restrict__ slots, const float* __restrict__ weights,
@@ -1739,8 +1738,9 @@ void s16_moe_lpt_wide_kernel(
     constexpr uint32_t stage_blocks = 4u * splits;
     constexpr uint32_t vecs = stage_blocks * 2u;
     constexpr uint32_t load_rows = 256u / vecs;
-    __shared__ MoeWideSmem<splits> sm;
-    constexpr uint32_t tile_n = Gate ? 32u : (K384 ? 128u : 64u);
+    static_assert(Panels == 1u || (Gate && Panels == 2u));
+    constexpr bool lookahead = K384 || Prefetch;
+    constexpr uint32_t tile_n = Gate ? Panels * 32u : (K384 ? 128u : 64u);
     const uint32_t num_wide = mixed ? moe_wide_prefix(wide_count, offsets, experts, *active) : *active;
     const uint32_t tid = threadIdx.x, warp = tid / 32u, lane = tid & 31u;
     const uint32_t g = lane >> 2u, t = lane & 3u;
@@ -1751,7 +1751,12 @@ void s16_moe_lpt_wide_kernel(
     const size_t sf_stride = sm121::dev_sfatom_size_bytes(cols, blocks);
     const uint64_t policy = sm121::l2_policy_evict_first();
 
-    for (uint32_t task = blockIdx.x; task < total; task = counter ? sm.next : task + gridDim.x) {
+    // Split-K releases both scale stages at its epilogue barrier. K384
+    // consumes stages 0,1,0, releasing stage 1 at the last stage barrier.
+    // Every warp reads the ticket before the next stage_a barrier.
+    static_assert(!K384 || 12u == 3u * stage_blocks);
+    uint32_t& next_ticket = sm.scales[1][0][0];
+    for (uint32_t task = blockIdx.x; task < total; task = counter ? next_ticket : task + gridDim.x) {
         const uint32_t e = experts[task / tiles], n = (task % tiles) * tile_n;
         const uint32_t col = n + 8u * wn + g;
         const size_t first_w = (static_cast<size_t>(e) * cols + col) * blocks;
@@ -1768,7 +1773,7 @@ void s16_moe_lpt_wide_kernel(
             }
             const uint32_t pos = first + min(count - 1u, tid);
             const uint32_t row_sc = Gate ? rows[pos] : pos;
-            float4 x[4]{}, y[4]{};
+            float4 x[Panels * 4u]{}, y[Panels * 4u]{};
             const auto stage_a = [&](uint32_t stage, uint32_t b) {
                 #pragma unroll
                 for (uint32_t i = 0u; i < 64u / load_rows; ++i) {
@@ -1805,24 +1810,34 @@ void s16_moe_lpt_wide_kernel(
             __syncthreads();
             stage_a(0u, 0u);
             const uint32_t delta = Gate ? N : tile_n / 2u;
-            // K=384 alternates stage 0, 1, 0 for b = 0, 4, 8. Keep one
-            // pair of raw weight vectors in flight alongside the next A.
-            uint4 next_x{}, next_y{};
-            if constexpr (K384) {
-                next_x = sm121::ld_global_u4_pol(w + t, policy);
-                next_y = sm121::ld_global_u4_pol(w + delta * blocks + t, policy);
-            }
+            // The two splits own alternating K128 stripes. Lookahead
+            // advances by the full stage, retaining the split offset.
+            uint4 next_x[Panels]{}, next_y[Panels]{};
+            const auto fetch_b = [&](uint32_t b) {
+                #pragma unroll
+                for (uint32_t p = 0u; p < Panels; ++p) {
+                    const auto* ptr = w + 32u * p * blocks + b + 4u * split + t;
+                    next_x[p] = sm121::ld_global_u4_pol(ptr, policy);
+                    next_y[p] = sm121::ld_global_u4_pol(ptr + delta * blocks, policy);
+                }
+            };
+            if constexpr (lookahead) fetch_b(0u);
             for (uint32_t b = 0u; b < blocks; b += stage_blocks) {
                 const uint32_t stage = (b / stage_blocks) & 1u;
                 const uint32_t kb = b + 4u * split;
-                const uint4 wx = K384 ? next_x : sm121::ld_global_u4_pol(w + kb + t, policy);
-                const uint4 wy = K384 ? next_y : sm121::ld_global_u4_pol(w + delta * blocks + kb + t, policy);
-                const uint32_t sx = *reinterpret_cast<const uint32_t*>(
-                    s + SfAtom32x4::swizzled_offset(col, kb, blocks));
-                const uint32_t sy = *reinterpret_cast<const uint32_t*>(
-                    s + SfAtom32x4::swizzled_offset(col + delta, kb, blocks));
-                const uint4 bx = moe_mxfp4_transpose_b(wx, t);
-                const uint4 by = moe_mxfp4_transpose_b(wy, t);
+                if constexpr (!lookahead) fetch_b(b);
+                uint4 bx[Panels], by[Panels];
+                uint32_t sx[Panels], sy[Panels];
+                #pragma unroll
+                for (uint32_t p = 0u; p < Panels; ++p) {
+                    const uint32_t c = col + 32u * p;
+                    sx[p] = *reinterpret_cast<const uint32_t*>(
+                        s + SfAtom32x4::swizzled_offset(c, kb, blocks));
+                    sy[p] = *reinterpret_cast<const uint32_t*>(
+                        s + SfAtom32x4::swizzled_offset(c + delta, kb, blocks));
+                    bx[p] = moe_mxfp4_transpose_b(next_x[p], t);
+                    by[p] = moe_mxfp4_transpose_b(next_y[p], t);
+                }
 #ifdef __CUDA_ARCH__
                 asm volatile("cp.async.wait_group 0;" ::: "memory");
 #endif
@@ -1831,25 +1846,31 @@ void s16_moe_lpt_wide_kernel(
                 __syncthreads();
                 if (b + stage_blocks < blocks) {
                     stage_a(stage ^ 1u, b + stage_blocks);
-                    if constexpr (K384) {
-                        next_x = sm121::ld_global_u4_pol(w + b + stage_blocks + t, policy);
-                        next_y = sm121::ld_global_u4_pol(w + delta * blocks + b + stage_blocks + t, policy);
-                    }
+                    if constexpr (lookahead) fetch_b(b + stage_blocks);
                 }
                 #pragma unroll
                 for (uint32_t j = 0u; j < 4u; ++j) {
-                    uint32_t x0, x1, y0, y1;
-                    sm121::expand_8fp4_to_mxf8f6f4_b(moe_mxfp4_step(bx, j), x0, x1);
-                    sm121::expand_8fp4_to_mxf8f6f4_b(moe_mxfp4_step(by, j), y0, y1);
+                    uint4 expanded[Panels];
+                    #pragma unroll
+                    for (uint32_t p = 0u; p < Panels; ++p) {
+                        sm121::expand_8fp4_to_mxf8f6f4_b(
+                            moe_mxfp4_step(bx[p], j), expanded[p].x, expanded[p].y);
+                        sm121::expand_8fp4_to_mxf8f6f4_b(
+                            moe_mxfp4_step(by[p], j), expanded[p].z, expanded[p].w);
+                    }
                     #pragma unroll
                     for (uint32_t i = 0u; i < 4u; ++i) {
                         if (i * 16u >= count) continue;
                         const auto a = moe_wide_fragment(sm, stage, 16u * i, 4u * split + j, lane);
                         const uint32_t sa = sm.scales[stage][16u * i + g + 8u * (t & 1u)][split] >> (j * 8u);
-                        sm121::mma_m16n8k32_mxf8f4(x[i].x, x[i].y, x[i].z, x[i].w,
-                            a.x, a.y, a.z, a.w, x0, x1, sa, sx >> (j * 8u));
-                        sm121::mma_m16n8k32_mxf8f4(y[i].x, y[i].y, y[i].z, y[i].w,
-                            a.x, a.y, a.z, a.w, y0, y1, sa, sy >> (j * 8u));
+                        #pragma unroll
+                        for (uint32_t p = 0u; p < Panels; ++p) {
+                            const uint32_t r = p * 4u + i;
+                            sm121::mma_m16n8k32_mxf8f4(x[r].x, x[r].y, x[r].z, x[r].w,
+                                a.x, a.y, a.z, a.w, expanded[p].x, expanded[p].y, sa, sx[p] >> (j * 8u));
+                            sm121::mma_m16n8k32_mxf8f4(y[r].x, y[r].y, y[r].z, y[r].w,
+                                a.x, a.y, a.z, a.w, expanded[p].z, expanded[p].w, sa, sy[p] >> (j * 8u));
+                        }
                     }
                 }
             }
@@ -1876,30 +1897,32 @@ void s16_moe_lpt_wide_kernel(
             const uint32_t c = (wn ^ (g & 3u)) * 8u + 2u * t;
             if (split) {
                 #pragma unroll
-                for (uint32_t i = 0u; i < 4u; ++i) {
-                    if (i * 16u >= count) continue;
-                    const uint32_t r = 16u * i + g;
-                    *reinterpret_cast<float2*>(&sm.epi[0][r][c]) = make_float2(x[i].x, x[i].y);
-                    *reinterpret_cast<float2*>(&sm.epi[0][r + 8u][c]) = make_float2(x[i].z, x[i].w);
-                    *reinterpret_cast<float2*>(&sm.epi[1][r][c]) = make_float2(y[i].x, y[i].y);
-                    *reinterpret_cast<float2*>(&sm.epi[1][r + 8u][c]) = make_float2(y[i].z, y[i].w);
+                for (uint32_t i = 0u; i < 4u * Panels; ++i) {
+                    const uint32_t row = (i & 3u) * 16u, panel = (i >> 2u) * 2u;
+                    if (row >= count) continue;
+                    const uint32_t r = row + g;
+                    *reinterpret_cast<float2*>(&sm.epi[panel][r][c]) = make_float2(x[i].x, x[i].y);
+                    *reinterpret_cast<float2*>(&sm.epi[panel][r + 8u][c]) = make_float2(x[i].z, x[i].w);
+                    *reinterpret_cast<float2*>(&sm.epi[panel + 1u][r][c]) = make_float2(y[i].x, y[i].y);
+                    *reinterpret_cast<float2*>(&sm.epi[panel + 1u][r + 8u][c]) = make_float2(y[i].z, y[i].w);
                 }
             }
             __syncthreads();
             if (!split) {
                 #pragma unroll
-                for (uint32_t i = 0u; i < 4u; ++i) {
-                    if (i * 16u >= count) continue;
+                for (uint32_t i = 0u; i < 4u * Panels; ++i) {
+                    const uint32_t row = (i & 3u) * 16u, panel = (i >> 2u) * 2u;
+                    if (row >= count) continue;
                     #pragma unroll
                     for (uint32_t j = 0u; j < 2u; ++j) {
-                        const uint32_t r = 16u * i + 8u * j + g;
-                        const float lo = (j ? x[i].z : x[i].x) + sm.epi[0][r][c];
-                        const float hi = (j ? x[i].w : x[i].y) + sm.epi[0][r][c + 1u];
-                        const float lo2 = (j ? y[i].z : y[i].x) + sm.epi[1][r][c];
-                        const float hi2 = (j ? y[i].w : y[i].y) + sm.epi[1][r][c + 1u];
+                        const uint32_t r = row + 8u * j + g;
+                        const float lo = (j ? x[i].z : x[i].x) + sm.epi[panel][r][c];
+                        const float hi = (j ? x[i].w : x[i].y) + sm.epi[panel][r][c + 1u];
+                        const float lo2 = (j ? y[i].z : y[i].x) + sm.epi[panel + 1u][r][c];
+                        const float hi2 = (j ? y[i].w : y[i].y) + sm.epi[panel + 1u][r][c + 1u];
                         if constexpr (Gate) {
-                            sm.epi[0][r][c] = sm121::situ_f32(lo, lo2);
-                            sm.epi[0][r][c + 1u] = sm121::situ_f32(hi, hi2);
+                            sm.epi[panel][r][c] = sm121::situ_f32(lo, lo2);
+                            sm.epi[panel][r][c + 1u] = sm121::situ_f32(hi, hi2);
                         } else if (r < count) {
                             const uint32_t p = first + r;
                             const size_t dst = (static_cast<size_t>(rows[p]) * top_k + slots[p]) * N;
@@ -1913,19 +1936,81 @@ void s16_moe_lpt_wide_kernel(
             }
             if constexpr (Gate) {
                 __syncthreads();
-                for (uint32_t r = warp; r < count; r += 8u) {
-                    const float val = sm.epi[0][r][lane ^ ((r & 3u) << 3u)];
+                // The panels share A but each warp quantizes precisely
+                // one aligned 32-column block at a time.
+                for (uint32_t item = warp; item < count * Panels; item += 8u) {
+                    const uint32_t r = item / Panels, p = item % Panels;
+                    const float val = sm.epi[2u * p][r][lane ^ ((r & 3u) << 3u)];
                     uint8_t q, sc;
                     sm121::warp_quantize_block32_mxfp8(val, q, sc);
-                    intermediate[(first + r) * N + n + lane] = sm121::dev_fp8_from_bits(q);
-                    if (!lane) inter_scales[(first + r) * (N / 32u) + n / 32u] = sm121::dev_ue8m0_from_bits(sc);
+                    intermediate[(first + r) * N + n + 32u * p + lane] = sm121::dev_fp8_from_bits(q);
+                    if (!lane) inter_scales[(first + r) * (N / 32u) + n / 32u + p] =
+                        sm121::dev_ue8m0_from_bits(sc);
                 }
             }
         }
         if (offsets[e] == offsets[e + 1u]) __syncthreads();
-        if (!tid && counter) sm.next = gridDim.x + atomicAdd(counter, 1u);
+        if (!tid && counter) next_ticket = gridDim.x + atomicAdd(counter, 1u);
         __syncthreads();
     }
+}
+
+template <bool Gate, bool K384>
+__global__
+#ifdef __CUDACC__
+__launch_bounds__(256u)
+#endif
+void s16_moe_lpt_wide_kernel(
+    const fp8_e4m3_t* __restrict__ input, const ue8m0_t* __restrict__ scales,
+    const int32_t* __restrict__ offsets, const int32_t* __restrict__ rows,
+    const int32_t* __restrict__ slots, const float* __restrict__ weights,
+    const uint16_t* __restrict__ experts, const uint32_t* __restrict__ active,
+    const mxfp4_e2m1x2_t* __restrict__ packed, const ue8m0_t* __restrict__ sf,
+    fp8_e4m3_t* __restrict__ intermediate, ue8m0_t* __restrict__ inter_scales,
+    bf16_t* __restrict__ pairs, uint32_t* __restrict__ counter,
+    uint32_t top_k, uint32_t K, uint32_t N,
+    const uint32_t* __restrict__ wide_count, bool mixed)
+{
+    __shared__ MoeWideSmem<K384 ? 1u : 2u> sm;
+    moe_lpt_wide<Gate, K384, false, 1u>(sm, input, scales, offsets, rows, slots, weights, experts, active,
+        packed, sf, intermediate, inter_scales, pairs, counter, top_k, K, N, wide_count, mixed);
+}
+
+__global__
+#ifdef __CUDACC__
+__launch_bounds__(256u)
+#endif
+void s16_moe_lpt_wide_w13_prefetch_kernel(
+    const fp8_e4m3_t* __restrict__ input, const ue8m0_t* __restrict__ scales,
+    const int32_t* __restrict__ offsets, const int32_t* __restrict__ rows,
+    const uint16_t* __restrict__ experts, const uint32_t* __restrict__ active,
+    const mxfp4_e2m1x2_t* __restrict__ packed, const ue8m0_t* __restrict__ sf,
+    fp8_e4m3_t* __restrict__ intermediate, ue8m0_t* __restrict__ inter_scales,
+    uint32_t* __restrict__ counter, uint32_t K, uint32_t N,
+    const uint32_t* __restrict__ wide_count, bool mixed)
+{
+    __shared__ MoeWideSmem<2u> sm;
+    moe_lpt_wide<true, false, true, 1u>(sm, input, scales, offsets, rows, nullptr, nullptr,
+        experts, active, packed, sf, intermediate, inter_scales, nullptr, counter, 0u, K, N, wide_count, mixed);
+}
+
+template <bool Prefetch>
+__global__
+#ifdef __CUDACC__
+__launch_bounds__(256u)
+#endif
+void s16_moe_lpt_wide_w13_n64_kernel(
+    const fp8_e4m3_t* __restrict__ input, const ue8m0_t* __restrict__ scales,
+    const int32_t* __restrict__ offsets, const int32_t* __restrict__ rows,
+    const uint16_t* __restrict__ experts, const uint32_t* __restrict__ active,
+    const mxfp4_e2m1x2_t* __restrict__ packed, const ue8m0_t* __restrict__ sf,
+    fp8_e4m3_t* __restrict__ intermediate, ue8m0_t* __restrict__ inter_scales,
+    uint32_t* __restrict__ counter, uint32_t K, uint32_t N,
+    const uint32_t* __restrict__ wide_count, bool mixed)
+{
+    __shared__ MoeWideSmem<2u> sm;
+    moe_lpt_wide<true, false, Prefetch, 2u>(sm, input, scales, offsets, rows, nullptr, nullptr,
+        experts, active, packed, sf, intermediate, inter_scales, nullptr, counter, 0u, K, N, wide_count, mixed);
 }
 
 /* ============================================================================
@@ -3725,7 +3810,9 @@ cudaError_t launch_moe_lpt144_mxfp8_mxfp4_grouped(
     const uint16_t* d_topk_ids,
     MoeExpertRange experts,
     MoeTilePolicy tile_policy,
-    bool csr_prepared)
+    bool csr_prepared,
+    bool w13_prefetch,
+    uint32_t w13_tile)
 {
     if (num_tokens == 0u || latent_dim == 0u) return cudaSuccess;
     if (!d_out_latent_partial_f32 && !d_out_latent_partial_bf16) return cudaErrorInvalidValue;
@@ -3842,11 +3929,30 @@ cudaError_t launch_moe_lpt144_mxfp8_mxfp4_grouped(
         // for the wide prefix. Both production queues steal independently.
         auto* wide_work = prepared ? d_work_counters + 2u
             : work_stealing && !mixed ? d_work_counters : nullptr;
-        S16_LAUNCH_KERNEL((s16_moe_lpt_wide_kernel<true, false>), 2u * sm121::kNumSms, 256u, 0u, stream,
-            d_z_in_fp8, d_z_in_scales_rm, d_expert_offsets, d_expert_rows, d_expert_kslots,
-            d_expert_rweights, d_lpt_active_exps, d_num_active_exps, d_w13_packed, d_w13_sfatom,
-            d_inter_fp8_scratch, d_inter_scales_scratch, nullptr, wide_work, top_k,
-            latent_dim, moe_inter_local, wide_count, mixed);
+        if (w13_tile == 64u && !(moe_inter_local & 63u)) {
+            const auto wide_n64 = [&]<bool Prefetch>() {
+                S16_LAUNCH_KERNEL((s16_moe_lpt_wide_w13_n64_kernel<Prefetch>),
+                    2u * sm121::kNumSms, 256u, 0u, stream,
+                    d_z_in_fp8, d_z_in_scales_rm, d_expert_offsets, d_expert_rows,
+                    d_lpt_active_exps, d_num_active_exps, d_w13_packed, d_w13_sfatom,
+                    d_inter_fp8_scratch, d_inter_scales_scratch, wide_work,
+                    latent_dim, moe_inter_local, wide_count, mixed);
+            };
+            if (w13_prefetch) wide_n64.template operator()<true>();
+            else wide_n64.template operator()<false>();
+        } else if (w13_prefetch) {
+            S16_LAUNCH_KERNEL(s16_moe_lpt_wide_w13_prefetch_kernel, 2u * sm121::kNumSms, 256u, 0u, stream,
+                d_z_in_fp8, d_z_in_scales_rm, d_expert_offsets, d_expert_rows,
+                d_lpt_active_exps, d_num_active_exps, d_w13_packed, d_w13_sfatom,
+                d_inter_fp8_scratch, d_inter_scales_scratch, wide_work,
+                latent_dim, moe_inter_local, wide_count, mixed);
+        } else {
+            S16_LAUNCH_KERNEL((s16_moe_lpt_wide_kernel<true, false>), 2u * sm121::kNumSms, 256u, 0u, stream,
+                d_z_in_fp8, d_z_in_scales_rm, d_expert_offsets, d_expert_rows, d_expert_kslots,
+                d_expert_rweights, d_lpt_active_exps, d_num_active_exps, d_w13_packed, d_w13_sfatom,
+                d_inter_fp8_scratch, d_inter_scales_scratch, nullptr, wide_work, top_k,
+                latent_dim, moe_inter_local, wide_count, mixed);
+        }
         if ((err = cudaGetLastError()) != cudaSuccess) return err;
         const auto wide_w2 = [&]<bool K384>() {
             S16_LAUNCH_KERNEL((s16_moe_lpt_wide_kernel<false, K384>), 2u * sm121::kNumSms, 256u, 0u, stream,

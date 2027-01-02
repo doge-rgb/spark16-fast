@@ -4,8 +4,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
 
 #include "s16_ep16_repack.hpp"
 #include "s16_topo.hpp"
@@ -36,11 +34,6 @@ using ep16::Plane;
 constexpr uint32_t kLocalExperts = 112u;
 constexpr uint32_t kWidth = 384u;
 constexpr uint32_t kLatent = 3584u;
-
-inline bool enabled() noexcept {
-    const char* value = std::getenv("S16_MOE_EP2_TP8");
-    return !value || std::strcmp(value, "0") != 0;
-}
 
 struct Vote {
     uint32_t group, ep_rank, tp_rank, ready;

@@ -11,6 +11,7 @@
 #include "s16_ctrl_wire.hpp"
 #include "s16_kv_state.hpp"
 #include "s16_topo.hpp"
+#include "s16_runtime_modes.hpp"
 
 namespace s16 {
 
@@ -70,6 +71,7 @@ constexpr uint32_t span_bucket(uint32_t s) noexcept {
 struct MlaReplicaCoverage {
     static_assert(kKvPageTokens == 64u);
     static constexpr uint32_t max_pages = 512u;
+    static_assert(max_pages * kKvPageTokens == kMaxMlaReplicaTokens);
     uint32_t pages = 0;
     std::array<uint64_t, max_pages> valid{};
 
@@ -100,6 +102,92 @@ struct MlaReplicaCoverage {
     }
 };
 
+inline constexpr uint64_t kDsaLogicalRanks = 0xfedcba9876543210ULL;
+inline constexpr uint32_t kDsaAuto16MinStride = 49152u;
+
+struct DsaShard {
+    uint32_t ways, chunk, begin, end;
+    bool routed;
+};
+
+// Only the eight-way path duplicates query slices across islands. Empty
+// shards still send a padded slice and participate in both exchanges.
+constexpr DsaShard dsa_shard(uint32_t requested, uint32_t world, uint32_t rank, uint32_t pos,
+                            uint32_t rows, uint32_t stride, bool prefill, bool owner_cache,
+                            bool replica, bool owns_layer, size_t half, size_t q_bytes,
+                            size_t row_bytes) noexcept {
+    const bool distribute = world == 16u && distribute_dsa_scores(rows, stride, prefill);
+    // Replicas already pay for PairGather. Otherwise stay within each
+    // island until the scoring work outweighs the cross-island exchange.
+    const uint32_t eff_ways = requested ? requested : ((replica || stride > kDsaAuto16MinStride) ? 16u : 8u);
+    const auto can_route = [&](size_t n) {
+        return prefill && q_bytes && q_bytes % 16u == 0 && n * q_bytes <= half / 16u;
+    };
+    const auto shard = [&](uint32_t ways, uint32_t index) {
+        const uint32_t chunk = (rows + ways - 1u) / ways;
+        const uint32_t begin = std::min(rows, index * chunk);
+        return DsaShard{ways, chunk, begin, std::min(rows, begin + chunk), can_route(chunk)};
+    };
+    if (distribute && eff_ways == 16u && rows >= 16u) {
+        const auto all = shard(16u, rank);
+        if (all.routed && all.chunk * row_bytes <= half / 16u) return all;
+    }
+    constexpr auto ways = S16ClusterTopology::kOwnerCacheWays;
+    if (distribute && owner_cache && rows >= ways) {
+        const auto island = shard(ways, pos);
+        if (island.chunk * row_bytes <= half / (replica ? 16u : ways)) return island;
+    }
+    return {1u, rows, 0u, owns_layer || replica ? rows : 0u, false};
+}
+
+struct DsaScratchPlan {
+    uint32_t rows;
+    bool reclaimed;
+    bool radix;
+};
+
+constexpr DsaScratchPlan dsa_scratch_plan(uint32_t rows, uint32_t stride, size_t available,
+                                         size_t radix_per_row, uint32_t requested) noexcept {
+    const size_t score = size_t(stride) * sizeof(float);
+    const size_t per_row = score + radix_per_row;
+    for (uint32_t n : {32u, 16u, 8u}) {
+        if ((!requested || n <= requested) && per_row <= available / n)
+            return {std::min(rows, n), true, radix_per_row != 0};
+    }
+    // Small activation slabs may lack even eight rows. Partition the
+    // original score budget between scores and histograms in that case.
+    const size_t original = kDsaScratchFloats * sizeof(float);
+    const bool radix = radix_per_row && per_row <= original;
+    const size_t fit = original / (radix ? per_row : score);
+    return {std::min({rows, requested ? requested : 32u, uint32_t(std::max(size_t(1), fit))}),
+            false, radix};
+}
+
+// Auto avoids repeated dictionary broadcasts. Forced broadcast can tile
+// the dictionary when the owner would already use an unsplit reduction.
+constexpr bool mla_broadcast_requested(MlaLongMode mode, bool large, bool unsplit,
+                                       bool fits_single_packet = true) noexcept {
+    return mode == MlaLongMode::Auto ? (large && fits_single_packet)
+                                     : (mode == MlaLongMode::Broadcast && unsplit);
+}
+
+// Balance the number of rows across the available wire tiles.
+constexpr uint32_t owner_mla_tile_rows(uint32_t rows, size_t half, size_t query_row,
+                                       size_t context_row) noexcept {
+    const auto width = std::max(query_row, context_row);
+    const auto cap = width ? half / S16ClusterTopology::kOwnerCacheWays / width : 0u;
+    if (!cap || !rows) return 0;
+    const auto tiles = 1u + (rows - 1u) / cap;
+    return uint32_t(1u + (rows - 1u) / tiles);
+}
+
+// The SP hidden packet has one padded row per rank, while routed-down
+// sends exactly the live rows. A and B share neither region.
+constexpr size_t routed_gather_offset(uint32_t rows, uint32_t first, size_t hidden_row,
+                                      size_t routed_row) noexcept {
+    return size_t((rows + 15u) & ~15u) * hidden_row + size_t(first) * routed_row;
+}
+
 constexpr uint64_t dsa_query_positions(const S16ClusterTopology& topo) noexcept {
     uint64_t positions = 0u;
     for (uint32_t dest = 0; dest < 16u; ++dest)
@@ -126,27 +214,15 @@ constexpr uint32_t kda_wy_rows(uint32_t rows, const uint32_t (&snap)[3]) noexcep
     return aligned;
 }
 
-// The scheduler broadcasts this choice. The compact residual bank always
-// accommodates at least 256 unsharded rows.
+// Rank zero broadcasts the SP decision. Provision the unsharded prompt
+// tail up to the same threshold on all workers.
 constexpr uint32_t sp16_min_rows(const char* value) noexcept {
-    constexpr uint32_t default_rows = 64u;
-    uint32_t rows = 0u;
-    if (value) for (; *value; ++value) {
-        if (*value < '0' || *value > '9') return default_rows;
-        rows = 10u * rows + uint32_t(*value - '0');
-        if (rows > 256u) return default_rows;
-    }
-    return rows ? rows : default_rows;
+    const auto rows = parse_sp16_rows(value);
+    return rows ? rows : 64u;
 }
 
-enum class PrefillMode : uint32_t { Unsplit = 0, Hybrid = 1, Dual = 2 };
-
-constexpr PrefillMode prefill_mode(const char* value) noexcept {
-    if (value && value[0] && !value[1]) {
-        if (value[0] == '0') return PrefillMode::Unsplit;
-        if (value[0] == '2') return PrefillMode::Dual;
-    }
-    return PrefillMode::Hybrid;
+constexpr uint32_t unsharded_rows(uint32_t threshold, uint32_t delta, uint32_t drafts) noexcept {
+    return std::max({256u, threshold - 1u, delta, drafts});
 }
 
 constexpr uint32_t prefill_split_rows(uint32_t rows, PrefillMode mode, bool sp,
@@ -184,7 +260,7 @@ constexpr SpRows sp_rows(uint32_t first, uint32_t count, uint32_t rank) noexcept
     return {first, count, first / 16u, local, base, std::min(local, count - base)};
 }
 
-// The byte ceiling remains authoritative, including for large prefill graphs.
+// The byte ceiling can limit the cache before it reaches the entry cap.
 inline constexpr size_t kMaxCachedWholeGraphs = 96u;
 inline constexpr std::array<uint32_t, 23> kPrewarmWidths{
     1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u,

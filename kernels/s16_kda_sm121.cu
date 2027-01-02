@@ -470,7 +470,8 @@ __global__ void s16_kda_delta_log_tree_verify_kernel(
     uint32_t local_heads,
     uint32_t head_dim,
     const KdaVerifySpan* __restrict__ spans,
-    const WireRowMeta* __restrict__ rows)
+    const WireRowMeta* __restrict__ rows,
+    bool ancestor_masks)
 {
     S16_EXTERN_SHARED_BYTES(raw_steps);
     auto* tile = reinterpret_cast<KdaStep*>(raw_steps);
@@ -494,6 +495,12 @@ __global__ void s16_kda_delta_log_tree_verify_kernel(
     kda_stage_steps<true>(tile, q_hat, k_hat, v_conv, g_log, beta, rsqrtf(static_cast<float>(head_dim)),
                           span.first, span.count, local_heads, head_dim, parent_idx, rows,
                           out_delta_k_f32, out_delta_v_f32, out_delta_g_f32, out_delta_beta_f32);
+    if (ancestor_masks && warp == 0u) {
+        // Only warp zero writes parents. Publish the completed masks to
+        // all eight value rows with the existing staging barrier.
+        __syncwarp();
+        if (lane == 0u) kda_prepare_ancestor_masks(tile, span.count);
+    }
     __syncthreads();
     if (v >= head_dim) return;
     // The XOR sum broadcasts one delta to the entire warp. Lane u keeps it
@@ -501,13 +508,16 @@ __global__ void s16_kda_delta_log_tree_verify_kernel(
     static_assert(S16_DSPARK_MAX_TREE_NODES <= 32u);
     float saved_delta = 0.0f;
     for (uint32_t u = 0u; u < span.count; ++u) {
-        const int32_t parent = tile[u].parent;
-        if (parent != static_cast<int32_t>(u) - 1) {
+        const int32_t entry = tile[u].parent;
+        const bool continues = ancestor_masks ? kda_mask_continues(uint32_t(entry), u)
+                                             : entry == static_cast<int32_t>(u) - 1;
+        if (!continues) {
             #pragma unroll
             for (uint32_t i = 0u; i < 4u; ++i) state[i] = initial[i];
             // Topological numbering makes the set bits a root-to-parent path.
-            uint32_t path = 0u;
-            for (int32_t p = parent; p >= 0; p = tile[p].parent) path |= 1u << p;
+            uint32_t path = ancestor_masks ? uint32_t(entry) : 0u;
+            if (!ancestor_masks)
+                for (int32_t p = entry; p >= 0; p = tile[p].parent) path |= 1u << p;
             for (; path; path &= path - 1u) {
 #ifdef __CUDA_ARCH__
                 const uint32_t node = __ffs(path) - 1;
@@ -1238,7 +1248,8 @@ cudaError_t launch_kda_delta_log_tree_verify(
     cudaStream_t stream,
     const KdaVerifySpan* d_spans,
     const WireRowMeta* d_rows,
-    uint32_t max_slot_span)
+    uint32_t max_slot_span,
+    bool ancestor_masks)
 {
 #ifdef __CUDACC__
     {
@@ -1280,7 +1291,7 @@ cudaError_t launch_kda_delta_log_tree_verify(
         d_q_hat, d_k_hat, d_v_conv, d_g_log, d_beta, d_parent_idx,
         d_committed_ssm, d_out_attn_f32,
         d_out_delta_k_f32, d_out_delta_v_f32, d_out_delta_g_f32, d_out_delta_beta_f32,
-        num_active_slots, steps, local_heads, head_dim, d_spans, d_rows);
+        num_active_slots, steps, local_heads, head_dim, d_spans, d_rows, ancestor_masks);
     return cudaGetLastError();
 }
 

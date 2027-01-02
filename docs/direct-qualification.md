@@ -1,5 +1,154 @@
 # Direct backend qualification on 16 GB10 nodes
 
+## Wave 10.6 (wave10-20270102) qualification on 2027-01-02
+
+This was the first full-depth `1M` qualification on 16 GB10 nodes. Both requests at `1,031,168` tokens returned the exact arithmetic results for all three needles. Cold TTFT was `1,580,156.1 ms` and changing the question reduced TTFT to `530.9 ms`. The same 16 processes served the entire run with zero restarts, including both quality suites, decode, concurrency and retrieval.
+
+The tables compare Wave 10.6 with Wave 9B (`2027-01-01`, `d268681`) and the [historical SGLang BF16 profiles](roofline-and-targets.md#2-measured-sglang-baselines-on-spark16-ordered-newest-first). Ratios divide baseline latency by current latency or current E2E throughput by baseline E2E throughput, except where marked Decode. A dash means no comparable measurement. Bold identifies the best value for each metric independently.
+
+### Build, launch and process audit
+
+Both checkpoints were opened read-only (`O_RDONLY`).
+
+- `Blackfrost-Research/Kimi-K3.1-Pro-DERISKED-v2@85018f0b8b8724ae033e283a58e4562b7b6e2584`
+- `Inferact/Kimi-K3.1-Pro-DSpark@50f5a10c9385fb9a225c534dda8f7a1f5ae87110`
+
+CUDA `13.0.88` compiled `340` device functions offline for `sm_121a` with `-Xptxas=-v,--warn-on-spills,--warning-as-error`. The Direct image packaged `337` kernel entries. The audit recorded `0` stack frame bytes, `0` spill stores and `0` spill loads.
+
+| Artifact | Bytes | MiB | SHA-256 |
+| --- | ---: | ---: | --- |
+| `libs16_fast.so` | 6,582,640 | 6.28 | `35c1808702236995c8da20de41da28fc43bc4fce6021a6bfddf9182e03efb102` |
+| `s16-serve` | 12,016,536 | 11.46 | `6b41a3556f517527cee036160585ff259b514f2222906cf635897e7676486173` |
+
+The launch used the following settings with zero environment overrides. Profiling stayed off for the qualification.
+
+```text
+--backend direct --dense-mxfp8 --max-slots 32 --max-model-len 1048576 --kv-pool-tokens 1049600 --max-tree-nodes 24 --vrm-pace-c 81.5
+```
+
+All `64/64` ConnectX-7 200GbE RoCEv2 rails were active on GID 3. With a transient `2,200 MHz` GPC cap, all 16 ranks were ready after `44.5 s` from cold startup. The engine used `EP=2 / MoE-TP=8`, sharded MLA `Q-A`, block-32 MXFP8 shared projections and a lossless BF16 target LM-head.
+
+**Zero-CUDA audit.** Before the first suite and again after the full run, including the `1M` cold and warm requests, `16/16` ranks passed the `/proc/<pid>/maps` check on identical PIDs. Both checks verified `libibverbs` and `libmlx5` and found zero mappings of `libcuda`, `libcudart`, `libcublas`, `libnvrtc` or `libnvidia`. The two OpenRM versions were `580.196.07` and `620.73.04`.
+
+### Stage profiles and default selection
+
+The [isolated A/B tests](wave10-test-plan.md) measured individual stages separately from the uninterrupted run. The following choices are in the [Wave 10.6 defaults](running-spark16.md#5-wave-106-launch-defaults).
+
+- **DSA scoring** was `6.87×` faster at `129K`. Eligible distributed prefills use Q8 scoring and radix11 Top-2048. Automatic sharding requests eight ways through a score stride of `49,152` without an active MLA replica and 16 ways above it or with a replica. Contiguous prefills run eagerly.
+- **MLA transport** was `3.65×` faster above `65K` when `Auto` switched from broadcast to BF16 owner gather/scatter. Eligible prefills of at least 256 rows use broadcast only if the visible bound fits one packet, up to `min(65,535, scratch_entries)` KV entries.
+- **RS16 and FFN.** The `163,840`-element registered shard recorded zero retransmits. The `262,144`-element shard overflowed the switch buffer. The smaller shard and W13 prefetch at `N=32` are defaults. Larger shards, registered routed-down gather and W13 at `N=64` remain opt-in.
+- **Decode and scheduling.** For `1 / 2–3 / 4–8 / 9–16 / 17+` active slots, `gb10_tree_cap` limits each tree to `24 / 12 / 4 / 3 / 2` nodes including the root. `TreeCostV2` estimates verification at `255 ms` for 64 rows and `350 ms` for 128 rows. The scheduler adds drafting time once. KDA ancestor masks, exact row counts, per-slot lexical bypass and fair prefill scheduling are enabled.
+
+The separate `128K` diagnostic (`130,072` tokens) recovered `3/3` needles. Cold TTFT fell from `239,276.7 ms` (`543.6 tok/s`, pre-Wave-10 baseline) to `167,106.0 ms` (`778.4 tok/s`), a `72.2 s` reduction or `1.43×` speedup.
+
+### Single-stream quality
+
+Default `max` and matched `high` each passed `4/4` cases. The two tool turns form one case. Token counts are Direct / SGLang. Both Direct builds produced the same token counts, and the final tool turn reused the prefix. The SGLang column uses one historical result per workload for both effort levels.
+
+TTFT measures client time to the first nonempty streamed token, including reasoning. E2E divides completion tokens by total request time. Decode divides `completion_tokens - 1` by the time from first to last token.
+
+| Quality case | Metric | Zero-CUDA Direct (2027-01-02, MXFP8) | Zero-CUDA Direct (2027-01-01, MXFP8) | SGLang (BF16) | 2027-01-02 vs 2027-01-01 / SGLang |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `python_codegen` (`max`, 5,055 / 4,384 tok) | TTFT, ms | **518.7** | 525.1 | 825.7 | 1.01× / 1.59× |
+| `python_codegen` (`max`, 5,055 / 4,384 tok) | E2E (Decode), tok/s | 58.35 (58.77) | **58.45** (**58.87**) | 37.31 (37.60) | 0.998× / 1.56× |
+| `math_reasoning` (`max`, 2,956 / 3,851 tok) | TTFT, ms | **441.3** | 483.2 | 719.7 | 1.09× / 1.63× |
+| `math_reasoning` (`max`, 2,956 / 3,851 tok) | E2E (Decode), tok/s | 52.84 (53.32) | **52.89** (**53.41**) | 32.76 (33.00) | 0.999× / 1.61× |
+| `chinese_qa` (`max`, 8,192 / 7,307 tok) | TTFT, ms | **378.7** | 379.0 | 586.0 | 1.001× / 1.55× |
+| `chinese_qa` (`max`, 8,192 / 7,307 tok) | E2E (Decode), tok/s | 29.34 (29.38) | **29.45** (**29.48**) | 16.14 (16.16) | 0.996× / 1.82× |
+| `multi_turn_tools` round 1 (`max`, 214 / 210 tok) | TTFT, ms | 664.0 | **659.4** | 1,104.6 | 0.993× / 1.66× |
+| `multi_turn_tools` round 1 (`max`, 214 / 210 tok) | E2E (Decode), tok/s | 44.45 (52.54) | **44.75** (**52.91**) | 23.42 (26.59) | 0.993× / 1.90× |
+| `multi_turn_tools` final (`max`, 118 / 182 tok) | TTFT, ms | 275.1 | **264.8** | 492.7 | 0.96× / 1.79× |
+| `multi_turn_tools` final (`max`, 118 / 182 tok) | E2E (Decode), tok/s | 41.72 (**45.82**) | **41.80** (45.73) | 23.78 (26.13) | 0.998× / 1.75× |
+| `python_codegen` (`high`, 2,712 / 4,384 tok) | TTFT, ms | **522.4** | 524.1 | 825.7 | 1.003× / 1.58× |
+| `python_codegen` (`high`, 2,712 / 4,384 tok) | E2E (Decode), tok/s | 64.30 (65.25) | **64.74** (**65.71**) | 37.31 (37.60) | 0.993× / 1.72× |
+| `math_reasoning` (`high`, 2,057 / 3,851 tok) | TTFT, ms | **440.9** | 492.0 | 719.7 | 1.12× / 1.63× |
+| `math_reasoning` (`high`, 2,057 / 3,851 tok) | E2E (Decode), tok/s | **53.18** (**53.89**) | 52.95 (53.73) | 32.76 (33.00) | 1.004× / 1.62× |
+| `chinese_qa` (`high`, 6,474 / 7,307 tok) | TTFT, ms | 397.0 | **378.5** | 586.0 | 0.95× / 1.48× |
+| `chinese_qa` (`high`, 6,474 / 7,307 tok) | E2E (Decode), tok/s | 29.68 (29.74) | **29.72** (**29.77**) | 16.14 (16.16) | 0.999× / 1.84× |
+| `multi_turn_tools` round 1 (`high`, 214 / 210 tok) | TTFT, ms | 681.2 | **672.3** | 1,104.6 | 0.99× / 1.62× |
+| `multi_turn_tools` round 1 (`high`, 214 / 210 tok) | E2E (Decode), tok/s | **44.50** (**52.82**) | 44.43 (52.64) | 23.42 (26.59) | 1.002× / 1.90× |
+| `multi_turn_tools` final (`high`, 171 / 182 tok) | TTFT, ms | 286.2 | **277.4** | 492.7 | 0.97× / 1.72× |
+| `multi_turn_tools` final (`high`, 171 / 182 tok) | E2E (Decode), tok/s | 40.43 (43.11) | **40.66** (**43.28**) | 23.78 (26.13) | 0.994× / 1.70× |
+
+### Single-stream decode and SHA-256 parity
+
+Each Direct case generated `1,024` tokens. The suite immediately followed `max` and `high` quality with VRMs at `78–79 °C` (about `78.5 °C`). Wave 9B started decode with cold VRMs. Greedy `W=24` averaged `39.81` versus `42.28 tok/s` E2E under those different starting conditions. SGLang's greedy speculative cases used `3,072` tokens, and the non-speculative baseline reported Decode only.
+
+| Direct width and sampling | Metric | Zero-CUDA Direct (2027-01-02, MXFP8) | Zero-CUDA Direct (2027-01-01, MXFP8) | SGLang (BF16) | 2027-01-02 vs 2027-01-01 / SGLang |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Mean `W=1, T=0` | TTFT, ms | 455.3 | **446.6** | — | 0.98× / — |
+| Mean `W=1, T=0` | E2E (Decode), tok/s | 21.65 (21.84) | **22.07** (**22.27**) | — (12.50) | 0.98× / 1.75× (Decode) |
+| Mean `W=24, T=0` | TTFT, ms | 473.7 | **439.7** | 442.0 | 0.93× / 0.93× |
+| Mean `W=24, T=0` | E2E (Decode), tok/s | 39.81 (40.54) | **42.28** (**43.05**) | 28.05 (28.15) | 0.94× / 1.42× |
+| Mean `W=1, T=1.0, top_p=0.95` | TTFT, ms | **469.5** | 506.2 | — | 1.08× / — |
+| Mean `W=1, T=1.0, top_p=0.95` | E2E (Decode), tok/s | 21.26 (21.45) | **21.91** (**22.12**) | — | 0.97× / — |
+| Mean `W=24, T=1.0, top_p=0.95` | TTFT, ms | 468.4 | **462.6** | — | 0.99× / — |
+| Mean `W=24, T=1.0, top_p=0.95` | E2E (Decode), tok/s | 35.92 (36.51) | **37.76** (**38.39**) | — | 0.95× / — |
+
+The following greedy timings are from Wave 10.6. Each pair of rates gives E2E (Decode) in tok/s.
+
+| Case | W=1 TTFT, ms | W=24 TTFT, ms | W=1 E2E (Decode) | W=24 E2E (Decode) |
+| --- | ---: | ---: | ---: | ---: |
+| `long_code_1k` | **453.5** | 461.5 | 21.97 (22.17) | **35.00** (**35.52**) |
+| `deep_math_proof` | **453.8** | 481.7 | 21.54 (21.72) | **48.42** (**49.50**) |
+| `structured_json_spec` | **458.6** | 477.7 | 21.44 (21.62) | **36.02** (**36.60**) |
+
+At `W=24`, greedy decoding emitted `3.535 tok/step` and seeded sampling emitted `3.094 tok/step`. SHA-256 matched bit for bit in `6/6` width comparisons (`W=1 == W=24`), including `3/3` greedy (`T=0`) and `3/3` seeded (`T=1.0, top_p=0.95`). All `12/12` outputs also matched `d268681` across the four width and sampling combinations.
+
+A separate unprofiled `C=1` probe with cold VRMs and `384` tokens measured `22.95–23.01 tok/s` at `W=1` (`43.46 ms/step`) and `45.83–53.79 tok/s` Decode at `W=24`.
+
+### Concurrency at 512 tokens per stream
+
+Batch E2E divides all completion tokens by elapsed batch time. At `C=1`, Decode reached `39.30 tok/s`. SGLang measurements stopped at `C=8`, so the `C=16` and `C=32` throughput ratios use its `49.89 tok/s` result at `C=8`.
+
+| Streams | Metric | Zero-CUDA Direct (2027-01-02, MXFP8) | Zero-CUDA Direct (2027-01-01, MXFP8) | SGLang (BF16) | 2027-01-02 vs 2027-01-01 / SGLang |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `C=1` | Batch E2E, tok/s | **38.03** | 35.40 | 23.38 (short) / 28.05 (long) | 1.07× / 1.36×–1.63× |
+| `C=1` | Median TTFT, ms | 460.4 | 439.1 | **416.4** | 0.95× / 0.90× |
+| `C=4` | Batch E2E, tok/s | **69.48** | 65.86 | 45.95 | 1.05× / 1.51× |
+| `C=4` | Median TTFT, ms | 1,058.4 | **801.4** | 1,498.4 | 0.76× / 1.42× |
+| `C=8` | Batch E2E, tok/s | **87.99** | 84.30 | 49.89 | 1.04× / 1.76× |
+| `C=8` | Median TTFT, ms | 1,609.8 | **1,299.8** | 1,543.2 | 0.81× / 0.96× |
+| `C=16` | Batch E2E, tok/s | **122.95** | 119.41 | — | 1.03× / 2.46× (`C=8`) |
+| `C=16` | Median TTFT, ms | 2,538.8 | **2,468.8** | — | 0.97× / — |
+| `C=32` | Batch E2E, tok/s | 153.00 | **153.60** | — | 0.996× / 3.07× (`C=8`) |
+| `C=32` | Median TTFT, ms | **3,106.4** | 4,362.9 | — | 1.40× / — |
+
+At `C=32` the VRM reached the pacing hold at `81.6 °C`. Median TTFT fell by `1,256.5 ms` (`1.40×`), while throughput fell by `0.60 tok/s` relative to Wave 9B.
+
+In a separate `256`-token sweep starting with cool VRMs, the tiered caps and verification-only cost estimate reached `93.23 / 124.92 / 163.25 tok/s` batch E2E at `C=8 / 16 / 32`. Steady-state throughput after TTFT reached `187.5 tok/s` at `C=32`.
+
+### Cold and changed-question retrieval through 1M
+
+Both requests at each depth returned the exact three-needle sum and difference (`2/2` per depth, `8/8` total). Each changed question left 80 uncached tokens. Context lengths and cache counts refer to Direct. Wave 9B did not measure `65K` or `1M`.
+
+| Context and metric | Zero-CUDA Direct (2027-01-02, MXFP8) | Zero-CUDA Direct (2027-01-01, MXFP8) | SGLang (BF16) | 2027-01-02 vs 2027-01-01 / SGLang |
+| --- | ---: | ---: | ---: | ---: |
+| `8K` cold TTFT, ms (tok/s), `8,192` tok | 11,010.3 (744.0) | **10,442.0** (**784.5**) | 13,554.0 (604.3) | 0.95× / 1.23× |
+| `8K` warm TTFT, ms (`8,112 / 8,192` cached) | **373.3** | 389.7 | 537.0 | 1.04× / 1.44× |
+| `32K` cold TTFT, ms (tok/s), `32,768` tok | **38,028.0** (**861.7**) | 38,466.5 (851.9) | 50,552.0 (648.2) | 1.01× / 1.33× |
+| `32K` warm TTFT, ms (`32,688 / 32,768` cached) | 380.4 | **373.7** | 547.0 | 0.98× / 1.44× |
+| `65K` cold TTFT, ms (tok/s), `65,536` tok | **78,309.3** (**836.9**) | — | 99,161.9 (660.9) | — / 1.27× |
+| `65K` warm TTFT, ms (`65,456 / 65,536` cached) | **391.2** | — | 527.0 | — / 1.35× |
+| `1M` cold TTFT, ms (tok/s), `1,031,168` tok | **1,580,156.1** (**652.6**) | — | Thermal trip | — / — |
+| `1M` warm TTFT, ms (`1,031,088 / 1,031,168` cached) | **530.9** | — | — | — / — |
+
+The reported cold-to-warm speedups were `29.49×` at `8K`, `99.97×` at `32K`, `200.2×` at `65K` and `2,976.2×` at `1M`. The unpaced SGLang run hit the `85.5 °C` thermal cutoff at `112,640` tokens, before it could reach `128K` or `1M`.
+
+#### Full-depth 1M timing and hardware telemetry
+
+- **Cold.** TTFT was `26 min 20.2 s` at `652.6 tok/s`. The `2.85×` comparison uses the pre-Wave-10 extrapolation of `~75 min` (`~227 tok/s`) for the old `O(L)` trajectory. That estimate was never a full-depth timing.
+- **Warm.** Reusing `1,031,088 / 1,031,168` tokens (`99.992%`) gave `530.9 ms` TTFT. The reported effective rate of `1,942,199 tok/s` counts the entire prompt, including cached tokens.
+- **Decode at depth.** The cold request generated `475` tokens at `16.63 tok/s` Decode. The warm request generated `712` tokens at `16.36 tok/s` Decode and `15.98 tok/s` E2E.
+- **Thermals.** Peak VRM temperature was `77.7 °C` across the cluster and `75.0 °C` on the compact chassis, leaving `7.8–10.5 °C` below the `85.5 °C` cutoff. Peak GPU temperature was `79.0 °C`. There were zero thermal trips.
+- **Memory and fabric.** Minimum host `MemAvailable` was `10.48–10.49 GiB` during the two `1M` requests and `10.63–10.67 GiB` across `8K–65K` and `C=1–32`. ConnectX-7 carried `99.99998%` of traffic over RDMA during the `1M` run, with zero link carrier changes.
+
+### Native APIs, gateway, MCP and live cancellation
+
+The native engine, gateway and MCP checks passed `10/10` across `/v1/chat/completions`, `/v1/messages`, `/v1/responses`, the loopback gateway on port `18017` and MCP stdio search/read. The full harness recorded `10/15` with five host GUI profile checks skipped to preserve the active local profile.
+
+SSE keepalives arrived every `10 s` during `32K`, `128K` and `1M` prefills. `GET /v1/requests` returned HTTP `401` without authentication and `200` with either Bearer or `x-api-key` authentication. The listing exposed no prompt content. `POST /v1/cancel` returned HTTP `202` and drained an active `195,177`-token prefill in `19 ms`. The same 16 PIDs continued serving without a restart.
+
 ## Wave 9B (`opt20270101`) qualification on 2027-01-01
 
 **All four default `max`-effort quality gates (`4/4`), all four matched `high`-effort quality gates (`4/4`), all `6/6` `W=1 == W=24` SHA-256 parity checks (greedy and seeded stochastic), all `4/4` 3-needle context retrieval checks (`8K` and `32K`), all `10/10` native engine/gateway/CLI tool checks, and both pre-run and post-run `16/16` Zero-CUDA `/proc/<pid>/maps` audits passed on the exact same 16 PIDs with zero restarts or forbidden library mappings.**
@@ -22,11 +171,11 @@ Compared against Phase 3c (`2026-12-30`), single-stream `W=1` rose `+40%` (`15.7
 
 | Gate or Turn | Default `max` Tokens (`reas/vis`) | Default `max` TTFT ms | Default `max` E2E (Dec) tok/s | Matched `high` Tokens | Matched `high` TTFT ms | Matched `high` E2E (Dec) tok/s |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `math_reasoning` | `2,956` (`2,470/486`, `stop`) | `483.2` | **`52.89`** (`53.41`) | `2,057` (`stop`) | `492.0` | **`52.95`** (`53.73`) |
-| `python_codegen` | `5,055` (`3,359/1,696`, `stop`) | `525.1` | **`58.45`** (`58.87`) | `2,712` (`stop`) | `524.1` | **`64.74`** (`65.71`) |
-| `chinese_qa` | `8,192` (`7,754/438`, `299` chars) | `379.0` | **`29.45`** (`29.48`) | `6,474` (`stop`) | `378.5` | **`29.72`** (`29.77`) |
-| `multi_turn_tools` Round 1 | `214` (`79/135`, 2 calls) | `659.4` | **`44.75`** (`52.91`) | `214` | `672.3` | **`44.43`** (`52.64`) |
-| `multi_turn_tools` Final Turn | `118` (`24/94`, `781/826` cached) | **`264.8`** | **`41.80`** (`45.73`) | `171` (`776/821` cached) | `277.4` | **`40.66`** (`43.28`) |
+| `math_reasoning` | `2,956` (`2,470/486`, `stop`) | **`483.2`** | `52.89` (`53.41`) | `2,057` (`stop`) | `492.0` | **`52.95`** (**`53.73`**) |
+| `python_codegen` | `5,055` (`3,359/1,696`, `stop`) | `525.1` | `58.45` (`58.87`) | `2,712` (`stop`) | **`524.1`** | **`64.74`** (**`65.71`**) |
+| `chinese_qa` | `8,192` (`7,754/438`, `299` chars) | `379.0` | `29.45` (`29.48`) | `6,474` (`stop`) | **`378.5`** | **`29.72`** (**`29.77`**) |
+| `multi_turn_tools` Round 1 | `214` (`79/135`, 2 calls) | **`659.4`** | **`44.75`** (**`52.91`**) | `214` | `672.3` | `44.43` (`52.64`) |
+| `multi_turn_tools` Final Turn | `118` (`24/94`, `781/826` cached) | **`264.8`** | **`41.80`** (**`45.73`**) | `171` (`776/821` cached) | `277.4` | `40.66` (`43.28`) |
 
 - Peak telemetry: `max_vrm = 77.2 °C` (`max`) / `78.9 °C` (`high`), `min_avail = 10.54 GiB` (`max`) / `10.52 GiB` (`high`).
 
@@ -35,9 +184,9 @@ Compared against Phase 3c (`2026-12-30`), single-stream `W=1` rose `+40%` (`15.7
 | Mode (`1,024` tok/case) | Mean TTFT ms | Mean E2E tok/s | Max E2E tok/s | Mean Decode tok/s | Max Decode tok/s | Emitted/step (`acc_rate`) | `W=1 == W=24` SHA-256 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `W=1` greedy (`T=0`) | `446.6` | `22.07` | `22.11` | `22.27` | `22.30` | `1.000` (`—`) | baseline |
-| `W=24` greedy (`T=0`) | **`439.7`** | **`42.28`** | **`52.01`** | **`43.05`** | **`53.17`** | **`3.551`** (`39.9%`) | **`3/3` bit-exact** |
+| `W=24` greedy (`T=0`) | `439.7` | `42.28` | `52.01` | `43.05` | `53.17` | `3.551` (`39.9%`) | `3/3` bit-exact |
 | `W=1` seeded (`T=1.0, p=0.95`) | `506.2` | `21.91` | `21.92` | `22.12` | `22.16` | `1.000` (`—`) | baseline |
-| `W=24` seeded (`T=1.0, p=0.95`) | `462.6` | **`37.76`** | **`45.64`** | **`38.39`** | **`46.53`** | **`3.131`** (`35.4%`) | **`3/3` bit-exact** |
+| `W=24` seeded (`T=1.0, p=0.95`) | `462.6` | `37.76` | `45.64` | `38.39` | `46.53` | `3.131` (`35.4%`) | `3/3` bit-exact |
 
 - Per-case `W=24` greedy (`1,024` tok): `long_code_1k = 37.06 E2E / 37.62 Dec (435.2 ms TTFT)`, `deep_math_proof = 52.01 E2E / 53.17 Dec (448.5 ms TTFT)`, `structured_json_spec = 37.78 E2E / 38.36 Dec (435.4 ms TTFT)`.
 - Peak telemetry: `max_vrm = 77.0 °C`, `min_avail = 10.54 GiB`.
@@ -46,16 +195,16 @@ Compared against Phase 3c (`2026-12-30`), single-stream `W=1` rose `+40%` (`15.7
 
 | Concurrency (`512` tok/stream) | Total Tokens | Batch E2E tok/s | Median TTFT ms | `p95` E2E s | Max VRM °C | Min Avail GiB | ConnectX Share |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `C=1` | `512` | **`35.40`** | `439.1` | `14.46` | `76.3` | `10.57` | `99.99983%` |
-| `C=4` | `2,048` | **`65.86`** | **`801.4`** | `31.09` | `77.1` | `10.55` | `99.99989%` |
-| `C=8` | `4,096` | **`84.30`** | **`1,299.8`** | `48.59` | `79.1` | `10.54` | `99.99993%` |
-| `C=16` | `8,192` | **`119.41`** | **`2,468.8`** | `68.19` | `79.5` | `10.55` | `99.99995%` |
-| `C=32` | `16,384` | **`153.60`** | **`4,362.9`** | `105.42` | `80.2` | `10.55` | `99.99996%` |
+| `C=1` | `512` | `35.40` | `439.1` | `14.46` | `76.3` | `10.57` | `99.99983%` |
+| `C=4` | `2,048` | `65.86` | `801.4` | `31.09` | `77.1` | `10.55` | `99.99989%` |
+| `C=8` | `4,096` | `84.30` | `1,299.8` | `48.59` | `79.1` | `10.54` | `99.99993%` |
+| `C=16` | `8,192` | `119.41` | `2,468.8` | `68.19` | `79.5` | `10.55` | `99.99995%` |
+| `C=32` | `16,384` | `153.60` | `4,362.9` | `105.42` | `80.2` | `10.55` | `99.99996%` |
 
 | Context Tier (`1,024`-tok cap) | Cold TTFT ms (prefill tok/s) | Warm TTFT ms (speedup) | Warm Cached | Warm E2E (Dec) tok/s | 3-Needle Verdicts | Max VRM / Min Avail |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `8K` (`8,192` tok) | **`10,442.0`** (`784.5`) | **`389.7`** (`26.79×`) | `8,112 / 8,192` | **`56.61`** (`59.63`) | **2/2 PASS** | `78.9 °C` / `10.56 GiB` |
-| `32K` (`32,768` tok) | **`38,466.5`** (`851.9`) | **`373.7`** (`102.93×`) | `32,688 / 32,768` | **`51.66`** (`54.21`) | **2/2 PASS** | `76.2 °C` / `10.55 GiB` |
+| `8K` (`8,192` tok) | `10,442.0` (`784.5`) | `389.7` (`26.79×`) | `8,112 / 8,192` | `56.61` (`59.63`) | 2/2 PASS | `78.9 °C` / `10.56 GiB` |
+| `32K` (`32,768` tok) | `38,466.5` (`851.9`) | `373.7` (`102.93×`) | `32,688 / 32,768` | `51.66` (`54.21`) | 2/2 PASS | `76.2 °C` / `10.55 GiB` |
 
 ### Agent Tools Suite Boundary (`bench-tools-opt20270101.json`)
 
@@ -227,6 +376,24 @@ The width-1 diagnostic passed both mapping audits on the same processes.
 All ten monitored counters stayed flat on all 64 HCAs during that run.
 The final health check found 16 ranks, 64 active rails, no pending
 requests, active slots or RDMA faults, and a ready Mac gateway.
+
+### Archived Phase 3c README figures
+
+The original comparison also reported these Direct rates. The greedy cases used `W=24` and `1,024` completion tokens each.
+
+| 2026-12-30 workload | TTFT, ms | E2E, tok/s | Decode, tok/s |
+| --- | ---: | ---: | ---: |
+| `python_codegen` (`high`, 2,399 tokens) | 772.7 | 48.02 | 48.90 |
+| `python_codegen` (`max`) | 588.2 | 39.34 | 39.67 |
+| `math_reasoning` (`max`) | 473.0 | 33.90 | 34.18 |
+| `chinese_qa` (`max`) | 428.8 | 16.62 | 16.63 |
+| `multi_turn_tools` round 1 | 688.9 | 21.60 | 24.08 |
+| `multi_turn_tools` final | 335.6 | 23.21 | 24.57 |
+| `long_code_1k` | 469.2 | 26.63 | 26.94 |
+| `deep_math_proof` | 549.5 | 35.04 | 35.68 |
+| `structured_json_spec` | 479.7 | 22.93 | 23.15 |
+
+Mean Decode was `15.88 tok/s` for greedy `W=1`, `28.59 tok/s` for greedy `W=24` and `24.51 tok/s` for seeded `W=24`. Cold startup took `34.2 s`. The `5.49 MiB` engine packaged `284` entries. The reported ranges were `9.42–10.55 GiB` for minimum available memory and `73.8–77.7 °C` for peak VRM temperature.
 
 ### Phase 3c receipts
 

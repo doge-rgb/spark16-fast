@@ -69,10 +69,12 @@ pages, including the new writes, and the committed prefix of each page.
 Copying or accepting data from outside the mirror invalidates the
 affected entries until rewritten. A covered batch runs six BF16 heads
 per rank, skipping 24 query gathers and 24 result scatters. Each rank
-scores short batches locally. Split scoring gathers the selected physical
-indices and reorders them by island position. Local prefill follows the
-owner's prefill reduction order. Larger prefills and uncovered batches
-use the authoritative owner path and refresh in-range writes.
+scores short batches locally. Split replica scoring uses `PairGather`.
+The eight-way path reorders the selected indices by island position.
+Eligible replica prefills default to 16 ways in logical rank order.
+Local prefill follows the owner's prefill reduction order. Larger prefills
+and uncovered batches use [OwnerCache](architecture.md#ownercache-and-prefill-attention)
+and refresh in-range writes.
 
 With replicated KDA F-A and a packed MXFP8 F-B matrix of rank 128,
 the convolution CTA quantizes one F-A row and performs four K32 MMA
@@ -330,8 +332,9 @@ the hidden projection into the existing TX plane. Strip `s+1` is submitted
 before the CPU waits on strip `s` and runs its reduce-scatter. Each strip
 keeps rank-major rows, the unsliced reduction order and zero padding at
 the end of the batch. The GPU assembles the RX strips in projection
-scratch before AttnRes. Split DSA sends the query rows for each scorer
-to both islands with a destination-specific all-to-all.
+scratch before AttnRes. Routed DSA uses an all-to-all to send each
+query slice to both islands in eight-way mode or to a single logical
+rank in 16-way mode.
 
 Eligible single-span KDA prefills run WY on complete 64-row chunks and
 resume the linear recurrence on the remainder. An interior snapshot off
@@ -342,13 +345,14 @@ The first three rows of B read the convolution history written by A.
 ## Verification graphs and lexical drafts
 
 With graphs and OwnerCache enabled and no visual input or layer probes,
-the runner captures exact row counts through 256 for verification and 255
-for prefill. The 96-entry LRU preserves odd widths. Its KDA capacity rounds
+the runner captures exact row counts through 256 for decode and tree
+verification. The 96-entry LRU preserves odd widths. Its KDA capacity rounds
 the largest verification span up to 1, 4, 8, 16, 24 or 32 steps. The
 device reads exact counts and parents from the current metadata. A span
-of two to four nodes therefore stages 6,304 bytes. Large prefill uses
-exact span lengths for packet sizing, which are absent from the graph
-cache key. An unavailable or failed capture falls back to the eager path.
+of two to four nodes therefore stages 6,304 bytes. All contiguous prefills
+run eagerly so short prompts and warm suffixes avoid one-use graph
+instantiation and cache eviction. An unavailable or failed verification
+capture falls back to the eager path.
 
 The runner allocates split-K partials in its state slab before either
 capture mode starts. The allocation survives the capture thread and every
@@ -377,9 +381,11 @@ The driver distributes the selected offset to all ranks. The existing
 21-row proposal suffix already includes the third block's 8,960 bytes
 per K3.1 slot and per snapshot on each rank.
 
-Skipping DSpark requires every active slot to have an exact literal
-suffix of at least six tokens, initial confidence of at least 0.92 and
-enough continuation to cover the draft depth. Each fresh copy is capped
+Each slot can skip DSpark independently when an exact literal suffix
+of at least six tokens has initial confidence of at least 0.92, covers
+the draft depth and fits the pending tap buffer. With
+`S16_PER_SLOT_LEXICAL_BYPASS=0` every active slot must qualify before
+the batch skips drafting. Each fresh copy is capped
 at seven proposed tokens plus the root. Only slots that committed at
 least five outputs on their immediately preceding lexical step can grow
 to 24 rows. A neural step resets that history. A full eight-row hit leaves
@@ -419,9 +425,9 @@ execution while keeping dependent global memory reads behind completion.
 | `S16_LMHEAD_BF16` | Default 1 keeps the target head BF16. Set 0 with `--dense-mxfp8` to share the packed head with DSpark |
 | `S16_MOE_EP2_TP8` | Default 1 on eligible EP8/TP2 packs. Set 0 on all ranks to keep the original layout |
 | `S16_PREFILL_DUAL_MB` | Default 1 pipelines attention and FFN input through routed down, then runs one full expert pass. Set 0 for unsplit or 2 to split the entire layer |
-| `S16_SP16_MIN_ROWS` | Default 64. Rank zero broadcasts the decision. Valid thresholds are 1–256 |
+| `S16_SP16_MIN_ROWS` | Default 64. Rank zero broadcasts the decision. Valid thresholds are 1–512 |
 | `S16_PREFILL_RS_SLICES` | For hybrid and unsplit passes, default 4 from 512 rows. Set 2 to halve the slice count or 0 or 1 to disable |
-| `S16_REDUCE_POOL_THREADS` | GB10 defaults to 7 Cortex-X925 helpers for bulk work. Set 0–8. Jobs below 32,768 elements use at most 3 helpers |
+| `S16_REDUCE_POOL_THREADS` | GB10 defaults to 6 Cortex-X925 helpers for bulk work. Set 0–8. Jobs below 32,768 elements use at most 3 helpers |
 | `S16_AR16_TWOHOP_MAX_BYTES` | Default 7168 selects two hops up to 7 KiB. Set 0 to force three hops |
 | `S16_DIRECT_STEPPED=1` | Publish one whole-pass segment at a time and allow prefix retirement after abort |
 | `S16_REDUCE_POOL_MIN_ELEMS` | Set a common threshold for all reductions. Full reductions default to 4,096 elements |

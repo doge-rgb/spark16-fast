@@ -82,7 +82,7 @@ args=(
   --gpc-clock-mhz 2200 --vrm-pace-c 81.5
 )
 if [[ "$RANK" == 0 ]]; then
-  args+=(--host 0.0.0.0 --allow-remote-bind --port 8199 --http-threads 34 --api-key-env S16_KEY)
+  args+=(--host 0.0.0.0 --allow-remote-bind --port 8199 --http-threads 40 --api-key-env S16_KEY)
 else
   args+=(--worker)
 fi
@@ -90,16 +90,25 @@ fi
 ```
 
 Both `pack_and_distribute.sh` and `cluster_start.sh` default to EP8/TP2
-input shards. The launcher assigns two more HTTP threads than active slots
-so health checks can run at capacity. With the
+input shards. The launcher starts `max_slots + 8` HTTP worker threads
+(40 for 32 slots). Generation requests reserve a worker after the headers
+are parsed and before the body is read. Four workers remain outside the
+generation limit. Headers and body share a 60-second read deadline.
+Cancellation returns HTTP 503 with `request_cancelled` before response
+headers or an SSE error with the same code on an open stream.
+
+With the
 [default in-memory conversion](architecture.md#two-stage-expert-shuffle),
 look for `[moe] ep2_tp8 shuffle complete` and verify `ep_size=2` and
 `moe_tp_size=8` in `/health`. Set `S16_MOE_EP1_TP16=1` for experimental EP1/TP16 or
 `S16_MOE_EP2_TP8=0` for EP8/TP2. Q-A sharding defaults to 1. Use
 `S16_MLA_QA_SHARD=0` to replicate Q-A. With `--dense-mxfp8` the target
-head stays BF16 unless `S16_LMHEAD_BF16=0`. Run protocol revision 10 and
-the same settings on all ranks. Restart the cluster after changes.
+head stays BF16 unless `S16_LMHEAD_BF16=0`. Protocol 11 encodes `RuntimeModes`
+in 21 `uint32_t` words (20 voted controls + `valid`). All ranks must agree
+and report valid settings. Restart the cluster after changes.
 
+When the KV pool exceeds the DSA top-k limit, each production rank reserves
+16 MiB for decode and fallback prefill scoring before the readiness vote.
 The allocation reserve is at least 10 GiB. The runtime threshold is 2 GiB
 below the reserve (8 GiB by default). Three consecutive fresh readings at
 or below that threshold on any rank stop the cluster. A failed memory read
@@ -127,3 +136,35 @@ By default each GPU stores three of the 24 MLA layers and exchanges absorbed que
 - Record first-token latency, generated token counts, cache hits, clock and temperature samples, memory minima and interface counter deltas. Keep credentials, prompts and model output out of receipts.
 - Isolate tenants with a per-tenant `cache_salt` or disable prefix sharing with `--no-prefix-cache`.
 - At shutdown, signal only the tracked coordinator and workers for this deployment. Check that the processes have exited, then repeat the start and health checks. Leave unrelated processes and persistent system settings unchanged.
+
+## 5. Wave 10.6 launch defaults
+
+Set [distributed controls](wave10-pass-a.md#launch-controls) on the launcher so all 16 ranks agree at startup. Contiguous prefills run eagerly, including short prompts and warm suffixes. Decode and speculative verification can reuse whole-pass graphs through 256 rows.
+
+| All ranks | Default | Behavior |
+| --- | --- | --- |
+| `S16_DSA_WAYS` | `auto` | For distributed prefill, request 8 ways through a score stride of 49,152 without a replica. Request 16 above that stride or with an active MLA replica. Override with `8` or `16`. |
+| `S16_DSA_SCORER` | `q8` | Use the Q8 prefill scorer. Set `legacy` for the original scorer. |
+| `S16_DSA_TOPK_MODE` | `radix11` | Use 11/11/10 radix selection for prefill Top-2048. Set `legacy` for byte-wise selection. |
+| `S16_MLA_LONG_MODE` | `auto` | For eligible prefills of at least 256 rows, broadcast if the visible bound fits one packet. Capacity is `min(65,535, scratch_entries)`, where `scratch_entries` is the number of KV entries that fit in the available workspace. Above capacity use owner gather/scatter. Override with `owner` or `broadcast`. |
+| `S16_MLA_REPLICA_TOKENS` | `32768` | Covered short prefills and decode can use a local mirror if memory permits. Set `0` to disable it. |
+| `S16_MOE_W13_PREFETCH` | `1` | Prefetch W13 weights. Set `0` to disable. |
+| `S16_MOE_W13_TILE` | `32` | Keep the 32-column panel. |
+| `S16_KDA_ANCESTOR_MASKS` | `1` | Precompute ancestry masks during tree staging. Set `0` to disable. |
+| `S16_REG_ROUTED_GATHER` | `0` | Stage routed-down gathers. |
+| `S16_RS16_REGISTERED_SHARD_ELEMS` | `163840` | Bound the registered reduce-scatter shard in elements. |
+| `S16_RS16_SWITCH_WAVE` | `auto` | Let the runtime select the switch wave. |
+
+[Rank 0 settings](wave10-pass-b.md#rank-0-settings) apply to the scheduler and HTTP service. Tree caps count the root. The batch budgets and `--max-tree-nodes` remain ceilings.
+
+| Rank 0 only | Default | Behavior |
+| --- | --- | --- |
+| `S16_DECODE_SLOT_CAP` | `auto` | Allow 24 nodes for one active slot, 12 for 2–3, 4 for 4–8, 3 for 9–16 and 2 for 17 or more. Values 1–24 override only the tiers from four slots onward. The launcher rejects `0` and invalid overrides. Direct engine initialization treats them as `auto`. |
+| `S16_DECODE_EXACT_ROWS` | `1` | Consider every feasible verification width. Set `0` to restore multiple-of-eight selection above 32 rows. |
+| `S16_DECODE_BUDGET_8` | `40` | Batch rows at 5–8 active slots. |
+| `S16_DECODE_BUDGET_16` | `64` | Batch rows at 9–16 active slots. |
+| `S16_DECODE_BUDGET_32` | `128` | Batch rows at 17–32 active slots. |
+| `S16_PER_SLOT_LEXICAL_BYPASS` | `1` | Skip neural drafting independently for covered slots. Set `0` to require coverage of all slots. |
+| `S16_PREFILL_FAIR_SCHED` | `1` | Favor short tails and age waiting requests. Set `0` for slot order. |
+| `S16_SSE_PING_SECONDS` | `10` | Send heartbeats on idle streams. Set `0` to disable. |
+| `S16_SYSTEM_MESSAGE_POLICY` | `fold` | Use `chronological` to preserve the order of later system updates. |

@@ -349,7 +349,18 @@ def check_global_kernels_non_stub(rel_path: str, code_no_str: str) -> Tuple[int,
     errors: List[str] = []
     kernel_count = 0
 
-    for m in re.finditer(r"__global__\s+void\s+([A-Za-z0-9_]+)\s*\(", code_no_str):
+    def function_body(open_brace: int) -> str:
+        depth = 1
+        pos = open_brace + 1
+        while pos < len(code_no_str) and depth:
+            depth += (code_no_str[pos] == "{") - (code_no_str[pos] == "}")
+            pos += 1
+        return code_no_str[open_brace + 1:pos - 1].strip()
+
+    # The host syntax pass guards device-only launch bounds. Include
+    # those kernels in the same body audit as unannotated entry points.
+    bounds = r"(?:#ifdef\s+__CUDACC__\s+)?__launch_bounds__\s*\([^()]*\)\s*(?:#endif\s+)?"
+    for m in re.finditer(rf"__global__\s+(?:{bounds})?void\s+([A-Za-z0-9_]+)\s*\(", code_no_str):
         kname = m.group(1)
         # Advance past parameter list (...)
         pos = m.end() - 1
@@ -374,19 +385,20 @@ def check_global_kernels_non_stub(rel_path: str, code_no_str: str) -> Tuple[int,
             continue
 
         kernel_count += 1
-        bstart = pos + 1
-        bdepth = 1
-        pos += 1
-        while pos < len(code_no_str) and bdepth > 0:
-            if code_no_str[pos] == "{":
-                bdepth += 1
-            elif code_no_str[pos] == "}":
-                bdepth -= 1
-            pos += 1
-        body = code_no_str[bstart : pos - 1].strip()
+        body = function_body(pos)
         if not body:
             errors.append(f"{rel_path}: empty __global__ kernel stub: {kname}")
             continue
+
+        # Wide kernels specialize a single inlined body after declaring
+        # their shared tile. Inspect the implementation of such wrappers.
+        wrapper = re.fullmatch(r"__shared__\s+[^;]+;\s*(\w+)<[^;]+>\s*\([^;]*\);", body)
+        if wrapper and "__launch_bounds__" in m.group():
+            callee = wrapper.group(1)
+            impl = re.search(rf"__device__\s+__forceinline__\s+void\s+{callee}\s*\([^;{{}}]*\)\s*{{",
+                             code_no_str)
+            if impl:
+                body = function_body(impl.end() - 1)
 
         # Strip trivial `(void)x;` and `return;` statements to detect fake stubs
         cleaned = re.sub(r"\(\s*void\s*\)\s*[A-Za-z0-9_]+\s*;", "", body)
@@ -536,6 +548,18 @@ def run_selftest(base_texts: Dict[str, str]) -> Tuple[bool, str]:
     if ok3 or not any("stub" in e for e in errs3):
         return False, "selftest failed to catch stub __global__ kernel"
 
+    bounded = """
+template <bool Flag> __device__ __forceinline__ void no_work(int x) { (void)x; }
+__global__
+#ifdef __CUDACC__
+__launch_bounds__(256u)
+#endif
+void bounded_kernel(int x) { __shared__ int tile; no_work<true>(x); }
+"""
+    count, errors = check_global_kernels_non_stub("bounded.cu", bounded)
+    if count != 1 or not any("bounded_kernel" in e for e in errors):
+        return False, "selftest failed to catch launch-bounded device stub"
+
     # Case 4: Injected GPU UAR MMIO
     mut4 = dict(base_texts)
     mut4["kernels/s16_sparse_mla_dsa_sm121.cu"] += "\n__device__ void ring_uar(uint64_t* mlx5_bf) { *mlx5_bf = 1; }\n"
@@ -550,7 +574,7 @@ def run_selftest(base_texts: Dict[str, str]) -> Tuple[bool, str]:
     if ok5 or not any("Strict-NoPE" in e for e in errs5):
         return False, "selftest failed to catch RoPE in Strict-NoPE MLA/DSA"
 
-    return True, "5/5 negative selftests caught cleanly"
+    return True, "6/6 negative selftests caught cleanly"
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -82,6 +82,11 @@ from sim.s16sim import (  # noqa: E402
 )
 
 
+def _documented_defaults(filename: str) -> Dict[str, str]:
+    text = (REPO_ROOT / "docs" / filename).read_text(encoding="utf-8")
+    return dict(re.findall(r"^\| `(S16_\w+)` \| `(\w+)`", text, re.MULTILINE))
+
+
 def _github_slugify(heading: str) -> str:
     """Approximates GitHub Flavored Markdown heading anchor generation."""
     txt = heading.strip()
@@ -467,7 +472,7 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
         plan = subprocess.run(start, env={k: v for k, v in os.environ.items() if k not in defaults},
                               cwd=REPO_ROOT, capture_output=True, text=True, timeout=20, check=True).stdout
         self.assertEqual(plan.count("--ep-size 8 --moe-tp-size 2"), 16)
-        self.assertIn("--http-threads 66", plan)
+        self.assertIn("--http-threads 72", plan)
         self.assertEqual(plan.count("|| exit 1; nohup env"), 16)
         self.assertEqual(plan.count("</dev/null & echo"), 16)
         for name, value in defaults.items():
@@ -495,7 +500,7 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
         probes = subprocess.run(start, env={**os.environ, "S16_ENABLE_PARITY_PROBES": "yes"}, cwd=REPO_ROOT,
                                 capture_output=True, text=True, timeout=20, check=True).stdout
         self.assertEqual(probes.count("S16_ENABLE_PARITY_PROBES=1 "), 16)
-        for name, bad in zip(overrides, ("2", "3", "257", "3", "invalid", "2", "-1", "9",
+        for name, bad in zip(overrides, ("2", "3", "513", "3", "invalid", "2", "-1", "9",
                                          "2", "-1", "1K", "4.0", "2", "2", "bad", "4")):
             proc = subprocess.run(start, env={**os.environ, **overrides, name: bad}, cwd=REPO_ROOT,
                                   capture_output=True, text=True, timeout=20)
@@ -550,6 +555,105 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
         ).stdout
         self.assertIn("s16-parity-harness", bringup_dry)
         self.assertIn("--dlopen", bringup_dry)
+
+    def test_rank0_scheduler_and_http_launcher(self) -> None:
+        start = [str(REPO_ROOT / "scripts" / "cluster_start.sh"), "--dry-run"]
+        # Default, minimum, maximum and invalid values for each coordinator setting.
+        settings = {
+            "S16_DECODE_EXACT_ROWS": ("1", "0", "1", "2"),
+            "S16_DECODE_BUDGET_8": ("40", "8", "256", "7", "257"),
+            "S16_DECODE_BUDGET_16": ("64", "16", "256", "15", "257"),
+            "S16_DECODE_BUDGET_32": ("128", "32", "256", "31", "257"),
+            "S16_DECODE_SLOT_CAP": ("auto", "1", "24", "0", "25", "abc", "01", "-1"),
+            "S16_PER_SLOT_LEXICAL_BYPASS": ("1", "0", "1", "2"),
+            "S16_PREFILL_FAIR_SCHED": ("1", "0", "1", "2"),
+            "S16_SSE_PING_SECONDS": ("10", "0", "300", "-1", "301"),
+            "S16_SYSTEM_MESSAGE_POLICY": ("fold", "fold", "chronological", "other"),
+        }
+        for doc in ("wave10-pass-b.md", "running-spark16.md"):
+            table = _documented_defaults(doc)
+            for name, choices in settings.items():
+                self.assertEqual(table.get(name), choices[0], (doc, name))
+        base = {k: v for k, v in os.environ.items() if k not in settings}
+        keys = {"S16_KEY": "endpoint-private-marker", "S16_ADMIN_KEY": "management-private-marker"}
+        # Exercise both unset and explicitly specified defaults.
+        for i, slots, explicit in ((0, 64, False), (0, 64, True), (1, 1, True), (2, 256, True)):
+            expected = {name: values[i] for name, values in settings.items()}
+            env = {**base, **keys, **(expected if explicit else {})}
+            proc = subprocess.run(start + ["--max-slots", str(slots)], env=env,
+                                  capture_output=True, text=True, check=True, timeout=20)
+            for key in keys.values():
+                self.assertNotIn(key, proc.stdout + proc.stderr)
+            rank0 = next(line for line in proc.stdout.splitlines() if "--rank 0 " in line)
+            self.assertIn(f"--http-threads {slots + 8} ", rank0)
+            for name, value in expected.items():
+                self.assertEqual(proc.stdout.count(f"{name}="), 1)
+                self.assertIn(f"{name}={value} ", rank0)
+        for name, values in settings.items():
+            for bad in ("", values[0] + "x", *values[3:]):
+                proc = subprocess.run(start, env={**base, name: bad}, capture_output=True, text=True, timeout=20)
+                self.assertEqual(proc.returncode, 2, (name, bad))
+                self.assertIn(name, proc.stderr)
+        for bad in (" ", "secret-marker\nsecond", "secret-marker\r"):
+            proc = subprocess.run(start, env={**base, "S16_ADMIN_KEY": bad},
+                                  capture_output=True, text=True, timeout=20)
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("S16_ADMIN_KEY", proc.stderr)
+            self.assertNotIn("secret-marker", proc.stdout + proc.stderr)
+
+    def test_long_prefill_consensus_launcher(self) -> None:
+        start = [str(REPO_ROOT / "scripts" / "cluster_start.sh"), "--dry-run"]
+        settings = {
+            "S16_DSA_WAYS": ("auto", "8", "16"), "S16_DSA_SCORER": ("q8", "legacy"),
+            "S16_DSA_K_PAGES": ("16", "8", "32"), "S16_DSA_TOPK_MODE": ("radix11", "legacy"),
+            "S16_DSA_SCORE_ROWS": ("auto", "8", "16", "32"),
+            "S16_MLA_LONG_MODE": ("auto", "owner", "broadcast"),
+            "S16_REG_ROUTED_GATHER": ("0", "1"), "S16_MOE_W13_PREFETCH": ("1", "0"),
+            "S16_MOE_W13_TILE": ("32", "64"), "S16_KDA_ANCESTOR_MASKS": ("1", "0"),
+            "S16_RS16_REGISTERED_SHARD_ELEMS": ("163840", "262144"),
+            "S16_RS16_SWITCH_WAVE": ("auto", "2", "4"), "S16_SP16_MIN_ROWS": ("64", "257", "512"),
+            "S16_MOE_EP2_TP8": ("1", "0"), "S16_PREFILL_DUAL_MB": ("1", "0", "2"),
+            "S16_PREFILL_RS_SLICES": ("4", "0", "1", "2"), "S16_MOE_TILE_POLICY": ("auto", "narrow", "wide"),
+        }
+        replica = "S16_MLA_REPLICA_TOKENS"
+        base = {k: v for k, v in os.environ.items() if k not in settings}
+        base.pop(replica, None)
+        plan = subprocess.run(start, env=base, capture_output=True, text=True, check=True, timeout=20).stdout
+        self.assertEqual(plan.count("--prefill-chunk 4800 "), 16)
+        self.assertNotIn(f"{replica}=", plan)
+        distributed = _documented_defaults("wave10-pass-a.md")
+        operations = _documented_defaults("running-spark16.md")
+        self.assertEqual(distributed[replica], "32768")
+        self.assertEqual(operations[replica], distributed[replica])
+        for name, choices in settings.items():
+            self.assertEqual(plan.count(f"{name}={choices[0]} "), 16)
+            self.assertEqual(distributed.get(name), choices[0], name)
+            if name in operations:
+                self.assertEqual(operations[name], choices[0], name)
+        settings.update({"S16_PROFILE": ("0", "1"), "S16_PROFILE_ALL_RANKS": ("0", "1")})
+        for i, chunk in enumerate(("2368", "8192", "1"), 1):
+            env = {name: choices[i % len(choices)] for name, choices in settings.items()}
+            env[replica] = ("0", "00089", "32768")[i - 1]
+            plan = subprocess.run(start + ["--prefill-chunk", chunk], env={**base, **env},
+                                  capture_output=True, text=True, check=True, timeout=20).stdout
+            self.assertEqual(plan.count(f"--prefill-chunk {chunk} "), 16)
+            for name, value in env.items():
+                self.assertEqual(plan.count(f"{name}={value} "), 16)
+        for name, choices in settings.items():
+            invalid = ("0", "08") if name == "S16_DSA_WAYS" else ()
+            for bad in ("", choices[0] + "x", "999", *invalid):
+                proc = subprocess.run(start, env={**base, name: bad}, capture_output=True, text=True, timeout=20)
+                self.assertEqual(proc.returncode, 2, (name, bad))
+                self.assertIn(name, proc.stderr)
+        for bad in ("", "abc", "-1", "+1", " 1", "1x", "32769", "18446744073709551616"):
+            proc = subprocess.run(start, env={**base, replica: bad}, capture_output=True, text=True, timeout=20)
+            self.assertEqual(proc.returncode, 2, (replica, bad))
+            self.assertIn(replica, proc.stderr)
+        for args in ([], [""], ["0"], ["-1"], ["8193"], ["012"], ["48k"], ["1 2"]):
+            proc = subprocess.run(start + ["--prefill-chunk", *args], env=base,
+                                  capture_output=True, text=True, timeout=20)
+            self.assertEqual(proc.returncode, 2, args)
+            self.assertIn("--prefill-chunk", proc.stderr)
 
     def test_preflight_and_qualification_offline_selftests(self) -> None:
         pf = subprocess.run(
@@ -657,6 +761,8 @@ class TestCliScriptsAndDocsAudit(unittest.TestCase):
             REPO_ROOT / "docs" / "k2k8-roce-collectives.md",
             REPO_ROOT / "docs" / "speculative-tree-dspark.md",
             REPO_ROOT / "docs" / "running-spark16.md",
+            REPO_ROOT / "docs" / "wave10-pass-a.md",
+            REPO_ROOT / "docs" / "wave10-pass-b.md",
             REPO_ROOT / "docs" / "parity-and-qualification.md",
         ]
         anchors_cache: Dict[Path, Set[str]] = {}

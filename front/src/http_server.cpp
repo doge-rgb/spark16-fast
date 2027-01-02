@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -69,27 +70,39 @@ uint64_t unix_epoch_seconds() noexcept {
     return static_cast<uint64_t>(std::time(nullptr));
 }
 
-void configure_accepted_socket(int fd) noexcept {
+bool configure_accepted_socket(int fd) noexcept {
+    // Darwin can block inside a large send despite MSG_DONTWAIT. Both the
+    // request reader and response writer poll before accessing this socket.
+    const int flags = ::fcntl(fd, F_GETFL);
+    if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return false;
     int one = 1;
 #ifdef SO_NOSIGPIPE
     (void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
     (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    return true;
 }
 
 bool send_all_bytes(int fd, const char* data, size_t len) noexcept {
+    using namespace std::chrono;
+    const auto deadline = steady_clock::now() + seconds(15);
     size_t sent = 0u;
     while (sent < len) {
         struct pollfd pfd{};
         pfd.fd     = fd;
         pfd.events = POLLOUT;
-        const int pr = ::poll(&pfd, 1u, 15000);
+        const auto left = ceil<milliseconds>(deadline - steady_clock::now()).count();
+        if (left <= 0) return false;
+        const int pr = ::poll(&pfd, 1u, static_cast<int>(left));
+        if (pr < 0 && errno == EINTR) continue;
         if (pr <= 0) return false;
         if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) return false;
 
-        const ssize_t n = ::send(fd, data + sent, len - sent, kSendNoSigFlags);
+        // Readiness only promises some space. A blocking send of the full
+        // frame can otherwise wait indefinitely, even after a successful poll.
+        const ssize_t n = ::send(fd, data + sent, len - sent, kSendNoSigFlags | MSG_DONTWAIT);
         if (n < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
             return false;
         }
         if (n == 0) return false;
@@ -112,7 +125,8 @@ bool is_client_socket_disconnected(int fd) noexcept {
     if ((pfd.revents & POLLIN) != 0) {
         char peek_byte = 0;
         const ssize_t n = ::recv(fd, &peek_byte, 1u, MSG_PEEK | MSG_DONTWAIT);
-        if (n == 0) return true; /* Clean TCP FIN from client */
+        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+            return true;
     }
     return false;
 }
@@ -120,10 +134,13 @@ bool is_client_socket_disconnected(int fd) noexcept {
 const char* http_status_reason(int code) noexcept {
     switch (code) {
         case 200: return "OK";
+        case 202: return "Accepted";
         case 400: return "Bad Request";
         case 401: return "Unauthorized";
+        case 403: return "Forbidden";
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
+        case 408: return "Request Timeout";
         case 413: return "Payload Too Large";
         case 500: return "Internal Server Error";
         case 503: return "Service Unavailable";
@@ -155,7 +172,8 @@ bool send_json_error(
     std::string_view err_type,
     std::string_view message,
     bool keep_alive,
-    bool anthropic_style = false)
+    bool anthropic_style = false,
+    std::string_view code = {})
 {
     JsonValue root = JsonValue::make_object();
     if (anthropic_style) {
@@ -168,16 +186,46 @@ bool send_json_error(
         JsonValue e = JsonValue::make_object();
         e.set("message", std::string(message));
         e.set("type", std::string(err_type));
-        e.set("code", status_code);
+        e.set("code", code.empty() ? JsonValue(status_code) : JsonValue(code));
         root.set("error", std::move(e));
     }
     return send_http_response(
         fd, status_code, "application/json; charset=utf-8", root.dump_compact(), keep_alive);
 }
 
+bool send_request_cancelled(int fd, bool keep_alive, bool anthropic = false) {
+    return send_json_error(fd, 503, "request_cancelled", "Request cancelled.",
+                           keep_alive, anthropic, "request_cancelled");
+}
+
+bool send_submit_error(int fd, s16_status_t st, const s16_api_table_t& api,
+                       bool keep_alive, bool anthropic = false) {
+    if (st == S16_ERR_KV_FULL)
+        return send_json_error(fd, 503, "kv_pool_full",
+            "KV pool capacity is insufficient for the prompt and requested maximum output.",
+            keep_alive, anthropic, "kv_pool_full");
+    if (st == S16_ERR_SLOT_FULL)
+        return send_json_error(fd, 503, anthropic ? "overloaded_error" : "slots_full",
+            "All request slots are occupied. Retry when a slot is free.",
+            keep_alive, anthropic, "slots_full");
+    if (st == S16_ERR_NOT_FOUND) return send_request_cancelled(fd, keep_alive, anthropic);
+    return send_json_error(fd, st == S16_ERR_INVALID_ARG ? 400 : 503,
+        anthropic ? "overloaded_error" : "engine_error",
+        std::string("Engine rejected request: ") + (api.status_str ? api.status_str(st) : "error"),
+        keep_alive, anthropic);
+}
+
 class ChunkedSseWriter {
 public:
-    explicit ChunkedSseWriter(int fd) noexcept : fd_(fd) {}
+    ChunkedSseWriter(int fd, uint64_t id, PaceHub& hub, std::condition_variable& cv,
+                     uint32_t ping_seconds) noexcept
+        : fd_(fd), id_(id), hub_(hub), cv_(cv), interval_(ping_seconds) {}
+
+    bool cancel() {
+        hub_.cancel_stream(id_);
+        cv_.notify_one();
+        return false;
+    }
 
     bool begin_headers() {
         static constexpr std::string_view kHdr =
@@ -188,8 +236,21 @@ public:
             "Connection: close\r\n"
             "X-Accel-Buffering: no\r\n"
             "\r\n";
-        started_ = send_all_str(fd_, kHdr);
+        started_ = write_frame(kHdr);
         return started_;
+    }
+
+    bool write_comment(std::string_view comment) {
+        std::string payload = ": ";
+        payload.append(comment);
+        payload.append("\n\n");
+        return write_raw_chunk(payload);
+    }
+
+    bool ping_if_due(bool anthropic = false) {
+        if (!started_ || finished_ || !interval_.count() ||
+            std::chrono::steady_clock::now() - last_write_tp_ < interval_) return true;
+        return anthropic ? write_typed_event("ping", R"({"type":"ping"})") : write_comment("ping");
     }
 
     bool write_data_only(std::string_view data_line) {
@@ -211,61 +272,130 @@ public:
     bool finish() {
         if (!started_ || finished_) return true;
         finished_ = true;
-        return send_all_str(fd_, "0\r\n\r\n");
+        return write_frame("0\r\n\r\n");
     }
 
 private:
+    bool write_frame(std::string_view bytes) {
+        if (!send_all_str(fd_, bytes)) return cancel();
+        last_write_tp_ = std::chrono::steady_clock::now();
+        return true;
+    }
+
     bool write_raw_chunk(std::string_view payload) {
         if (payload.empty()) return true;
         char hex_buf[32];
         const int n = std::snprintf(hex_buf, sizeof(hex_buf), "%zx\r\n", payload.size());
-        if (n <= 0) return false;
+        if (n <= 0) return cancel();
         std::string frame;
         frame.reserve(static_cast<size_t>(n) + payload.size() + 2u);
         frame.append(hex_buf, static_cast<size_t>(n));
         frame.append(payload);
         frame.append("\r\n");
-        return send_all_str(fd_, frame);
+        return write_frame(frame);
     }
 
     int  fd_;
+    uint64_t id_;
+    PaceHub& hub_;
+    std::condition_variable& cv_;
+    std::chrono::seconds interval_;
+    std::chrono::steady_clock::time_point last_write_tp_{};
     bool started_  = false;
     bool finished_ = false;
 };
 
+// The driver retires completed requests before publishing the last token.
+// If a handler exits early (including an exception), request a reset.
+struct StreamCleanup {
+    PaceHub& hub;
+    std::condition_variable& cv;
+    uint64_t id;
+    ~StreamCleanup() noexcept {
+        try {
+            if (hub.cancel_stream(id)) cv.notify_one();
+        } catch (...) {
+            // Enqueuing the reset may allocate while unwinding a handler.
+        }
+    }
+};
+
+bool is_generation_request(const HttpRequest& req) {
+    return req.method == "POST" && (req.path == "/v1/chat/completions" ||
+           req.path == "/v1/responses" || req.path == "/v1/messages");
+}
+
+// Hold the reservation from the end of headers through the response, including
+// uploads, admission and SSE. Release it on every exit, even on a partial read.
 struct PendingPost {
     std::atomic<uint64_t>& count;
+    std::atomic<uint32_t>& workers;
+    uint32_t max_generation_workers;
     bool active = false;
-    ~PendingPost() { if (active) --count; }
+    bool generation = false;
+
+    bool begin(const HttpRequest& req) {
+        if (req.method != "POST") return true;
+        if (is_generation_request(req)) {
+            auto n = workers.load();
+            do {
+                if (n >= max_generation_workers) return false;
+            } while (!workers.compare_exchange_weak(n, n + 1u));
+            generation = true;
+        }
+        ++count;
+        active = true;
+        return true;
+    }
+    ~PendingPost() {
+        if (generation) --workers;
+        if (active) --count;
+    }
 };
 
 /* Reads one complete HTTP/1.1 request (supports Content-Length and Transfer-Encoding: chunked) */
 template <typename OnData>
-bool read_http_request(int fd, std::string& rx_buf, HttpRequest& out_req, int timeout_ms,
-                       PendingPost& post, OnData on_data) {
-    if (!rx_buf.empty()) on_data(); // Pipelined request already buffered.
+bool read_http_request(int fd, std::string& rx_buf, HttpRequest& out_req, int header_idle_ms,
+                       uint32_t read_timeout_ms, PendingPost& post, OnData on_data) {
+    using namespace std::chrono;
+    const auto deadline = steady_clock::now() + milliseconds(read_timeout_ms);
+    bool received_data = !rx_buf.empty();
+    if (received_data) on_data(); // Pipelined request already buffered.
     out_req = HttpRequest{};
 
+    auto timeout = [&] {
+        // An idle keep-alive socket has no request to answer.
+        if (received_data) (void)send_http_response(fd, 408, "text/plain", "Request timeout", false);
+        return false;
+    };
     auto recv_more = [&](int wait_ms) -> bool {
-        struct pollfd pfd{};
-        pfd.fd     = fd;
-        pfd.events = POLLIN;
-        const int pr = ::poll(&pfd, 1u, wait_ms);
-        if (pr <= 0) return false;
-        char tmp[8192];
-        const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
-        if (n <= 0) return false;
-        on_data();
-        rx_buf.append(tmp, static_cast<size_t>(n));
-        return true;
+        const auto until = std::min(deadline, steady_clock::now() + milliseconds(wait_ms));
+        for (;;) {
+            const auto left = ceil<milliseconds>(until - steady_clock::now()).count();
+            if (left <= 0) return timeout();
+            pollfd pfd{fd, POLLIN, 0};
+            const int pr = ::poll(&pfd, 1u, static_cast<int>(left));
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr == 0 || steady_clock::now() >= deadline) return timeout();
+            if (pr < 0) return false;
+            char tmp[8192];
+            const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+            if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+            if (n <= 0) return false;
+            received_data = true;
+            on_data();
+            rx_buf.append(tmp, static_cast<size_t>(n));
+            return true;
+        }
     };
 
     size_t hdr_end = rx_buf.find("\r\n\r\n");
     while (hdr_end == std::string::npos) {
         if (rx_buf.size() > kMaxHttpHeaderBytes) return false;
-        if (!recv_more(timeout_ms)) return false;
+        if (!recv_more(header_idle_ms)) return false;
         hdr_end = rx_buf.find("\r\n\r\n");
     }
+    if (hdr_end > kMaxHttpHeaderBytes) return false;
 
     const std::string_view header_block(rx_buf.data(), hdr_end);
     const size_t line1_end = header_block.find("\r\n");
@@ -306,12 +436,15 @@ bool read_http_request(int fd, std::string& rx_buf, HttpRequest& out_req, int ti
 
     rx_buf.erase(0u, hdr_end + 4u);
 
-    if (out_req.method == "POST") {
-        ++post.count;
-        post.active = true;
+    if (!post.begin(out_req)) {
+        // Never invite an upload or reuse the socket with an unread body.
+        const bool anthropic = out_req.path == "/v1/messages";
+        (void)send_json_error(fd, 503, anthropic ? "overloaded_error" : "slots_full",
+            "HTTP generation workers are busy. Retry later.", false, anthropic, "slots_full");
+        return false;
     }
     if (to_lower(out_req.header("expect")) == "100-continue") {
-        (void)send_all_str(fd, "HTTP/1.1 100 Continue\r\n\r\n");
+        if (!send_all_str(fd, "HTTP/1.1 100 Continue\r\n\r\n")) return false;
     }
 
     const std::string te = to_lower(out_req.header("transfer-encoding"));
@@ -319,9 +452,11 @@ bool read_http_request(int fd, std::string& rx_buf, HttpRequest& out_req, int ti
         while (true) {
             size_t crlf = rx_buf.find("\r\n");
             while (crlf == std::string::npos) {
+                if (rx_buf.size() > kMaxHttpHeaderBytes) return false;
                 if (!recv_more(15000)) return false;
                 crlf = rx_buf.find("\r\n");
             }
+            if (crlf > kMaxHttpHeaderBytes) return false;
             std::string size_line = rx_buf.substr(0u, crlf);
             const size_t semi = size_line.find(';');
             if (semi != std::string::npos) size_line.resize(semi);
@@ -349,7 +484,7 @@ bool read_http_request(int fd, std::string& rx_buf, HttpRequest& out_req, int ti
             out_req.body.append(rx_buf.data(), chunk_sz);
             rx_buf.erase(0u, chunk_sz + 2u);
         }
-        return true;
+        return steady_clock::now() < deadline || timeout();
     }
 
     const std::string cl_str = out_req.header("content-length");
@@ -365,7 +500,7 @@ bool read_http_request(int fd, std::string& rx_buf, HttpRequest& out_req, int ti
         out_req.body.assign(rx_buf.data(), cl);
         rx_buf.erase(0u, cl);
     }
-    return true;
+    return steady_clock::now() < deadline || timeout();
 }
 
 /* Extracts thinking & effort settings from OpenAI / SGLang / vLLM request body fields */
@@ -493,23 +628,38 @@ bool parse_tool_options(const JsonValue& body, const std::vector<ChatMessage>& h
     return true;
 }
 
-/* Clients can append system updates between a call and its result. Keep
- * the result adjacent to the assistant, without moving dynamic declarations. */
-void fold_system_messages(std::vector<ChatMessage>& messages) {
+bool ordinary_system(const ChatMessage& message) {
+    return message.role == "system" && !message.dynamic_tools.size() && message.name.empty();
+}
+
+void apply_system_message_policy(std::vector<ChatMessage>& messages, bool chronological) {
+    const auto fold_end = chronological
+        ? std::find_if_not(messages.begin(), messages.end(), ordinary_system)
+        : messages.end();
     std::string instructions;
-    std::erase_if(messages, [&](const ChatMessage& message) {
-        if (message.role != "system" || message.dynamic_tools.size() || !message.name.empty()) {
-            return false;
-        }
+    messages.erase(std::remove_if(messages.begin(), fold_end, [&](const ChatMessage& message) {
+        if (!ordinary_system(message)) return false;
         if (!instructions.empty()) instructions += '\n';
         instructions += message.flattened_text();
         return true;
-    });
+    }), fold_end);
     if (!instructions.empty()) {
         ChatMessage system;
         system.role = "system";
         system.content = std::move(instructions);
         messages.insert(messages.begin(), std::move(system));
+    }
+    if (!chronological) return;
+
+    // XTML sorts only contiguous tool results by call ID. Defer intervening
+    // updates in order, stopping at named systems and dynamic declarations.
+    auto it = messages.begin();
+    while (it != messages.end()) {
+        const auto& turn = *it++;
+        if (turn.role != "assistant" || turn.tool_calls.empty()) continue;
+        const auto first = it;
+        while (it != messages.end() && (it->role == "tool" || ordinary_system(*it))) ++it;
+        std::stable_partition(first, it, [](const ChatMessage& m) { return m.role == "tool"; });
     }
 }
 
@@ -863,6 +1013,20 @@ std::string HttpRequest::header(std::string_view lower_name) const {
  * 2. HttpServer Lifecycle, Engine Driver Thread & POSIX Socket Pool
  * ============================================================================ */
 
+uint32_t HttpServerConfig::ping_seconds_from_env() noexcept {
+    const char* raw = std::getenv("S16_SSE_PING_SECONDS");
+    if (!raw || !*raw) return 10u;
+    char* end = nullptr;
+    const long seconds = std::strtol(raw, &end, 10);
+    if (*end || end == raw) return 10u;
+    return static_cast<uint32_t>(std::clamp(seconds, 0L, 300L));
+}
+
+std::string HttpServerConfig::admin_key_from_env() {
+    const char* value = std::getenv("S16_ADMIN_KEY");
+    return value ? value : "";
+}
+
 HttpServer::HttpServer(
     const s16_api_table_t& api,
     s16_engine_t* engine,
@@ -874,10 +1038,17 @@ HttpServer::HttpServer(
       think_cache_(cfg.think_lru_capacity),
       response_store_(cfg.response_store_capacity)
 {
+    if (const char* policy = std::getenv("S16_SYSTEM_MESSAGE_POLICY")) {
+        chronological_system_messages_ = std::string_view(policy) == "chronological";
+    }
     std::memset(&engine_info_, 0, sizeof(engine_info_));
     if (engine_ && api_.engine_info) {
         (void)api_.engine_info(engine_, &engine_info_);
     }
+    cfg_.sse_ping_seconds = std::min(cfg_.sse_ping_seconds, 300u);
+    const uint32_t slots = std::clamp(engine_info_.max_slots, 1u, S16_MAX_SLOTS);
+    cfg_.http_threads = std::clamp(cfg_.http_threads, slots + HttpServerConfig::worker_headroom,
+                                   S16_MAX_SLOTS + HttpServerConfig::worker_headroom);
     if (engine_info_.vocab_size == 0u) {
         engine_info_.vocab_size = S16_K31_VOCAB_SIZE;
     }
@@ -972,7 +1143,7 @@ bool HttpServer::start(std::string* out_err) {
     running_.store(true, std::memory_order_release);
 
     driver_thread_ = std::thread(&HttpServer::driver_thread_main, this);
-    const uint32_t nworkers = std::clamp<uint32_t>(cfg_.http_threads, 1u, S16_MAX_SLOTS + 2u);
+    const uint32_t nworkers = cfg_.http_threads;
     worker_threads_.reserve(nworkers);
     for (uint32_t i = 0u; i < nworkers; ++i) {
         worker_threads_.emplace_back(&HttpServer::http_worker_main, this);
@@ -1060,8 +1231,22 @@ void HttpServer::driver_thread_main() {
     std::unordered_set<uint64_t> in_flight;
     auto cancel_active = [&](uint64_t id) {
         const auto status = api_.engine_cancel ? api_.engine_cancel(engine_, id) : S16_ERR_INTERNAL;
+        if (status == S16_ERR_NOT_FOUND) return S16_OK; // Completed in a concurrent step.
         latch_failure(status);
         return status;
+    };
+    auto drain_cancellations = [&] {
+        // A distributed reset can take long enough for more cancels to arrive.
+        while (fatal_status_.load() == S16_OK) {
+            const auto ids = pace_hub_.drain_pending_cancellations();
+            if (ids.empty()) break;
+            for (const auto id : ids) {
+                if (!in_flight.contains(id)) continue;
+                if (cancel_active(id) != S16_OK) return;
+                in_flight.erase(id);
+                pace_hub_.close_stream(id);
+            }
+        }
     };
     // Each slot can accept its entire verify path in the same step.
     const uint32_t slots = std::clamp(engine_info_.max_slots, 1u, S16_MAX_SLOTS);
@@ -1079,6 +1264,7 @@ void HttpServer::driver_thread_main() {
             }
             pending.swap(driver_queue_);
         }
+        drain_cancellations();
 
         // Re-drain a short prefill burst once, including when other slots
         // are decoding. Bound the window by available slots on this step.
@@ -1103,6 +1289,14 @@ void HttpServer::driver_thread_main() {
             }
 
             s16_status_t st = fatal_status_.load();
+            if (st == S16_OK) {
+                // A reader may time out and leave while we hold this batch.
+                // Serialize the final socket check with that reader detaching,
+                // and never touch its fd again after this point.
+                std::lock_guard lk(driver_mu_);
+                if (sub->stream->is_cancelled() || is_client_socket_disconnected(sub->client_fd))
+                    st = S16_ERR_NOT_FOUND;
+            }
             if (st == S16_OK && !sub->image_refs.empty() &&
                 (!api_.engine_submit_multimodal || sub->image_refs.size() != sub->prepared_images.size()))
                 st = S16_ERR_INVALID_ARG;
@@ -1122,6 +1316,8 @@ void HttpServer::driver_thread_main() {
                     &sub->opts);
             }
 
+            const bool admitted = st == S16_OK;
+            if (admitted && sub->stream->is_cancelled()) st = S16_ERR_NOT_FOUND;
             {
                 std::lock_guard lk(driver_mu_);
                 --in_flight_parsing_connections_;
@@ -1132,18 +1328,26 @@ void HttpServer::driver_thread_main() {
                 !sub->grammar_schema_utf8.empty() &&
                 api_.set_request_grammar != nullptr &&
                 (engine_info_.capabilities & S16_CAP_JSON_GRAMMAR) != 0ULL) {
-                const s16_status_t gst = api_.set_request_grammar(
+                st = api_.set_request_grammar(
                     engine_,
                     sub->request_id,
                     sub->grammar_schema_utf8.data(),
                     static_cast<uint32_t>(sub->grammar_schema_utf8.size()));
-                if (gst != S16_OK) {
-                    const auto cancelled = cancel_active(sub->request_id);
-                    st = cancelled == S16_OK ? gst : cancelled;
-                }
             }
 
-            if (st == S16_ERR_RDMA_FAULT) latch_failure(st);
+            // Atomically publish admission only if no cancellation overtook
+            // submit or grammar binding. Roll back allocated slots on the
+            // driver thread, using the same distributed reset as live cancels.
+            if (st == S16_OK && !pace_hub_.mark_running(sub->request_id)) st = S16_ERR_NOT_FOUND;
+            // A failed local staging operation or rolled-back vision vote
+            // can return INTERNAL without poisoning the cluster. Reset faults
+            // always latch, as do internal failures after slot allocation.
+            if (st == S16_ERR_RDMA_FAULT || (admitted && st == S16_ERR_INTERNAL)) latch_failure(st);
+            if (!admitted && st == S16_ERR_INTERNAL) refresh_metrics();
+            if (admitted && st != S16_OK && fatal_status_.load() == S16_OK) {
+                const auto reset = cancel_active(sub->request_id);
+                if (reset != S16_OK) st = reset;
+            }
             if (st == S16_OK) {
                 in_flight.insert(sub->request_id);
             } else {
@@ -1182,28 +1386,20 @@ void HttpServer::driver_thread_main() {
             }
         }
 
-        /* 2. Drain cancellations from disconnected HTTP/SSE clients */
-        const std::vector<uint64_t> cancels = pace_hub_.drain_pending_cancellations();
-        for (uint64_t rid : cancels) {
-            if (!in_flight.contains(rid)) continue;
-            if (fatal_status_.load() != S16_OK || cancel_active(rid) != S16_OK) break;
-            in_flight.erase(rid);
+        if (stop_flag_.load(std::memory_order_acquire)) break;
+        if (!in_flight.empty() && api_.set_pace_deadline_us && fatal_status_.load() == S16_OK) {
+            const uint64_t dl = pace_hub_.earliest_starvation_deadline_us();
+            (void)api_.set_pace_deadline_us(engine_, dl);
         }
 
-        if (stop_flag_.load(std::memory_order_acquire)) break;
-
-        /* 3. Step active engine batch or run idle tick */
+        // A cancellation may also arrive during coalescing or pace setup.
+        drain_cancellations();
         if (fatal_status_.load() != S16_OK) {
             for (uint64_t rid : in_flight) pace_hub_.close_stream(rid);
             in_flight.clear();
             continue;
         }
         if (!in_flight.empty()) {
-            if (api_.set_pace_deadline_us != nullptr) {
-                const uint64_t dl = pace_hub_.earliest_starvation_deadline_us();
-                (void)api_.set_pace_deadline_us(engine_, dl);
-            }
-
             uint32_t num_out = 0u;
             latch_failure(api_.engine_step(
                 engine_,
@@ -1272,8 +1468,11 @@ void HttpServer::accept_thread_main() {
             if (stop_flag_.load(std::memory_order_acquire)) break;
             continue;
         }
+        if (!configure_accepted_socket(cfd)) {
+            ::close(cfd);
+            continue;
+        }
         begin_parsing();
-        configure_accepted_socket(cfd);
 
         {
             std::lock_guard<std::mutex> lk(conn_mu_);
@@ -1320,9 +1519,11 @@ void HttpServer::handle_client_connection(int client_fd) {
     while (keep_alive && !stop_flag_.load(std::memory_order_acquire)) {
         HttpRequest req;
         const int wait_ms = (reqs_on_conn == 0u) ? 10000 : 2000;
-        PendingPost post{unfinished_posts_};
+        // Keep four workers available for probes and management even during uploads.
+        PendingPost post{unfinished_posts_, generation_workers_, cfg_.http_threads - 4u};
         try {
-            if (!read_http_request(client_fd, rx_buf, req, wait_ms, post, [&] { parsing.begin(); })) break;
+            if (!read_http_request(client_fd, rx_buf, req, wait_ms, cfg_.request_read_timeout_ms,
+                                   post, [&] { parsing.begin(); })) break;
         } catch (const std::exception&) {
             (void)send_all_str(client_fd, "HTTP/1.1 400 Bad Request\r\n"
                                           "Connection: close\r\nContent-Length: 0\r\n\r\n");
@@ -1335,8 +1536,7 @@ void HttpServer::handle_client_connection(int client_fd) {
         if (conn_hdr == "close" || req.http_version == "HTTP/1.0") {
             keep_alive = false;
         }
-        if (req.method != "POST" || (req.path != "/v1/chat/completions" &&
-            req.path != "/v1/responses" && req.path != "/v1/messages")) parsing.finish();
+        if (!post.generation) parsing.finish();
         if (!dispatch_http_request(client_fd, req, keep_alive, parsing)) break;
         parsing.finish(); // Validation/authentication failure on a persistent connection.
     }
@@ -1350,16 +1550,21 @@ bool HttpServer::dispatch_http_request(
 {
     const bool is_anthropic = (req.path.substr(0u, 12u) == "/v1/messages");
 
-    /* Optional API Key Authentication (allow `/health` unauthenticated for liveness probes) */
-    if (!cfg_.api_key.empty() && req.path != "/health") {
+    const bool management = req.path == "/v1/requests" || req.path == "/v1/cancel";
+    const auto& key = management && !cfg_.admin_key.empty() ? cfg_.admin_key : cfg_.api_key;
+    if (management && key.empty()) {
+        return send_json_error(client_fd, 403, "permission_error",
+            "Management endpoints require API key authentication", inout_keep_alive);
+    }
+    if (!key.empty() && req.path != "/health") {
         bool authed = false;
         const std::string auth = req.header("authorization");
         if (auth.size() > 7u && to_lower(std::string_view(auth).substr(0u, 7u)) == "bearer ") {
-            if (trim_sv(std::string_view(auth).substr(7u)) == cfg_.api_key) {
+            if (trim_sv(std::string_view(auth).substr(7u)) == key) {
                 authed = true;
             }
         }
-        if (!authed && req.header("x-api-key") == cfg_.api_key) {
+        if (!authed && req.header("x-api-key") == key) {
             authed = true;
         }
         if (!authed) {
@@ -1378,18 +1583,25 @@ bool HttpServer::dispatch_http_request(
     if (req.method == "GET" && req.path == "/metrics") {
         return handle_get_metrics(client_fd, req, inout_keep_alive);
     }
-    if (req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/v1/tokenize")) {
+    if (req.method == "GET" && req.path == "/v1/requests") {
+        return handle_get_requests(client_fd, inout_keep_alive);
+    }
+    if (req.method == "POST" && req.path == "/v1/cancel") {
+        return handle_post_cancel(client_fd, req, inout_keep_alive);
+    }
+    if (req.method == "POST" && req.path == "/v1/tokenize") {
         return handle_post_chat_completions(client_fd, req, inout_keep_alive, parsing);
     }
-    if (req.method == "POST" && req.path == "/v1/responses") {
-        return handle_post_responses(client_fd, req, inout_keep_alive, parsing);
+    if (is_generation_request(req)) {
+        if (req.path == "/v1/responses")
+            return handle_post_responses(client_fd, req, inout_keep_alive, parsing);
+        if (req.path == "/v1/messages")
+            return handle_post_anthropic_messages(client_fd, req, inout_keep_alive, parsing);
+        return handle_post_chat_completions(client_fd, req, inout_keep_alive, parsing);
     }
     if ((req.method == "GET" || req.method == "DELETE") &&
         req.path.substr(0u, 14u) == "/v1/responses/" && req.path.size() > 14u) {
         return handle_get_or_delete_response(client_fd, req, inout_keep_alive);
-    }
-    if (req.method == "POST" && req.path == "/v1/messages") {
-        return handle_post_anthropic_messages(client_fd, req, inout_keep_alive, parsing);
     }
     if (req.method == "POST" && req.path == "/v1/messages/count_tokens") {
         return handle_post_anthropic_count_tokens(client_fd, req, inout_keep_alive);
@@ -1399,6 +1611,56 @@ bool HttpServer::dispatch_http_request(
         client_fd, 404, "not_found_error",
         "Unknown endpoint: " + req.method + " " + req.path,
         inout_keep_alive, is_anthropic);
+}
+
+bool HttpServer::handle_get_requests(int client_fd, bool keep_alive) {
+    auto requests = pace_hub_.requests();
+    std::sort(requests.begin(), requests.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+    const auto now = std::chrono::steady_clock::now();
+    JsonValue rows = JsonValue::make_array();
+    for (const auto& r : requests) {
+        const char* state = r.state == PaceHub::State::queued ? "queued" :
+                            r.state == PaceHub::State::running ? "running" : "cancelling";
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - r.ready_at);
+        rows.push_back(JsonValue::make_object({
+            {"request_id", "req_" + std::to_string(r.id)}, {"id", r.id}, {"state", state},
+            {"endpoint", r.endpoint}, {"elapsed_ms", static_cast<uint64_t>(elapsed.count())},
+            {"prompt_tokens", r.prompt_tokens}, {"stream", r.stream}}));
+    }
+    const auto body = JsonValue::make_object({{"requests", std::move(rows)}});
+    return send_http_response(client_fd, 200, "application/json; charset=utf-8", body.dump_compact(), keep_alive);
+}
+
+bool HttpServer::handle_post_cancel(int client_fd, const HttpRequest& req, bool keep_alive) {
+    auto invalid = [&] {
+        return send_json_error(client_fd, 400, "invalid_request_error",
+            "Supply a positive request_id (integer or req_<id>) or all=true.", keep_alive);
+    };
+    JsonValue body;
+    if (!JsonValue::parse(req.body, body) || !body.is_object() || body.size() != 1u) return invalid();
+    JsonValue reply = JsonValue::make_object({{"status", "cancelling"}});
+    if (body.get_or_null("all").as_bool()) {
+        reply.set("all", true);
+        reply.set("count", static_cast<uint64_t>(pace_hub_.cancel_all()));
+    } else {
+        const auto& value = body.get_or_null("request_id");
+        uint64_t id = 0;
+        if (value.is_int()) {
+            id = value.as_uint64();
+        } else if (value.is_string()) {
+            std::string_view raw = value.as_string();
+            if (!raw.starts_with("req_")) return invalid();
+            raw.remove_prefix(4u);
+            const auto [ptr, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), id);
+            if (ec != std::errc{} || ptr != raw.data() + raw.size()) return invalid();
+        }
+        if (!id) return invalid();
+        if (!pace_hub_.cancel_stream(id))
+            return send_json_error(client_fd, 404, "not_found_error", "Request is not active.", keep_alive);
+        reply.set("request_id", "req_" + std::to_string(id));
+    }
+    driver_cv_.notify_one();
+    return send_http_response(client_fd, 202, "application/json; charset=utf-8", reply.dump_compact(), keep_alive);
 }
 
 uint64_t HttpServer::pending_requests() {
@@ -1436,6 +1698,8 @@ s16_metrics_t HttpServer::snapshot_metrics(uint64_t* sensor_ms) const {
 
 s16_status_t HttpServer::submit_to_driver(
     ParsingConnection& preparing,
+    int client_fd,
+    const std::string& endpoint,
     uint64_t req_id,
     XtmlEncodedPrompt&& encoded,
     const s16_submit_opts_t& opts,
@@ -1449,9 +1713,8 @@ s16_status_t HttpServer::submit_to_driver(
     }
     PacedStreamConfig pcfg{};
     pcfg.smooth_sse_bursts = smooth_sse && cfg_.smooth_sse_pacing;
-    out_stream = pace_hub_.register_stream(req_id, pcfg);
-
     auto sub = std::make_unique<DriverSubmission>();
+    sub->client_fd           = client_fd;
     sub->request_id          = req_id;
     sub->token_ids           = std::move(encoded.token_ids);
     sub->prepared_images     = std::move(encoded.prepared_images);
@@ -1465,23 +1728,44 @@ s16_status_t HttpServer::submit_to_driver(
     std::future<s16_status_t> fut = sub->submit_promise.get_future();
     {
         std::lock_guard<std::mutex> lk(driver_mu_);
-        if (stop_flag_.load(std::memory_order_acquire)) {
-            pace_hub_.unregister_stream(req_id);
-            out_stream.reset();
-            return S16_ERR_INTERNAL;
-        }
+        if (stop_flag_.load(std::memory_order_acquire)) return S16_ERR_INTERNAL;
         sub->ready_at = std::chrono::steady_clock::now();
+        const PaceHub::RequestInfo info{req_id, sub->ready_at, endpoint,
+                                        encoded.reported_prompt_tokens, smooth_sse};
         driver_queue_.push_back(std::move(sub));
+        try {
+            out_stream = pace_hub_.register_stream(info, pcfg);
+            driver_queue_.back()->stream = out_stream;
+        } catch (...) {
+            driver_queue_.pop_back();
+            throw;
+        }
         preparing.active = false;
     }
     driver_cv_.notify_one();
 
-    const s16_status_t st = fut.get();
-    if (st != S16_OK) {
-        pace_hub_.unregister_stream(req_id);
-        out_stream.reset();
+    while (fut.wait_for(std::chrono::milliseconds(200)) != std::future_status::ready) {
+        if (out_stream->is_cancelled() || is_client_socket_disconnected(client_fd)) {
+            std::unique_ptr<DriverSubmission> dropped;
+            {
+                std::lock_guard lk(driver_mu_);
+                pace_hub_.cancel_stream(req_id);
+                // Reclaim queued payloads even during a long engine step.
+                // After a swap the driver owns both the payload and the count.
+                const auto it = std::find_if(driver_queue_.begin(), driver_queue_.end(),
+                    [&](const auto& queued) { return queued->request_id == req_id; });
+                if (it != driver_queue_.end()) {
+                    dropped = std::move(*it);
+                    driver_queue_.erase(it);
+                    --in_flight_parsing_connections_;
+                    pace_hub_.close_stream(req_id);
+                }
+            }
+            driver_cv_.notify_one();
+            return S16_ERR_NOT_FOUND;
+        }
     }
-    return st;
+    return fut.get();
 }
 
 /* ============================================================================
@@ -1688,7 +1972,7 @@ bool HttpServer::handle_post_chat_completions(
         return send_json_error(client_fd, 400, "invalid_request_error", parse_err, keep_alive);
     }
 
-    fold_system_messages(messages);
+    apply_system_message_policy(messages, chronological_system_messages_);
     XtmlEncodedPrompt encoded;
     if (!encode_xtml_prompt(tokenizer_, messages, xopts, &think_cache_, encoded, &parse_err)) {
         return send_json_error(client_fd, 400, "invalid_request_error", parse_err, keep_alive);
@@ -1723,21 +2007,10 @@ bool HttpServer::handle_post_chat_completions(
     const uint32_t reported_prompt_toks = encoded.reported_prompt_tokens;
     std::shared_ptr<PaceStreamHandle> stream;
     const s16_status_t sub_st = submit_to_driver(
-        preparing, req_id, std::move(encoded), sopts, std::move(grammar_schema_str), is_stream, stream);
-    if (sub_st != S16_OK) {
-        const int http_code = (sub_st == S16_ERR_INVALID_ARG) ? 400 : 503;
-        return send_json_error(
-            client_fd, http_code, "engine_error",
-            std::string("Engine rejected request: ") +
-                (api_.status_str ? api_.status_str(sub_st) : "error"),
-            keep_alive);
-    }
-
-    struct StreamCleanup {
-        PaceHub& hub;
-        uint64_t id;
-        ~StreamCleanup() { hub.unregister_stream(id); }
-    } cleanup{pace_hub_, req_id};
+        preparing, client_fd, req.path, req_id, std::move(encoded), sopts,
+        std::move(grammar_schema_str), is_stream, stream);
+    if (sub_st != S16_OK) return send_submit_error(client_fd, sub_st, api_, keep_alive);
+    StreamCleanup cleanup{pace_hub_, driver_cv_, req_id};
 
     XtmlStreamParser xparser(
         tokenizer_,
@@ -1795,6 +2068,8 @@ bool HttpServer::handle_post_chat_completions(
             s16_step_token_t st_tok{};
             const auto pop_res = stream->pop_next(st_tok, 200u);
             if (pop_res == PaceStreamHandle::PopStatus::kTimeout) continue;
+            if (pop_res == PaceStreamHandle::PopStatus::kCancelled)
+                return send_request_cancelled(client_fd, keep_alive);
             if (pop_res != PaceStreamHandle::PopStatus::kToken)
                 return send_json_error(client_fd, 500, "engine_error", "Engine stream closed before completion", keep_alive);
 
@@ -1877,12 +2152,9 @@ bool HttpServer::handle_post_chat_completions(
 
     /* Streaming SSE (`stream: true`) */
     keep_alive = false;
-    ChunkedSseWriter sse(client_fd);
-    if (!sse.begin_headers()) {
-        pace_hub_.cancel_stream(req_id);
-        driver_cv_.notify_one();
-        return false;
-    }
+    ChunkedSseWriter sse(client_fd, req_id, pace_hub_, driver_cv_, cfg_.sse_ping_seconds);
+    if (stream->is_cancelled()) return send_request_cancelled(client_fd, keep_alive);
+    if (!sse.begin_headers()) return false;
 
     auto make_chunk_envelope = [&](JsonValue delta, const char* finish_reason) -> std::string {
         JsonValue ch = JsonValue::make_object();
@@ -1909,11 +2181,7 @@ bool HttpServer::handle_post_chat_completions(
         JsonValue role_delta = JsonValue::make_object();
         role_delta.set("role", "assistant");
         role_delta.set("content", "");
-        if (!sse.write_data_only(make_chunk_envelope(std::move(role_delta), nullptr))) {
-            pace_hub_.cancel_stream(req_id);
-            driver_cv_.notify_one();
-            return false;
-        }
+        if (!sse.write_data_only(make_chunk_envelope(std::move(role_delta), nullptr))) return false;
     }
 
     auto emit_step_out = [&](const XtmlStreamStepOutput& step_out) -> bool {
@@ -1952,17 +2220,21 @@ bool HttpServer::handle_post_chat_completions(
     };
 
     while (true) {
-        if (is_client_socket_disconnected(client_fd)) {
-            pace_hub_.cancel_stream(req_id);
-            driver_cv_.notify_one();
-            return false;
-        }
+        if (is_client_socket_disconnected(client_fd)) return sse.cancel();
         s16_step_token_t st_tok{};
         const auto pop_res = stream->pop_next(st_tok, 200u);
-        if (pop_res == PaceStreamHandle::PopStatus::kTimeout) continue;
+        if (pop_res == PaceStreamHandle::PopStatus::kTimeout) {
+            if (!sse.ping_if_due()) return false;
+            continue;
+        }
+        if (pop_res == PaceStreamHandle::PopStatus::kCancelled) {
+            return sse.write_data_only(
+                R"({"error":{"type":"request_cancelled","code":"request_cancelled","message":"Request cancelled."}})") &&
+                sse.finish();
+        }
         if (pop_res != PaceStreamHandle::PopStatus::kToken) {
-            (void)sse.write_data_only(R"({"error":{"message":"Engine stream closed before completion"}})");
-            return false;
+            return sse.write_data_only(R"({"error":{"message":"Engine stream closed before completion"}})") &&
+                   sse.finish();
         }
         save_logprob(st_tok);
 
@@ -1974,11 +2246,7 @@ bool HttpServer::handle_post_chat_completions(
             ++reasoning_toks;
         }
         const XtmlStreamStepOutput step_out = xparser.push_token(st_tok.token_id, st_tok.token_flags);
-        if (!emit_step_out(step_out)) {
-            pace_hub_.cancel_stream(req_id);
-            driver_cv_.notify_one();
-            return false;
-        }
+        if (!emit_step_out(step_out)) return false;
 
         if ((st_tok.token_flags & S16_TOK_FLAG_FINISHED_LENGTH) != 0u) {
             hit_length = true;
@@ -1986,6 +2254,8 @@ bool HttpServer::handle_post_chat_completions(
         if ((st_tok.token_flags & kTerminalTokFlags) != 0u) {
             break;
         }
+        // XTML may consume tokens continuously without writing any frames.
+        if (!sse.ping_if_due()) return false;
     }
 
     const XtmlStreamStepOutput final_out = xparser.finish();
@@ -2193,11 +2463,15 @@ bool HttpServer::handle_post_responses(
         return send_json_error(client_fd, 400, "invalid_request_error", parse_err, keep_alive);
     }
 
-    fold_system_messages(history);
+    apply_system_message_policy(history, chronological_system_messages_);
     // Responses instructions apply only to this request, even when a caller
     // later links to it using previous_response_id.
     const auto& instructions = body.get_or_null("instructions").as_string();
-    if (!instructions.empty()) {
+    const bool merge_instructions = chronological_system_messages_ && !instructions.empty() &&
+                                    !history.empty() && ordinary_system(history.front());
+    if (merge_instructions) {
+        history.front().content.insert(0u, instructions + '\n');
+    } else if (!instructions.empty()) {
         ChatMessage system;
         system.role = "system";
         system.content = instructions;
@@ -2208,7 +2482,8 @@ bool HttpServer::handle_post_responses(
         return send_json_error(client_fd, 400, "invalid_request_error", parse_err, keep_alive);
     }
 
-    if (!instructions.empty()) history.erase(history.begin());
+    if (merge_instructions) history.front().content.erase(0u, instructions.size() + 1u);
+    else if (!instructions.empty()) history.erase(history.begin());
 
     const uint64_t req_id = next_request_id_.fetch_add(1ULL, std::memory_order_relaxed);
     const std::string resp_id  = "resp_s16_" + std::to_string(req_id);
@@ -2229,21 +2504,10 @@ bool HttpServer::handle_post_responses(
 
     std::shared_ptr<PaceStreamHandle> stream;
     const s16_status_t sub_st = submit_to_driver(
-        preparing, req_id, std::move(encoded), sopts, std::move(grammar_schema_str), is_stream, stream);
-    if (sub_st != S16_OK) {
-        const int http_code = (sub_st == S16_ERR_INVALID_ARG) ? 400 : 503;
-        return send_json_error(
-            client_fd, http_code, "engine_error",
-            std::string("Engine rejected request: ") +
-                (api_.status_str ? api_.status_str(sub_st) : "error"),
-            keep_alive);
-    }
-
-    struct StreamCleanup {
-        PaceHub& hub;
-        uint64_t id;
-        ~StreamCleanup() { hub.unregister_stream(id); }
-    } cleanup{pace_hub_, req_id};
+        preparing, client_fd, req.path, req_id, std::move(encoded), sopts,
+        std::move(grammar_schema_str), is_stream, stream);
+    if (sub_st != S16_OK) return send_submit_error(client_fd, sub_st, api_, keep_alive);
+    StreamCleanup cleanup{pace_hub_, driver_cv_, req_id};
 
     XtmlStreamParser xparser(
         tokenizer_,
@@ -2257,18 +2521,13 @@ bool HttpServer::handle_post_responses(
     // One ordered item list backs both incremental SSE and the final response.
     // In particular, function indices are not output indices when a turn has
     // reasoning or a visible preamble.
-    ChunkedSseWriter sse(client_fd);
+    ChunkedSseWriter sse(client_fd, req_id, pace_hub_, driver_cv_, cfg_.sse_ping_seconds);
     uint64_t sequence = 0;
     auto event = [&](std::string_view type, JsonValue fields) {
         if (!is_stream) return true;
         fields.set("type", type);
         fields.set("sequence_number", sequence++);
         return sse.write_typed_event(type, fields.dump_compact());
-    };
-    auto cancel = [&]() {
-        pace_hub_.cancel_stream(req_id);
-        driver_cv_.notify_one();
-        return false;
     };
     JsonValue resp = JsonValue::make_object({
         {"id", resp_id}, {"object", "response"}, {"created_at", created_ts},
@@ -2278,10 +2537,11 @@ bool HttpServer::handle_post_responses(
         {"incomplete_details", nullptr}, {"usage", nullptr}});
     if (is_stream) {
         keep_alive = false;
+        if (stream->is_cancelled()) return send_request_cancelled(client_fd, keep_alive);
         if (!sse.begin_headers() ||
             !event("response.created", JsonValue::make_object({{"response", resp}})) ||
             !event("response.in_progress", JsonValue::make_object({{"response", resp}}))) {
-            return cancel();
+            return false;
         }
     }
     auto fail = [&](const char* message) {
@@ -2378,17 +2638,27 @@ bool HttpServer::handle_post_responses(
 
     bool hit_length = false;
     while (true) {
-        if (is_client_socket_disconnected(client_fd)) return cancel();
+        if (is_client_socket_disconnected(client_fd)) return sse.cancel();
         s16_step_token_t tok{};
         const auto pop = stream->pop_next(tok, 200u);
-        if (pop == PaceStreamHandle::PopStatus::kTimeout) continue;
+        if (pop == PaceStreamHandle::PopStatus::kTimeout) {
+            if (!sse.ping_if_due()) return false;
+            continue;
+        }
+        if (pop == PaceStreamHandle::PopStatus::kCancelled) {
+            if (!is_stream) return send_request_cancelled(client_fd, keep_alive);
+            return event("error", JsonValue::make_object({
+                {"code", "request_cancelled"}, {"message", "Request cancelled."}, {"param", nullptr}})) &&
+                sse.finish();
+        }
         if (pop != PaceStreamHandle::PopStatus::kToken) return fail("Engine stream closed early");
         cached_toks = std::max(cached_toks, tok.cached_prefix_tokens);
         ++completion_toks;
         if (xparser.current_channel() == XtmlStreamParser::Channel::kThink) ++reasoning_toks;
-        if (!emit(xparser.push_token(tok.token_id, tok.token_flags))) return cancel();
+        if (!emit(xparser.push_token(tok.token_id, tok.token_flags))) return sse.cancel();
         hit_length = (tok.token_flags & S16_TOK_FLAG_FINISHED_LENGTH) != 0u;
         if ((tok.token_flags & kTerminalTokFlags) != 0u) break;
+        if (!sse.ping_if_due()) return false;
     }
     const auto tail = xparser.finish();
     if (invalid_tool_turn(xopts, xparser, hit_length)) return fail("Invalid tool turn");
@@ -2517,7 +2787,7 @@ bool HttpServer::handle_post_anthropic_count_tokens(
             client_fd, 400, "invalid_request_error", err, keep_alive, true);
     }
 
-    fold_system_messages(messages);
+    apply_system_message_policy(messages, chronological_system_messages_);
     XtmlEncodedPrompt encoded;
     if (!encode_xtml_prompt(tokenizer_, messages, xopts, &think_cache_, encoded, &err)) {
         return send_json_error(
@@ -2550,7 +2820,7 @@ bool HttpServer::handle_post_anthropic_messages(
             client_fd, 400, "invalid_request_error", err, keep_alive, true);
     }
 
-    fold_system_messages(messages);
+    apply_system_message_policy(messages, chronological_system_messages_);
     XtmlEncodedPrompt encoded;
     if (!encode_xtml_prompt(tokenizer_, messages, xopts, &think_cache_, encoded, &err)) {
         return send_json_error(
@@ -2580,21 +2850,10 @@ bool HttpServer::handle_post_anthropic_messages(
 
     std::shared_ptr<PaceStreamHandle> stream;
     const s16_status_t sub_st = submit_to_driver(
-        preparing, req_id, std::move(encoded), sopts, std::move(grammar_schema_str), is_stream, stream);
-    if (sub_st != S16_OK) {
-        const int http_code = (sub_st == S16_ERR_INVALID_ARG) ? 400 : 503;
-        return send_json_error(
-            client_fd, http_code, "overloaded_error",
-            std::string("Engine rejected request: ") +
-                (api_.status_str ? api_.status_str(sub_st) : "error"),
-            keep_alive, true);
-    }
-
-    struct StreamCleanup {
-        PaceHub& hub;
-        uint64_t id;
-        ~StreamCleanup() { hub.unregister_stream(id); }
-    } cleanup{pace_hub_, req_id};
+        preparing, client_fd, req.path, req_id, std::move(encoded), sopts,
+        std::move(grammar_schema_str), is_stream, stream);
+    if (sub_st != S16_OK) return send_submit_error(client_fd, sub_st, api_, keep_alive, true);
+    StreamCleanup cleanup{pace_hub_, driver_cv_, req_id};
 
     XtmlStreamParser xparser(
         tokenizer_,
@@ -2623,6 +2882,8 @@ bool HttpServer::handle_post_anthropic_messages(
             s16_step_token_t st_tok{};
             const auto pop_res = stream->pop_next(st_tok, 200u);
             if (pop_res == PaceStreamHandle::PopStatus::kTimeout) continue;
+            if (pop_res == PaceStreamHandle::PopStatus::kCancelled)
+                return send_request_cancelled(client_fd, keep_alive, true);
             if (pop_res != PaceStreamHandle::PopStatus::kToken) {
                 return send_json_error(client_fd, 500, "api_error", "Engine stream closed early", keep_alive, true);
             }
@@ -2703,12 +2964,9 @@ bool HttpServer::handle_post_anthropic_messages(
 
     /* Anthropic Streaming SSE (`message_start` -> `content_block_*` -> `message_delta` -> `message_stop`) */
     keep_alive = false;
-    ChunkedSseWriter sse(client_fd);
-    if (!sse.begin_headers()) {
-        pace_hub_.cancel_stream(req_id);
-        driver_cv_.notify_one();
-        return false;
-    }
+    ChunkedSseWriter sse(client_fd, req_id, pace_hub_, driver_cv_, cfg_.sse_ping_seconds);
+    if (stream->is_cancelled()) return send_request_cancelled(client_fd, keep_alive, true);
+    if (!sse.begin_headers()) return false;
 
     {
         JsonValue u = JsonValue::make_object();
@@ -2730,11 +2988,7 @@ bool HttpServer::handle_post_anthropic_messages(
         JsonValue ev = JsonValue::make_object();
         ev.set("type", "message_start");
         ev.set("message", std::move(m));
-        if (!sse.write_typed_event("message_start", ev.dump_compact())) {
-            pace_hub_.cancel_stream(req_id);
-            driver_cv_.notify_one();
-            return false;
-        }
+        if (!sse.write_typed_event("message_start", ev.dump_compact())) return false;
     }
 
     enum class OpenBlockKind : uint8_t {
@@ -2854,14 +3108,17 @@ bool HttpServer::handle_post_anthropic_messages(
     };
 
     while (true) {
-        if (is_client_socket_disconnected(client_fd)) {
-            pace_hub_.cancel_stream(req_id);
-            driver_cv_.notify_one();
-            return false;
-        }
+        if (is_client_socket_disconnected(client_fd)) return sse.cancel();
         s16_step_token_t st_tok{};
         const auto pop_res = stream->pop_next(st_tok, 200u);
-        if (pop_res == PaceStreamHandle::PopStatus::kTimeout) continue;
+        if (pop_res == PaceStreamHandle::PopStatus::kTimeout) {
+            if (!sse.ping_if_due(true)) return false;
+            continue;
+        }
+        if (pop_res == PaceStreamHandle::PopStatus::kCancelled) {
+            return sse.write_typed_event("error",
+                R"({"type":"error","error":{"type":"request_cancelled","message":"Request cancelled."}})") && sse.finish();
+        }
         if (pop_res != PaceStreamHandle::PopStatus::kToken) {
             return sse.write_typed_event("error",
                 R"({"type":"error","error":{"type":"api_error","message":"Engine stream closed early"}})") && sse.finish();
@@ -2872,14 +3129,11 @@ bool HttpServer::handle_post_anthropic_messages(
         }
         ++output_toks;
         const XtmlStreamStepOutput step_out = xparser.push_token(st_tok.token_id, st_tok.token_flags);
-        if (!emit_anth_step(step_out)) {
-            pace_hub_.cancel_stream(req_id);
-            driver_cv_.notify_one();
-            return false;
-        }
+        if (!emit_anth_step(step_out)) return false;
         if ((st_tok.token_flags & S16_TOK_FLAG_FINISHED_LENGTH) != 0u) hit_length = true;
         if ((st_tok.token_flags & S16_TOK_FLAG_FINISHED_STOP) != 0u)   hit_stop   = true;
         if ((st_tok.token_flags & kTerminalTokFlags) != 0u) break;
+        if (!sse.ping_if_due(true)) return false;
     }
 
     const XtmlStreamStepOutput tail = xparser.finish();

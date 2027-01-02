@@ -2,90 +2,127 @@
 
 [English](README.md) | **简体中文**
 
-在 **16 台 NVIDIA DGX Spark** 上原生运行 **Kimi K3.1 Pro（2.78T-A104B MoE，1M 上下文）** + **DSpark**——不依赖 Python、PyTorch、NCCL、SGLang，运行时也不加载任何 CUDA 动态库。
+`spark16-fast` 在 16 台 NVIDIA DGX Spark 上运行 Kimi K3.1 Pro（`2.78T` MoE，激活参数 `104B`）和 DSpark。默认的 Zero-CUDA Direct-Blackwell 后端通过 HTTP/SSE 提供 Chat Completions、Messages 和 Responses 接口，运行时无需 Python、PyTorch、NCCL 或 CUDA 运行库。
 
-`spark16-fast` 默认启用 **Zero-CUDA Direct-Blackwell**（`BACKEND=direct`），直接通过 OpenRM/UVM（`ioctl`）、用户态 `GPFIFO`、`QMD v5.0` 与 MMIO 门铃驱动 `sm_121a` 硬件——运行时零 `libcuda.so.1`、`libcudart`、`libcublas`、`libnvrtc` 依赖（`16/16` 在线进程经 `/proc/<pid>/maps` 实机核验，CUDA `13.0.88` 仅用于离线编译 cubin；同时保留 `BACKEND=cuda` 并行构建供对照）。配合 64 口 200GbE ConnectX-7 RoCEv2 集合通信（`EP=2 / MoE-TP=8` 岛内专家重排、分片 MLA `Q-A`）、条件置信度对齐的 `DSpark` 树投机验证（贪婪与随机采样均实现 `W=1 == W=24` 逐位一致）与内置 C++20 HTTP/SSE 服务端，引擎只读打开原始 safetensors 权重，在单机 `128 GiB` 统一内存中容纳 `1,049,600` token 分片 KV 池（全负载最低余量 `>= 10.52 GiB`），并原生提供三套 Agent 协议（`/v1/chat/completions`、`/v1/messages`、`/v1/responses`）。
+## 16 台 DGX Spark Zero-CUDA Direct 端到端实测（2027-01-02）
 
----
+Wave 10.6 在 **1,031,168 个 token** 的上下文中完成了冷、热两次三针检索，求和与求差结果均准确。冷预填充的首 token 延迟（TTFT）为 **26 分 20.2 秒**。更换问题后复用了 `99.992%` 的输入，TTFT 降至 **530.9 ms**。在这一上下文深度下，两次请求的解码速度分别为 `16.63` 和 `16.36 tok/s`。
 
-## 16 台 DGX Spark Zero-CUDA Direct 端到端实测（2027-01-01）
+全程使用同一组 16 个 GB10 服务进程，每台机器配备 `128 GiB` 统一内存，集群启用 64 条 ConnectX-7 RoCEv2 链路，GPC 频率上限为 `2,200 MHz`。启动时指定 `--dense-mxfp8 --max-slots 32`，未通过环境变量覆盖调优参数。详见[验收记录与构建哈希](docs/direct-qualification.md)和 [SGLang 历史基线](docs/roofline-and-targets.md#2-measured-sglang-baselines-on-spark16-ordered-newest-first)。
 
-在同一套 16 台 NVIDIA DGX Spark（`GB10`，`128 GiB` 统一内存）集群、双口 200GbE ConnectX-7 RoCEv2 网络与相同的 `2,200 MHz` 临时锁频策略下，只读加载同一份 `Kimi-K3.1-Pro-DERISKED-v2`（`85018f0b8b8724ae033e283a58e4562b7b6e2584`）主权重与 `Kimi-K3.1-Pro-DSpark`（`50f5a10c9385fb9a225c534dda8f7a1f5ae87110`）草稿权重（`1,049,600` token 物理 KV 池，启动期在线 `EP=2 / MoE-TP=8` 岛内重排、分片 MLA `Q-A`、无损 `BF16` LM-Head，客户端流式 HTTP/SSE 实测）。完整验收收据与哈希记录见：[16 机实测验收日志](docs/direct-qualification.md) · [Direct 硬件直驱架构](docs/direct-blackwell.md)。
+下表依次列出 Wave 10.6、Wave 9B 和 SGLang 的实测值，各指标最优值加粗。延迟倍数为基线耗时除以本次耗时，吞吐倍数为本次 E2E 除以基线 E2E，按 Decode 比较的项目另行标注。横线表示无可比实测值。
 
-### 1. 单流（`C=1`）首字 TTFT 与 E2E / Decode 速度
+### 1. 单流首 token 延迟与吞吐（`C=1`）
 
-| 单流测试任务 | 指标 | Zero-CUDA Direct（`2027-01-01`，MXFP8） | Zero-CUDA Direct（`2026-12-30`，Phase 3c） | SGLang（`BF16`） | `2027-01-01` 对比 Phase 3c / SGLang |
+质量测试的输出 token 数按 Direct / SGLang 列出，相同思考强度下两版 Direct 的输出长度一致。默认思考强度为 `max`，工具调用末轮复用了前缀缓存。
+
+三道解码测试题中，Direct 每题生成 `1,024` 个 token，开启投机解码的 SGLang 每题生成 `3,072` 个。Wave 10.6 连续完成 `max` 和 `high` 质量测试后立即进行解码测试，此时 VRM 温度为 `78–79 °C`。Wave 9B 开始解码测试时 VRM 处于冷态。
+
+| 单流任务 | 指标 | Zero-CUDA Direct (2027-01-02, MXFP8) | Zero-CUDA Direct (2027-01-01, MXFP8) | SGLang (BF16) | 2027-01-02 vs 2027-01-01 / SGLang |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `python_codegen`（`high` 思考，`2,712` / `2,399` / `4,384` tok） | 首字 TTFT, ms | **524.1** | 772.7 | 825.7 | **1.47×** / **1.58×** |
-| `python_codegen`（`high` 思考，`2,712` / `2,399` / `4,384` tok） | E2E (Decode), tok/s | **64.74** (**65.71**) | 48.02 (48.90) | 37.31 (37.60) | **1.35×** / **1.74×** |
-| `python_codegen`（默认 `max`，`5,055` / `3,341` / `4,384` tok） | 首字 TTFT, ms | **525.1** | 588.2 | 825.7 | **1.12×** / **1.57×** |
-| `python_codegen`（默认 `max`，`5,055` / `3,341` / `4,384` tok） | E2E (Decode), tok/s | **58.45** (**58.87**) | 39.34 (39.67) | 37.31 (37.60) | **1.49×** / **1.57×** |
-| `math_reasoning`（默认 `max`，`2,956` / `2,417` / `3,851` tok） | 首字 TTFT, ms | 483.2 | **473.0** | 719.7 | 0.98× / **1.49×** |
-| `math_reasoning`（默认 `max`，`2,956` / `2,417` / `3,851` tok） | E2E (Decode), tok/s | **52.89** (**53.41**) | 33.90 (34.18) | 32.76 (33.00) | **1.56×** / **1.61×** |
-| `chinese_qa`（默认 `max`，`8,192` / `8,192` / `7,307` tok） | 首字 TTFT, ms | **379.0** | 428.8 | 586.0 | **1.13×** / **1.55×** |
-| `chinese_qa`（默认 `max`，`8,192` / `8,192` / `7,307` tok） | E2E (Decode), tok/s | **29.45** (**29.48**) | 16.62 (16.63) | 16.14 (16.16) | **1.77×** / **1.82×** |
-| `multi_turn_tools` 第 1 轮（`214` / `214` / `210` tok） | 首字 TTFT, ms | **659.4** | 688.9 | 1,104.6 | **1.04×** / **1.68×** |
-| `multi_turn_tools` 第 1 轮（`214` / `214` / `210` tok） | E2E (Decode), tok/s | **44.75** (**52.91**) | 21.60 (24.08) | 23.42 (26.59) | **2.07×** / **1.91×** |
-| `multi_turn_tools` 末轮汇总（`118` / `184` / `182` tok，命中缓存） | 首字 TTFT, ms | **264.8** | 335.6 | 492.7 | **1.27×** / **1.86×** |
-| `multi_turn_tools` 末轮汇总（`118` / `184` / `182` tok，命中缓存） | E2E (Decode), tok/s | **41.80** (**45.73**) | 23.21 (24.57) | 23.78 (26.13) | **1.80×** / **1.76×** |
-| 关闭投机单步基线（`W=1, T=0`，`1,024` tok） | E2E (Decode), tok/s | **22.07** (**22.27**) | 15.78 (15.88) | 未测 (12.50) | **1.40×** / **1.78×** *(Decode)* |
-| `long_code_1k`（`1,024` / `1,024` / `3,072` tok，`T=0`） | 首字 TTFT, ms | 435.2 | 469.2 | **418.8** | **1.08×** / 0.96× |
-| `long_code_1k`（`1,024` / `1,024` / `3,072` tok，`T=0`） | E2E (Decode), tok/s | **37.06** (**37.62**) | 26.63 (26.94) | 25.48 (25.56) | **1.39×** / **1.45×** |
-| `deep_math_proof`（`1,024` / `1,024` / `3,072` tok，`T=0`） | 首字 TTFT, ms | **448.5** | 549.5 | 499.5 | **1.23×** / **1.11×** |
-| `deep_math_proof`（`1,024` / `1,024` / `3,072` tok，`T=0`） | E2E (Decode), tok/s | **52.01** (**53.17**) | 35.04 (35.68) | 32.60 (32.76) | **1.48×** / **1.60×** |
-| `structured_json_spec`（`1,024` / `1,024` / `3,072` tok，`T=0`） | 首字 TTFT, ms | 435.4 | 479.7 | **407.8** | **1.10×** / 0.94× |
-| `structured_json_spec`（`1,024` / `1,024` / `3,072` tok，`T=0`） | E2E (Decode), tok/s | **37.78** (**38.36**) | 22.93 (23.15) | 26.06 (26.14) | **1.65×** / **1.45×** |
-| **长思考三题均值**（`W=24, T=0`，`1,024` tok） | 平均 TTFT, ms | **439.7** | 499.5 | 442.0 | **1.14×** / **1.01×** |
-| **长思考三题均值**（`W=24, T=0`，`1,024` tok） | 平均 E2E (Decode), tok/s | **42.28** (**43.05**) | 28.20 (28.59) | 28.05 (28.15) | **1.50×** / **1.51×** |
-| **随机采样三题均值**（`W=24, T=1.0, top_p=0.95`） | 平均 E2E (Decode), tok/s | **37.76** (**38.39**) | 24.22 (24.51) | 不支持 *(仅支持贪婪)* | **1.56×** *(6/6 与 `W=1` 逐位一致)* |
+| `python_codegen` (`high`, 2,712 / 4,384 tok) | TTFT, ms | **522.4** | 524.1 | 825.7 | 1.003× / 1.58× |
+| `python_codegen` (`high`, 2,712 / 4,384 tok) | E2E (Decode), tok/s | 64.30 (65.25) | **64.74** (**65.71**) | 37.31 (37.60) | 0.993× / 1.72× |
+| `python_codegen` (`max`, 5,055 / 4,384 tok) | TTFT, ms | **518.7** | 525.1 | 825.7 | 1.01× / 1.59× |
+| `python_codegen` (`max`, 5,055 / 4,384 tok) | E2E (Decode), tok/s | 58.35 (58.77) | **58.45** (**58.87**) | 37.31 (37.60) | 0.998× / 1.56× |
+| `math_reasoning` (`max`, 2,956 / 3,851 tok) | TTFT, ms | **441.3** | 483.2 | 719.7 | 1.09× / 1.63× |
+| `math_reasoning` (`max`, 2,956 / 3,851 tok) | E2E (Decode), tok/s | 52.84 (53.32) | **52.89** (**53.41**) | 32.76 (33.00) | 0.999× / 1.61× |
+| `chinese_qa` (`max`, 8,192 / 7,307 tok) | TTFT, ms | **378.7** | 379.0 | 586.0 | 1.001× / 1.55× |
+| `chinese_qa` (`max`, 8,192 / 7,307 tok) | E2E (Decode), tok/s | 29.34 (29.38) | **29.45** (**29.48**) | 16.14 (16.16) | 0.996× / 1.82× |
+| `multi_turn_tools` 首轮 (`max`, 214 / 210 tok) | TTFT, ms | 664.0 | **659.4** | 1,104.6 | 0.993× / 1.66× |
+| `multi_turn_tools` 首轮 (`max`, 214 / 210 tok) | E2E (Decode), tok/s | 44.45 (52.54) | **44.75** (**52.91**) | 23.42 (26.59) | 0.993× / 1.90× |
+| `multi_turn_tools` 末轮 (`max`, 118 / 182 tok) | TTFT, ms | 275.1 | **264.8** | 492.7 | 0.96× / 1.79× |
+| `multi_turn_tools` 末轮 (`max`, 118 / 182 tok) | E2E (Decode), tok/s | 41.72 (**45.82**) | **41.80** (45.73) | 23.78 (26.13) | 0.998× / 1.75× |
+| 三题均值 `W=1, T=0` | E2E (Decode), tok/s | 21.65 (21.84) | **22.07** (**22.27**) | — (12.50) | 0.98× / 1.75× (Decode) |
+| `long_code_1k` (`W=24, T=0`) | TTFT, ms | 461.5 | 435.2 | **418.8** | 0.94× / 0.91× |
+| `long_code_1k` (`W=24, T=0`) | E2E (Decode), tok/s | 35.00 (35.52) | **37.06** (**37.62**) | 25.48 (25.56) | 0.94× / 1.37× |
+| `deep_math_proof` (`W=24, T=0`) | TTFT, ms | 481.7 | **448.5** | 499.5 | 0.93× / 1.04× |
+| `deep_math_proof` (`W=24, T=0`) | E2E (Decode), tok/s | 48.42 (49.50) | **52.01** (**53.17**) | 32.60 (32.76) | 0.93× / 1.49× |
+| `structured_json_spec` (`W=24, T=0`) | TTFT, ms | 477.7 | 435.4 | **407.8** | 0.91× / 0.85× |
+| `structured_json_spec` (`W=24, T=0`) | E2E (Decode), tok/s | 36.02 (36.60) | **37.78** (**38.36**) | 26.06 (26.14) | 0.95× / 1.38× |
+| 三题均值 `W=24, T=0` | TTFT, ms | 473.7 | **439.7** | 442.0 | 0.93× / 0.93× |
+| 三题均值 `W=24, T=0` | E2E (Decode), tok/s | 39.81 (40.54) | **42.28** (**43.05**) | 28.05 (28.15) | 0.94× / 1.42× |
+| 三题均值 `W=24, T=1.0, top_p=0.95` | E2E (Decode), tok/s | 35.92 (36.51) | **37.76** (**38.39**) | — | 0.95× / — |
 
-**关于权重的两部分精度**：Kimi K3.1 Pro（`2.78T` MoE）原始权重分两部分存储——全部 `896` 个路由专家（每次激活 `16` 个，共约 `2.67T`）原生是 4-bit `MXFP4`，而注意力、共享专家、输出头及 5 层 `DSpark` 草稿模型等公共层（约 `111B`）原生是 16-bit `BF16`（KV 缓存统一为 `FP8`）。`SGLang (BF16)` 与 `--bf16-dense` 原样保留公共层 `BF16`；`--dense-mxfp8`（16 机运维启动脚本默认开启）则在启动加载时把除输出头外的公共投影在显存中原地转为 8-bit 块级 `MXFP8`，同时保留主模型输出头（LM-Head）为无损 `BF16`，磁盘原始权重文件保持只读不变。
+原始权重中的 `896` 个路由专家（`top_k=16`，约 `2.67T` 参数）以 `MXFP4` 存储，共享层（约 `111B` 参数）以 `BF16` 存储。SGLang 与 `--bf16-dense` 保留共享层的 `BF16` 精度，`--dense-mxfp8` 则在启动时将输出头以外的共享投影在内存中按每 32 个元素一组转为 `MXFP8`，主模型输出头（LM-head）仍保留无损 `BF16`。
 
-### 2. 多流并发（`C=1 / 4 / 8 / 16 / 32`）中位 TTFT 与整批 E2E 吞吐
+### 2. 多流并发（每路生成 512 个 token）
 
-| 并发场景（每路生成 `512` tok） | 指标 | Zero-CUDA Direct（`2027-01-01`，MXFP8） | Zero-CUDA Direct（`2026-12-30`，Phase 3c） | SGLang（`BF16`） | `2027-01-01` 对比 Phase 3c / SGLang |
+与 Wave 9B 相比，`C=1–16` 的整批吞吐均有所提升。单流解码速度为 `39.30 tok/s`。`C=32` 时，中位 TTFT 缩短了 `1,256.5 ms`，VRM 温控下的整批吞吐下降了 `0.60 tok/s`。SGLang 最高测到 `C=8`，因此最后两组并发吞吐均以该值为参照。
+
+| 并发数 | 指标 | Zero-CUDA Direct (2027-01-02, MXFP8) | Zero-CUDA Direct (2027-01-01, MXFP8) | SGLang (BF16) | 2027-01-02 vs 2027-01-01 / SGLang |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `C=1`（单路） | 整批 E2E, tok/s | **35.40** | 27.61 | 23.38 *(短输出)* / 28.05 *(长输出)* | **1.28×** / **1.26× – 1.51×** |
-| `C=1`（单路） | 中位 TTFT, ms | 439.1 | 544.0 | **416.4** | **1.24×** / 0.95× |
-| `C=4`（4 路并发） | 整批 E2E, tok/s | **65.86** | 50.85 | 45.95 | **1.30×** / **1.43×** |
-| `C=4`（4 路并发） | 中位 TTFT, ms | **801.4** | 897.1 | 1,498.4 | **1.12×** / **1.87×** |
-| `C=8`（8 路并发） | 整批 E2E, tok/s | **84.30** | 65.65 | 49.89 | **1.28×** / **1.69×** |
-| `C=8`（8 路并发） | 中位 TTFT, ms | **1,299.8** | 1,627.2 | 1,543.2 | **1.25×** / **1.19×** |
-| `C=16`（16 路并发） | 整批 E2E, tok/s | **119.41** | 95.80 | 未测 *(>8 内存溢出)* | **1.25×** / **2.39×** *(对比 SGLang C=8)* |
-| `C=16`（16 路并发） | 中位 TTFT, ms | **2,468.8** | 2,950.2 | 未测 *(>8 内存溢出)* | **1.20×** / — |
-| `C=32`（32 路并发） | 整批 E2E, tok/s | **153.60** | 130.85 | 未测 *(>8 内存溢出)* | **1.17×** / **3.08×** *(对比 SGLang C=8)* |
-| `C=32`（32 路并发） | 中位 TTFT, ms | **4,362.9** | 5,428.8 | 未测 *(>8 内存溢出)* | **1.24×** / — |
+| `C=1` | 整批 E2E, tok/s | **38.03** | 35.40 | 23.38（短）/ 28.05（长） | 1.07× / 1.36×–1.63× |
+| `C=1` | 中位 TTFT, ms | 460.4 | 439.1 | **416.4** | 0.95× / 0.90× |
+| `C=4` | 整批 E2E, tok/s | **69.48** | 65.86 | 45.95 | 1.05× / 1.51× |
+| `C=4` | 中位 TTFT, ms | 1,058.4 | **801.4** | 1,498.4 | 0.76× / 1.42× |
+| `C=8` | 整批 E2E, tok/s | **87.99** | 84.30 | 49.89 | 1.04× / 1.76× |
+| `C=8` | 中位 TTFT, ms | 1,609.8 | **1,299.8** | 1,543.2 | 0.81× / 0.96× |
+| `C=16` | 整批 E2E, tok/s | **122.95** | 119.41 | — | 1.03× / 2.46× (`C=8`) |
+| `C=16` | 中位 TTFT, ms | 2,538.8 | **2,468.8** | — | 0.97× / — |
+| `C=32` | 整批 E2E, tok/s | 153.00 | **153.60** | — | 0.996× / 3.07× (`C=8`) |
+| `C=32` | 中位 TTFT, ms | **3,106.4** | 4,362.9 | — | 1.40× / — |
 
 ### 3. 长上下文 TTFT、冷启动与系统占用
 
-| 长上下文 / 系统指标 | Zero-CUDA Direct（`2027-01-01`，MXFP8） | Zero-CUDA Direct（`2026-12-30`，Phase 3c） | SGLang（`BF16`） | `2027-01-01` 对比 Phase 3c / SGLang |
-| --- | ---: | ---: | ---: | ---: |
-| `8K` 首次冷读 TTFT, ms（有效 Prefill tok/s） | **10,442.0** (**784.5**) | 12,249.8 (668.7) | 13,554.0 (604.3) | **1.17×** / **1.30×** |
-| `8K` 同文档换问 TTFT（命中 `8,112 / 8,192` tok）, ms | **389.7** *(热出字 56.61 E2E / 59.63 Dec)* | 422.7 | 537.0 | **1.08×** / **1.38×** |
-| `32K` 首次冷读 TTFT, ms（有效 Prefill tok/s） | **38,466.5** (**851.9**) | 49,618.7 (660.4) | 50,552.0 (648.2) | **1.29×** / **1.31×** |
-| `32K` 同文档换问 TTFT（命中 `32,688 / 32,768` tok）, ms | **373.7** *(热出字 51.66 E2E / 54.21 Dec)* | 404.0 | 547.0 | **1.08×** / **1.46×** |
-| 16 机服务冷启动至 `/health` 就绪, s | 44.6 *(含 EP2/TP8 岛内重排)* | **34.2** | 210 – 300 | 0.77× / **快 4.7× – 6.7×** |
-| 1M KV 池常驻单节点最低可用内存, GiB | **10.52 – 10.57** | 9.42 – 10.55 | 5.10 | **多留 1.10 GiB** / **多留 5.42 GiB** |
-| 单集群最大并发请求槽数（`128 GiB` 统一内存） | **64** | **64** | 8 | 1.00× / **8.0× 并发容量** |
-| 持续满载主板供电最高温度, °C | 76.2 – 80.2 | **73.8 – 77.7** | 85.5 *(112K 过热中断)* | — / **低 5.3 – 9.3 °C** |
-| 16 机 AllReduce 全归约延迟（`14 KiB` BF16）, µs | **20.52** | **20.52** | 44.34 *(NCCL ~320)* | 1.00× / **快 2.16×** *(较 NCCL 快 15.6×)* |
-| 运行时引擎库体积（零 CUDA / Python 库） | `6.02 MiB`（`327` 个 `sm_121a` 内核） | **5.49 MiB**（`284` 个内核） | ~18 GiB 容器 | — / **轻量 >3,000×** |
-| 质量门禁（`max`/`high`）、投机一致与三针检索 | **4/4 · 6/6 SHA-256 · 4/4 三针** | 3/4 `max`（`4/4` `high`）· 6/6 · 4/4 | 仅支持贪婪 · 单接口 | **贪婪与随机采样严格逐位一致** |
+热请求只更换问题，每次有 80 个 token 未命中缓存。上下文长度和缓存命中数均为 Direct 的数据。未启用温控限速的 SGLang 在 `112,640` 个 token 处触发 `85.5 °C` 的 VRM 过热保护。Wave 10.6 在 `1M` 冷、热两次请求中的 VRM 峰值为 `77.7 °C`。
 
-> **口径说明**：**TTFT** 为客户端发出 HTTP 请求至收到首个非空流式 token（含思考流）的端到端耗时；**E2E** 为 `completion_tokens ÷ 请求总墙钟耗时`（含首字等待），括号内 **Decode** 为首字之后的纯解码速率 `(completion_tokens - 1) / (t_last - t_first)`；**整批 E2E** 为所有并发流总输出 token 数 ÷ 整批墙钟总耗时。`2027-01-01` 版本未单独复测 `--bf16-dense` 模式（`2026-12-30` BF16 对照数据保留于 [docs/direct-qualification.md](docs/direct-qualification.md)）。
+| 长上下文与系统指标 | Zero-CUDA Direct (2027-01-02, MXFP8) | Zero-CUDA Direct (2027-01-01, MXFP8) | SGLang (BF16) | 2027-01-02 vs 2027-01-01 / SGLang |
+| --- | ---: | ---: | ---: | ---: |
+| `8K` 冷预填充 TTFT, ms (tok/s)，`8,192` tok | 11,010.3 (744.0) | **10,442.0** (**784.5**) | 13,554.0 (604.3) | 0.95× / 1.23× |
+| `8K` 换问 TTFT, ms（复用 `8,112 / 8,192`） | **373.3** | 389.7 | 537.0 | 1.04× / 1.44× |
+| `32K` 冷预填充 TTFT, ms (tok/s)，`32,768` tok | **38,028.0** (**861.7**) | 38,466.5 (851.9) | 50,552.0 (648.2) | 1.01× / 1.33× |
+| `32K` 换问 TTFT, ms（复用 `32,688 / 32,768`） | 380.4 | **373.7** | 547.0 | 0.98× / 1.44× |
+| `65K` 冷预填充 TTFT, ms (tok/s)，`65,536` tok | **78,309.3** (**836.9**) | — | 99,161.9 (660.9) | — / 1.27× |
+| `65K` 换问 TTFT, ms（复用 `65,456 / 65,536`） | **391.2** | — | 527.0 | — / 1.35× |
+| `1M` 冷预填充 TTFT, ms (tok/s)，`1,031,168` tok | **1,580,156.1** (**652.6**) | — | 过热停机 | — / — |
+| `1M` 换问 TTFT, ms（复用 `1,031,088 / 1,031,168`） | **530.9** | — | — | — / — |
+| 16 机冷启动至就绪, s | **44.5** | 44.6 | 210–300 | 1.002× / 4.72×–6.74× |
+| 单节点最低 `MemAvailable`, GiB | 10.48 | **10.52** | 5.10 | −0.04 GiB / +5.38 GiB |
+| 实测最高并发数 | **32** | **32** | 8 | 1.00× / 4.00× |
+| `C=32` VRM 峰值, °C | 81.6 | **80.2** | — | +1.4 °C / — |
+| `libs16_fast.so`, MiB | 6.28 | **6.02** | — | +0.26 MiB / — |
+
+TTFT 从客户端发出 HTTP 请求开始计时，直到收到首个非空流式 token，含思考内容。E2E 为输出 token 数除以请求总耗时。Decode 按 `(completion_tokens - 1) / (t_last - t_first)` 计算。整批 E2E 为所有并发流的输出 token 总数除以整批总耗时。
+
+---
+
+## Roofline 分析
+
+GPC 频率上限为 `2,200 MHz` 时，16 台 GB10 的 LPDDR5X 持续带宽合计为 `3.92 TB/s`。模型按 MXFP8×MXFP4 或 MXFP8×MXFP8 算力 `3.42 PFLOPS`、BF16 算力 `1.71 PFLOPS` 和单向跨岛带宽 `1.6 Tb/s` 估算。每个 token 需要 `208.71 GFLOPs` 的矩阵运算，另有 24 层稀疏 MLA 的 DSA 索引开销。`M=1` 时，负载较高的岛上每台机器约需读取 `5.83 GB` 数据。
+
+| 场景 | 估算上限 | 2027-01-02 实测 | 达成率 | 主要限制 |
+| --- | --- | --- | ---: | --- |
+| 贪婪解码 `C=1, W=1` | 33–37 tok/s | 21.84 Decode / 21.65 E2E tok/s | 59%–66% | 权重读取、专家负载不均及 371 段集合通信延迟 |
+| 贪婪解码 `C=1, W=24` | 75–110 tok/s | 40.54 Decode / 39.81 E2E tok/s | 37%–54% | 验证成本及每步平均输出 3.535 个 token |
+| 并发 `C=1 / 4 / 8 / 16` | — | 38.03 / 69.48 / 87.99 / 122.95 tok/s | — | 每槽树节点上限及验证开销 |
+| 并发 `C=32` | 320–470 tok/s | 153.00 tok/s，中位 TTFT 3,106.4 ms | 33%–48% | 每棵树最多 2 个节点，VRM 在 81.6 °C 触发限速 |
+| `32K` 冷预填充 | 4,000–6,500 tok/s | 38.03 s，861.7 tok/s | 13%–22% | RS16 归约散射、路由下投影的主机中转及 FFN 计算 |
+| `1M` 冷预填充（1,031,168 个 token） | VRM 温控下 2,800–4,300 tok/s | 26.34 min（1,580.2 s），652.6 tok/s，较外推的 ~75 min 提速 2.85× | 15%–23% | 每块固定开销、DSA 打分与 MLA 所有者节点通信 |
+| `32K` 换问（新增 80 个 token） | 180–250 ms | 380.4 ms | 47%–66% | 前缀恢复及后缀预填充 |
+| 单机最低可用统一内存 | 每机 128 GiB | 可用 10.48–10.67 GiB | — | 常驻 1,049,600 个 token 的 KV 池 |
+
+单流解码达成率按 Decode 计算。Wave 10 之前的外推值按 `1M` 时约 `227 tok/s` 估算。换问后的 `2,976.2×` 提速来自冷、热两次 TTFT 实测。硬件模型详见 [Roofline 与基线](docs/roofline-and-targets.md)。
+
+---
+
+## 后续优化计划
+
+[Wave 10 实机对照测试](docs/wave10-test-plan.md)选出的 [Wave 10.6 配置](docs/running-spark16.md#5-wave-106-launch-defaults)已在 16 台 GB10 上通过联合验收并默认启用。连续预填充直接执行。符合条件的分布式预填充采用自适应 8/16 路 DSA、Q8 打分、radix11 Top-2048 和自动 MLA 传输。W13 预取、KDA 祖先掩码、精确解码行数、单槽词法旁路和公平预填充调度均已开启。活跃槽数为 `1 / 2–3 / 4–8 / 9–16 / 17+` 时，每棵树的节点上限依次为 `24/12/4/3/2`。
+
+下一轮将测量三个方向的收益。
+
+1. **降低每块预填充的固定 `O(1)` 开销**，重点优化 RS16 和前馈网络（FFN）。`163,840` 个元素的分片没有重传，`262,144` 个元素的分片导致交换机缓冲区溢出。
+2. **提高多块草稿的接受率**，目标是每步平均输出 `E[τ] > 3.55` 个 token，同时保持贪婪和固定种子采样的逐位一致性。
+3. **让 MLA 所有者节点的计算与通信重叠**，重点优化可见上下文超过单包字典容量的 `>65K` 区间。
 
 ---
 
 ## 核心架构与工程设计
 
-1. **Zero-CUDA Direct-Blackwell 硬件直驱运行时（`OpenRM/UVM + GPFIFO + QMD v5.0 + MMIO 门铃`）**
-   离线编译全部 `327` 个 `sm_121a` 内核入口（`nvcc --cudart none --cubin`，零栈帧、零寄存器溢出，逐核校验 `ACQBULK -> PREEXIT` 依赖启动头），打包为仅 `6.02 MiB` 的独立共享库，并在运行期自动适配 OpenRM `580.196.07`（`368 B` GPFIFO）与 `620.73.04`（`376 B` GPFIFO）两种驱动 ABI。整轮解码的 371 个集合通信分段预录进 GPFIFO，每段 RDMA 完成后由主机推进 `GPPut` 并敲击用户态 MMIO 门铃，GPU 侧零主机信号量空转。
-2. **启动期在线 `EP=2 / MoE-TP=8` 岛内重排与高带宽 `sm_121a` 算子**
-   启动阶段通过各 8 机交换机岛将 `EP=8 / MoE-TP=2` 原始分片原地重排为 `EP=2 / MoE-TP=8`（每岛 448 专家、`I_loc = 384`、零额外显存），消除岛内专家拖尾（单步 `W=1` 从 `15.88` 提至 `22.27 tok/s`），同时保留显式 `EP=1 / MoE-TP=16`（`S16_MOE_EP1_TP16=1`）实验模式。叠加单行（`m = 1`）MoE `W13`/`W2 (K=384)` 专核、紧凑小批量 CSR 压缩、128 字节合并+2 级预取 MXFP8 投影以及分片 MLA `Q-A`（`S16_MLA_QA_SHARD=1`，每卡省 `0.50 GiB`），并在 `>= 64` 行启用 `SP=16` 与双微批流水将 `32K` 冷读推至 `851.9 tok/s`。
-3. **对齐真实隐藏层的 5 层 `DSpark`、条件置信度与精确更新率树 DP**
-   将 `DSpark` 采集层严格对齐至 0 基 Sparse-MLA 输出层 `{75, 79, 83, 87, 91}`，修复条件置信度语义并以精确前缀闭合更新率树 DP 与 8-CTA 分块 Markov Top-2 取代启发式剪枝，结合词法后缀扩展至 `W=24`——将贪婪接受率从 `25%` 提至 `40%`（`3.55 – 3.68 tok/步`），并在贪婪（`T=0`）与 Gumbel 耦合随机采样（`T=1.0, top_p=0.95`）下全部保持 `6/6` SHA-256 逐位一致。
-4. **64 口 200GbE 原生 RoCEv2、1M 分片 KV 池与三套原生 Agent 接口**
-   通过 `libibverbs` 直驱每机 4 个 200GbE 网口（到达驱动 L1 预取 + ARMv8.2 NEON 逐位一致归约，`14 KiB` AllReduce 仅 `20.52 µs`）。在每座 8 机岛内分片管理 `1,049,600` token KV 池（含入队页预留保护与按 `cache_salt` 隔离的页内细粒度 Radix 快照，`32K` 换问首字仅 `373.7 ms`），内置 OpenAI Chat、OpenAI Responses 与 Anthropic Messages 三套原生协议服务端（`10/10` 引擎/网关/CLI 工具测试全绿）。
+1. **硬件直驱。** CUDA `13.0.88` 离线编译 `340` 个函数，`6.28 MiB` 的引擎库打包了 `337` 个 `sm_121a` 内核入口，栈帧和寄存器溢出均为零。运行时通过 OpenRM/UVM 的 `ioctl`、用户态 `GPFIFO`、QMD v5.0 和 MMIO 门铃提交任务，兼容 OpenRM `580.196.07` 与 `620.73.04`。验收前后对同一组 16 个进程的 `/proc/<pid>/maps` 检查均未发现 CUDA 库映射。
+2. **权重布局。** 每个 8 机岛在启动时将原始分片从 `EP=8 / MoE-TP=2` 原地重排为 `EP=2 / MoE-TP=8`。分片 MLA `Q-A` 每机节省 `0.50 GiB`。引擎只读加载 `Kimi-K3.1-Pro-DERISKED-v2`（`85018f0b8b8724ae033e283a58e4562b7b6e2584`）和 `Kimi-K3.1-Pro-DSpark`（`50f5a10c9385fb9a225c534dda8f7a1f5ae87110`）。
+3. **投机解码。** DSpark 从稀疏 MLA 层 `{75, 79, 83, 87, 91}` 取值，结合条件置信度选择前缀闭合的验证树。贪婪与固定种子采样的 6 组 `W=1` 和 `W=24` 输出 SHA-256 均一致，全部 12 份输出也与 Wave 9B 逐位一致。
+4. **通信与服务。** 引擎通过 `libibverbs` 执行 RoCEv2 集合通信，在岛内分片管理 KV，并用 `cache_salt` 隔离前缀快照。C++20 服务端支持 `10 s` SSE 心跳及带鉴权的 `GET /v1/requests` 和 `POST /v1/cancel`。取消一个正在预填充的请求（`195,177` 个 token）耗时 `19 ms`。
 
 ---
 
@@ -93,23 +130,23 @@
 
 ```mermaid
 flowchart LR
-  HTTP["s16-serve C++20 HTTP/SSE (Chat, Messages, Responses)"] --> RUN["libs16_fast.so 直驱引擎 (6.02 MiB, 零 CUDA 库)"]
-  RUN --> CUBIN["327 个离线 sm_121a 内核 (ACQBULK -> PREEXIT, 零溢出)"]
+  HTTP["s16-serve C++20 HTTP/SSE (Chat, Messages, Responses)"] --> RUN["libs16_fast.so 直驱引擎 (6.28 MiB, 零 CUDA 库)"]
+  RUN --> CUBIN["337 个离线 sm_121a 内核入口 (ACQBULK -> PREEXIT, 零溢出)"]
   RUN --> RM["OpenRM / UVM ioctl (自适应 580.196.07 与 620.73.04)"]
   RM --> MEM["RM 0x3e 缓存权重/KV + RM 0x71 一致性 RDMA 通信区"]
   CUBIN --> FIFO["4,096 槽用户态 GPFIFO + QMD v5.0 指令图"]
   FIFO --> BELL["主机步进 GPPut + 用户态 MMIO 门铃"]
-  BELL <-->|"单步解码 371 段分段推进, GPU 零空转"| RDMA["64 口 200GbE libibverbs RoCEv2 (20.52 us AR16)"]
+  BELL <-->|"单步解码 371 段分段推进, GPU 零空转"| RDMA["64 口 200GbE libibverbs RoCEv2 (14 KiB AR16)"]
   BELL --> GPU["GB10 sm_121a Tensor Core 与 273 GB/s 统一内存"]
 ```
 
 | 执行栈层级 | Zero-CUDA Direct（`BACKEND=direct`，默认） | CUDA 对照后端（`BACKEND=cuda`） | SGLang 容器基线 |
 | --- | --- | --- | --- |
-| 运行时 GPU / 语言依赖 | **零 `libcuda` / `libcudart` / Python**（直调 `/dev/nvidiactl`、`/dev/nvidia0`、`/dev/nvidia-uvm` `ioctl`） | `libcuda.so.1` + 静态 `libcudart`（零 Python） | Python + PyTorch + FlashInfer + Triton + CUDA |
-| 算子封装与硬件提交 | `327` 个离线 `sm_121a` cubin -> `QMD v5.0`（`ACQBULK -> PREEXIT`）+ `4,096` 槽用户态 `GPFIFO` | `.nv_fatbin` + `cudaGraphLaunch`（`WholePassGraph`） | Python 调度器 + 拆分 CUDA Graph + JIT 缓存 |
-| MoE 与注意力切分 | 启动期在线 **`EP=2 / MoE-TP=8`**（每岛 448 专家，`I=384`）+ 分片 MLA `Q-A`（可选 `EP=1/TP=16`） | 同套引擎代码（`build/cuda-ref/`） | 静态 `EP=8 / MoE-TP=2` + 全卡复制 `Q-A` |
-| GPU <-> RDMA 集合通信交接 | `QMD RELEASE0` 完成字 + **CPU 步进 `GPPut` 与用户态 MMIO 门铃**（GPU 零自旋等待） | `WholePassGraph` + GPU 门铃核 | Python / 自定义 Verbs / NCCL 流同步屏障 |
-| `GB10` 统一内存映射 | `RM 0x3e` 缓存权重/KV + 一致性 `RM 0x71`（`gpuCachingType=0`）RDMA 通信区（最低余量 `>= 10.52 GiB`） | `cudaMalloc` + `cudaHostAlloc` 锁页通信区 | PyTorch 缓存分配器（最低余量仅 `5.10 GiB`） |
+| 运行时 GPU / 语言依赖 | 零 `libcuda` / `libcudart` / Python（直调 `/dev/nvidiactl`、`/dev/nvidia0`、`/dev/nvidia-uvm` `ioctl`） | `libcuda.so.1` + 静态 `libcudart`（零 Python） | Python + PyTorch + FlashInfer + Triton + CUDA |
+| 算子封装与硬件提交 | `337` 个离线 `sm_121a` 内核入口 -> `QMD v5.0`（`ACQBULK -> PREEXIT`）+ `4,096` 槽用户态 `GPFIFO` | `.nv_fatbin` + `cudaGraphLaunch`（`WholePassGraph`） | Python 调度器 + 拆分 CUDA Graph + JIT 缓存 |
+| MoE 与注意力切分 | 启动期在线 `EP=2 / MoE-TP=8`（每岛 448 专家，`I=384`）+ 分片 MLA `Q-A`（可选 `EP=1/TP=16`） | 同套引擎代码（`build/cuda-ref/`） | 静态 `EP=8 / MoE-TP=2` + 全卡复制 `Q-A` |
+| GPU <-> RDMA 集合通信交接 | `QMD RELEASE0` 完成字 + CPU 步进 `GPPut` 与用户态 MMIO 门铃（GPU 零自旋等待） | `WholePassGraph` + GPU 门铃核 | Python / 自定义 Verbs / NCCL 流同步屏障 |
+| `GB10` 统一内存映射 | `RM 0x3e` 缓存权重/KV + 一致性 `RM 0x71`（`gpuCachingType=0`）RDMA 通信区（最低余量 `>= 10.48 GiB`） | `cudaMalloc` + `cudaHostAlloc` 锁页通信区 | PyTorch 缓存分配器（最低余量仅 `5.10 GiB`） |
 
 ---
 
@@ -117,9 +154,9 @@ flowchart LR
 
 ![16 台 DGX Spark 双岛 200GbE 物理拓扑与多模型推理部署架构](docs/deployment-architecture.zh-CN.svg)
 
-- **双岛交换机 + 8 条跨岛 200GbE 直连（共 `2 TiB` 统一内存、`32` 个物理口 / `64` 个双轨 RoCEv2 HCA）**：A 岛 8 台 DGX Spark（`spark-00 .. spark-07`，每台 `128 GiB` `GB10`）通过 `P0` 口接 Switch A（`CRS804-4DDQ`），B 岛 8 台（`spark-08 .. spark-15`）通过 `P0` 口接 Switch B。**两台交换机之间不拉上联线**，而是把全部 16 台机器的第二个 200GbE 口（`P1`）用 8 根 QSFP56 铜缆一一跨岛直连（双向跨岛带宽 `1.6 Tb/s`），彻底避开交换机级联瓶颈。
+- **双岛 200GbE 网络。** 16 台机器共有 `2 TiB` 统一内存和 32 个物理端口，提供 64 条 RoCEv2 链路。每个岛的 8 台机器通过 `P0` 连接各自岛内的 `CRS804-4DDQ` 交换机。8 条 QSFP56 铜缆通过 `P1` 将两岛节点一一配对直连，单向跨岛带宽为 `1.6 Tb/s`，两台交换机之间无需上联线。
 - **局域网直连**。启动脚本默认让 Rank 0 在 `0.0.0.0:8199` 监听并使用 API 密钥鉴权。客户端直接访问头节点的局域网地址。其余 15 台 Worker 不开放 HTTP 端口，通过有线 RDMA 网络接收指令。仅限本机访问时使用 `--loopback-only`。
-- **本地 NVMe 多模型只读共存与无损热切换**：多套 1M 上下文权重同时只读保存在各节点本地 NVMe 上，通过 `fleet.lock` 空闲检查安全互斥切换——覆盖 16 机全群模型（`spark16-fast` Zero-CUDA Direct **Kimi K3.1 Pro**、SGLang **Kimi K3.1 Pro** / **GLM-5.4** / **DeepSeek V4.1 Flash**、**MAGI-2 482B** 音视频生成）与 8 机 `TP=8` 闭环模型（**NemoChonk-Flash-422B**）。
+- **模型切换。** 每台机器的本地 NVMe 只读存放多套权重。部署环境通过 `fleet.lock` 确认集群空闲后，可在 16 机部署（Direct 或 SGLang 上的 Kimi K3.1 Pro、GLM-5.4、DeepSeek V4.1 Flash 和 MAGI-2 482B）与 8 机 `TP=8` 分组（NemoChonk-Flash-422B）之间切换。
 
 ---
 
@@ -155,4 +192,4 @@ make -j8 BACKEND=cuda gpu
 
 ## 文档导航
 
-[Direct 硬件直驱架构](docs/direct-blackwell.md) · [16 机实测验收日志](docs/direct-qualification.md) · [Roofline 与基线账本](docs/roofline-and-targets.md) · [系统架构](docs/architecture.md) · [Kimi K3.1 数学规范](docs/kimi-k31-math.md) · [RoCEv2 集合通信](docs/k2k8-roce-collectives.md) · [无损投机解码](docs/speculative-tree-dspark.md) · [集群运维手册](docs/running-spark16.md) · [验收指南](docs/parity-and-qualification.md) · [实证经验总结](docs/proven-ops-lessons.md)
+[Direct 硬件直驱架构](docs/direct-blackwell.md) · [16 机实测验收日志](docs/direct-qualification.md) · [Wave 10 实测计划](docs/wave10-test-plan.md) · [Roofline 与基线账本](docs/roofline-and-targets.md) · [系统架构](docs/architecture.md) · [Kimi K3.1 数学规范](docs/kimi-k31-math.md) · [RoCEv2 集合通信](docs/k2k8-roce-collectives.md) · [无损投机解码](docs/speculative-tree-dspark.md) · [集群运维手册](docs/running-spark16.md) · [验收指南](docs/parity-and-qualification.md) · [实证经验总结](docs/proven-ops-lessons.md)

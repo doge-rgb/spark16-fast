@@ -16,13 +16,17 @@ When a latent down-projection shard ends on a 32-element boundary, the producer 
 
 ### OwnerCache and prefill attention
 
-For decode and short prefill, the K3.1 production path gathers absorbed BF16
-queries and scatters BF16 contexts within each island. The owner kernel reads
-and writes these types directly. The softmax and split merge still use FP32.
+Decode and short prefills can use a [local replica](direct-blackwell.md#decode-parity)
+when it covers every span. Otherwise the default K3.1 path gathers absorbed
+BF16 queries and scatters BF16 contexts within each island. The owner kernel
+reads and writes these types directly. The softmax and split merge use FP32.
 
-At 256 or more prefill rows, each rank computes its six local heads. Long
-contexts keep the distributed DSA score calculation. The owner gathers
-the selected indices, assigns one compact ID per referenced physical slot
+At 256 or more prefill rows, automatic MLA uses one broadcast per layer
+when the visible bound fits the dictionary and mapping scratch is available.
+Each rank computes its six local heads. For distributed prefill scoring,
+[automatic DSA](wave10-pass-a.md#launch-controls) requests eight ways
+through a score stride of 49,152 without a replica and 16 ways otherwise.
+The owner assigns one compact ID per referenced physical slot
 and [broadcasts the entries and remapped rows](k2k8-roce-collectives.md)
 within the island. It preserves key order, duplicates and masks in each
 row. Every rank uses the same BF16 rounding points as the owner path.
@@ -30,9 +34,10 @@ row. Every rank uses the same BF16 rounding points as the owner path.
 The temporary replica reuses the shared expert output buffer before the
 feed-forward stage. Its capacity is the smaller of 65,535 entries and the
 number of 656-byte entries that fit in that buffer. If the sum of visible
-lengths exceeds capacity, each tile allows for 2,048 distinct keys per query
-and runs the same unsplit attention calculation. A configuration with too
-little projection scratch for a physical slot map uses the owner path.
+lengths exceeds capacity, automatic MLA switches to owner gather/scatter.
+Explicit `S16_MLA_LONG_MODE=broadcast` allows tiled broadcasts for unsplit
+attention, budgeting 2,048 distinct keys per query. A configuration with
+too little projection scratch for a physical slot map uses the owner path.
 
 ### Sequence-parallel prefill
 
@@ -44,7 +49,7 @@ At 64 or more packed prefill rows, the production GPU path uses 16-way sequence 
 
 Unpacked projections and BF16 mode have a BF16 exchange path. Draft tap payloads retain BF16 precision. The GPU keeps the expert lists and projection workspaces. The CPU drives the [registered transport and canonical reductions](k2k8-roce-collectives.md).
 
-The 16-node launcher requests 4,800 prefill rows by default for Direct and 2,048 for CUDA. An explicit `--prefill-chunk` takes precedence. The activation allocator reserves MLA query replicas before negotiating the largest safe prefill chunk across ranks. It leaves 512 MiB above the configured free-memory floor for graphs and DSA scratch. Attention, expert intermediates and output scratch reuse a region at disjoint times. Residual history and inputs shared with another stream live outside that region.
+The 16-node launcher requests 4,800 prefill rows by default for both Direct and CUDA. An explicit `--prefill-chunk` takes precedence. The activation allocator reserves MLA query replicas before negotiating the largest safe prefill chunk across ranks. It leaves 512 MiB above the configured free-memory floor for graphs and DSA scratch. Attention, expert intermediates and output scratch reuse a region at disjoint times. Residual history and inputs shared with another stream live outside that region.
 
 ## 1. Two-Layer Process Architecture & Layout-Locked C ABI (`v1`)
 
@@ -75,7 +80,7 @@ flowchart LR
 - **Rank 0 (`spark-07`)** schedules requests, distributes Philox4x32 seeds and coordinates pacing. The cluster launcher serves authenticated HTTP and SSE on `0.0.0.0:8199` by default. It passes `--allow-remote-bind` to the binary, which otherwise defaults to loopback.
 - **Workers on ranks `1..15`** launch with `--worker` and expose no HTTP ports. The wired fabric carries collective payloads. Measure management traffic separately from the four HCA counters on each node.
 - **Rank agreement** depends on each rank applying the same step header and payload. Ranks independently assign slots and 64-token KV pages using `LowestFreeBitmap` in [the KV state manager](../include/s16_kv_state.hpp). The ABI supports up to 256 slots. The measured Direct configuration reserves 32 slots.
-- **Captured commands** support exact row counts up to 255 for packed prefill and 256 for multi-slot verification with OwnerCache. Shape keys include span count, attention stride, sampling and reduction mode. Device buffers receive current positions and parents before replay. Vision and layer probes use eager execution. Smaller segment captures also require slot zero, a short context and an eligible bucket.
+- **Captured commands** support exact row counts up to 256 for decode and multi-slot verification with OwnerCache. Shape keys include span count, attention stride and replica use. Device buffers receive current positions and parents before replay. Contiguous prefills, vision and layer probes use eager execution. Smaller segment captures also require slot zero, a short context and an eligible bucket.
 
 ### 1.2 Compile-Time C ABI Layout Locks
 The public [C header](../include/s16_fast.h) checks the size and alignment of each ABI structure at compile time in C11 and C++20.
@@ -103,9 +108,10 @@ The [control protocol](../include/s16_ctrl_wire.hpp) checks that the ranks agree
 
 ### Two-stage expert shuffle
 
-Protocol revision 10 checks the source pack coordinates, both shuffle
+Protocol revision 11 checks the source pack coordinates, both shuffle
 stages, target head precision, probe mode, DSpark layout and Markov W1
-replication. The startup digest includes the effective UMA allocation floor.
+replication. The startup digest includes the effective UMA allocation floor
+and the canonical [distributed settings](wave10-pass-a.md#launch-controls).
 For eligible K3.1 EP8/TP2 inputs the default GPU layout is EP2/TP8 with
 sharded Q-A and a BF16 target head, including under `--dense-mxfp8`.
 Set `S16_MOE_EP1_TP16=1` for the experimental second stage or
@@ -148,7 +154,7 @@ packs stay read-only. For `.s16p` files, select the layout already in the header
 
 ### Two-hop wired RDMA control ring
 - **Two-hop tree.** Rank 0 (`spark-07`) sends commands to seven switch peers and its direct partner, rank 3 (`spark-11`). That partner relays commands to the other seven peers. The ring has 64 frames of 320 KiB each.
-- **Admission.** The scheduler reserves pages for the prompt and the longest possible verification before the final bonus token. Every tree fits the remaining generation budget. Finishing or cancelling releases the reservation. Radix-only pages can be evicted. A request exceeding available capacity returns `S16_ERR_SLOT_FULL` before prefill.
+- **Admission.** The scheduler reserves pages for the prompt and the longest possible verification before the final bonus token. Every tree fits the remaining generation budget. Finishing or successfully resetting a cancelled slot releases the reservation. Radix-only pages can be evicted. Before prefill, insufficient KV pages return `S16_ERR_KV_FULL`. Exhausting the slot count returns `S16_ERR_SLOT_FULL`.
 - **Vision.** A control command fits at most 16 × 327,560 = 5,240,960 payload bytes. Rank 0 counts image descriptors, prepared pixels and pending truncations before reserving a slot or committing any paths. All ranks vote on encoding before prefill starts. A failed broadcast after local commit latches a fatal fault.
 - **Prefill and Radix bursts.** Packed prefill sends each slot's new tokens. A Radix resume sends the full prompt so every worker can verify and restore the same prefix. Protocol revision 7 counts committed tokens in a PARK command, including the final partial page. Up to 16 frames fit a million 32-bit token IDs and pending truncations within the 48-credit window.
 - **Coalesced truncation.** A 24-byte `CoalescedTruncateItem` carries the accepted path, KV extent and KDA replay flags. These records can travel with the next forward or draft command.
@@ -159,7 +165,7 @@ packs stay read-only. For `.s16p` files, select the layout already in the header
 
 ### 3.1 CPU affinity
 
-On a 20-core GB10 the engine runs on CPU 9 and the fabric proxy defaults to CPU 8. The seven reduction helpers use Cortex-X925 CPUs 19 through 15, 7 and 6. An eighth helper can use CPU 5. Verify active thread placement separately when profiling host overhead.
+On a 20-core GB10 the engine runs on CPU 9. The switch and direct proxies default to CPUs 8 and 15 respectively. The six default reduction helpers use Cortex-X925 CPUs 19, 18, 17, 16, 5 and 7. A seventh helper shares CPU 15 with the direct proxy and an eighth shares CPU 6 with the control worker. Verify active thread placement separately when profiling host overhead.
 
 ### 3.2 UMA planning estimates
 
@@ -255,7 +261,8 @@ that entered a timed wait, including solo requests that waited for peers.
 The scheduler packs up to 32 eligible tails within the configured chunk and
 thermal limits, with separate positions, KDA spans, sampling parameters and
 output rows. Each live stream needs its own HTTP worker. The cluster launcher
-reserves 34 workers for 32 slots.
+starts eight more workers than slots. Generation handlers leave at least four
+workers available for other endpoints, including probes and cancellation.
 
 Each prefill slice can store up to three checkpoints. Candidates include
 the common XTML header, a 16-row boundary near the end of the prompt,

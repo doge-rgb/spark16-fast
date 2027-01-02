@@ -8,6 +8,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -80,11 +81,20 @@ public:
 
     static uint64_t monotonic_now_us() noexcept;
 
-    std::shared_ptr<PaceStreamHandle> register_stream(
-        uint64_t request_id,
-        const PacedStreamConfig& cfg = {});
-
-    void unregister_stream(uint64_t request_id);
+    // The driver owns the lifetime, from enqueue through terminal output or
+    // reset. A detached HTTP reader cannot erase a pending cancellation.
+    enum class State { queued, running, cancelling };
+    struct RequestInfo {
+        uint64_t id;
+        std::chrono::steady_clock::time_point ready_at;
+        std::string endpoint;
+        uint32_t prompt_tokens;
+        bool stream;
+        State state = State::queued;
+    };
+    std::shared_ptr<PaceStreamHandle> register_stream(RequestInfo info, const PacedStreamConfig& cfg);
+    std::vector<RequestInfo> requests() const;
+    bool mark_running(uint64_t request_id);
 
     /* Called by Engine Driver Thread after `s16_engine_step` */
     void dispatch_step_tokens(const s16_step_token_t* tokens, uint32_t num_tokens);
@@ -93,7 +103,8 @@ public:
     void close_stream(uint64_t request_id);
 
     /* Cancels stream and records request_id for driver `s16_engine_cancel` */
-    void cancel_stream(uint64_t request_id);
+    bool cancel_stream(uint64_t request_id);
+    size_t cancel_all();
     std::vector<uint64_t> drain_pending_cancellations();
 
     /* Earliest timestamp (monotonic us) when any active stream's reserve runs dry */
@@ -102,8 +113,13 @@ public:
     size_t active_stream_count() const;
 
 private:
+    struct Entry {
+        RequestInfo info;
+        std::shared_ptr<PaceStreamHandle> handle;
+    };
+    void cancel_locked(Entry& entry);
     mutable std::mutex mu_;
-    std::unordered_map<uint64_t, std::shared_ptr<PaceStreamHandle>> streams_;
+    std::unordered_map<uint64_t, Entry> streams_;
     std::vector<uint64_t> pending_cancels_;
 };
 

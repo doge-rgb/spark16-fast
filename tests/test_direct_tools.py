@@ -40,13 +40,32 @@ class DirectTools(unittest.TestCase):
                 self.assertEqual(device.count('griddepcontrol.wait; griddepcontrol.launch_dependents;'), entries)
                 self.assertNotIn('__global__', direct_host.lexical_view(host))
 
+    def test_prefill_entries(self):
+        entries = []
+        for module, names in direct_image.PREFILL_ENTRIES.items():
+            path = ROOT / 'kernels' / (module + '.cu')
+            host = self.render(direct_host.generate, path)
+            for name, limit in names.items():
+                self.assertLessEqual(limit, 49152)
+                self.assertIn(f'::s16::direct::entry("{module}::{name.split("<")[0]}"', host)
+                entries.append(dict(module=module, name=name, smem=limit, max_threads=256))
+        self.assertEqual(list(direct_image.prefill_entries(entries)), entries)
+        for i, k in enumerate(entries):
+            for invalid in (dict(k, smem=k['smem'] + 1), dict(k, max_threads=128), dict(k, module='wrong')):
+                with self.subTest(kernel=k['name']), self.assertRaises(ValueError):
+                    list(direct_image.prefill_entries(entries[:i] + [invalid] + entries[i+1:]))
+
     def test_prefill_thresholds(self):
         # Rank zero chooses the threshold once and broadcasts the SP16 bit.
         scheduler = (ROOT / 'src/engine/scheduler_slots.cpp').read_text()
         runner = direct_host.lexical_view(self.render(
             direct_host.generate, ROOT / 'src/cuda_runtime/s16_gpu_model_runner.cu'))
-        self.assertRegex(scheduler, r'\buse_sp16\s*=[^;]*\brows\s*>=\s*sp16_min_rows\('
-                                    r'std::getenv\("S16_SP16_MIN_ROWS"\)\)')
+        init = scheduler.split('SchedulerConfig::from_env()', 1)[1].split('return cfg;', 1)[0]
+        self.assertRegex(init, r'\bcfg\.sp16_min_rows\s*=\s*s16::sp16_min_rows\('
+                               r'std::getenv\("S16_SP16_MIN_ROWS"\)\)')
+        step = scheduler.split('scheduler_driver_step(', 1)[1].split('scheduler_idle_tick(', 1)[0]
+        self.assertNotIn('S16_SP16_MIN_ROWS', step)
+        self.assertRegex(step, r'\buse_sp16\s*=[^;]*\brows\s*>=\s*config\.sp16_min_rows\b')
         decision = runner.split('bool sequence_parallel() const {', 1)[1].split('}', 1)[0]
         self.assertIn('sp16_ep16_prefill_mode', decision)
         self.assertNotIn('num_rows', decision)
@@ -54,7 +73,15 @@ class DirectTools(unittest.TestCase):
         self.assertIn('prefill_split_rows(num_rows, r->prefill_dual, sequence_parallel()', runner)
         # Tap packing and layer execution must make the same SP decision.
         self.assertEqual(len(re.findall(r'\bsp\s*=\s*sequence_parallel\(\);', runner)), 2)
-        self.assertRegex(runner, r'\bparallel_mla\s*=[^;]*\bnum_rows\s*>=\s*256u\b')
+        self.assertRegex(runner, r'\bparallel_mla\s*=[^;]*\bmla_broadcast_requested\(\s*'
+                                 r'mode,\s*num_rows\s*>=\s*256u,\s*num_rows\s*>=\s*sm121::kNumSms,'
+                                 r'\s*visible_bound\s*<=\s*capacity\s*\)')
+        # One-shot prefills must never instantiate or evict a decode graph.
+        run = runner.split('bool ForwardPass::run()', 1)[1]
+        self.assertRegex(run, r'\bgraph_eligible\s*=\s*r->use_cuda_graphs\s*&&\s*!is_contiguous_prefill\s*&&'
+                              r'\s*num_rows\s*<=\s*256u\s*&&\s*!record_layer_probes\s*&&\s*!any_visual\s*;')
+        self.assertRegex(run, r'\bwhole\s*=\s*\(graph_eligible\s*&&\s*r->use_whole_graph\s*&&\s*owner_cache\)'
+                              r'\s*\?\s*cached_whole_pass_graph\(\)\s*:\s*nullptr')
 
     def test_segment_cache_boundaries(self):
         queue = (ROOT / 'src/direct/queue.hpp').read_text()

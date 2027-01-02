@@ -2,90 +2,127 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-Run **Kimi K3.1 Pro (2.78T-A104B MoE, 1M context)** + **DSpark** natively across **16 NVIDIA DGX Sparks** without Python, PyTorch, NCCL, SGLang, or the CUDA runtime.
+`spark16-fast` runs Kimi K3.1 Pro (`2.78T` MoE, `104B` active parameters) with DSpark on 16 NVIDIA DGX Spark nodes. The default Zero-CUDA Direct-Blackwell backend serves Chat Completions, Messages and Responses over HTTP/SSE without Python, PyTorch, NCCL or CUDA runtime libraries.
 
-`spark16-fast` defaults to **Zero-CUDA Direct-Blackwell** (`BACKEND=direct`), driving `sm_121a` directly through OpenRM/UVM (`ioctl`), user-mode `GPFIFO`, `QMD v5.0`, and an MMIO doorbell—with zero `libcuda.so.1`, `libcudart`, `libcublas`, or `libnvrtc` loaded at runtime (`16/16` live serving processes verified via `/proc/<pid>/maps`; CUDA `13.0.88` is used offline at build time only, while `BACKEND=cuda` remains available side-by-side). Combined with a 64-port 200GbE ConnectX-7 RoCEv2 transport (`EP=2 / MoE-TP=8`, sharded MLA `Q-A`), exact conditional-confidence `DSpark` tree verification (`W=1 == W=24` bit-exact for both greedy and seeded stochastic sampling), and a built-in C++20 HTTP/SSE server, it reads original model safetensors read-only, fits a `1,049,600`-token sharded KV pool inside `128 GiB` unified memory per node (`>= 10.52 GiB` free), and serves three native agent protocols (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`).
+## 16-Spark Zero-CUDA Direct E2E Benchmark (2027-01-02)
+
+At **1,031,168 tokens**, Wave 10.6 retrieved all three needles and computed the exact sum and difference on both requests. Cold time to first token (TTFT) was **26 min 20.2 s**. Changing the question reused `99.992%` of the prompt and reduced TTFT to **530.9 ms**. At that depth, Decode reached `16.63 tok/s` cold and `16.36 tok/s` warm.
+
+The same 16 GB10 processes ran every suite with `128 GiB` of unified memory per node, 64 ConnectX-7 RoCEv2 rails and a `2,200 MHz` GPC cap. The launch selected `--dense-mxfp8 --max-slots 32` with no tuning overrides. See the [qualification log and build digests](docs/direct-qualification.md) and [SGLang baselines](docs/roofline-and-targets.md#2-measured-sglang-baselines-on-spark16-ordered-newest-first).
+
+The tables compare Wave 10.6 with Wave 9B and historical SGLang runs. Bold marks the best result for each metric. Ratios use baseline time divided by current time, or current E2E throughput divided by baseline E2E throughput unless marked Decode. A dash means no comparable measurement.
+
+### 1. Single-stream TTFT and throughput (`C=1`)
+
+Quality rows list completion tokens for Direct / SGLang. Both Direct builds produced the same counts at each effort level. The default was `max`, and the final tool turn reused the cached prefix.
+
+The three decode cases used `1,024` tokens each on Direct and `3,072` on speculative SGLang. Wave 10.6 ran decode immediately after the `max` and `high` quality suites with VRMs at `78–79 °C`. Wave 9B started decode with cold VRMs.
+
+| Single-stream workload | Metric | Zero-CUDA Direct (2027-01-02, MXFP8) | Zero-CUDA Direct (2027-01-01, MXFP8) | SGLang (BF16) | 2027-01-02 vs 2027-01-01 / SGLang |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `python_codegen` (`high`, 2,712 / 4,384 tok) | TTFT, ms | **522.4** | 524.1 | 825.7 | 1.003× / 1.58× |
+| `python_codegen` (`high`, 2,712 / 4,384 tok) | E2E (Decode), tok/s | 64.30 (65.25) | **64.74** (**65.71**) | 37.31 (37.60) | 0.993× / 1.72× |
+| `python_codegen` (`max`, 5,055 / 4,384 tok) | TTFT, ms | **518.7** | 525.1 | 825.7 | 1.01× / 1.59× |
+| `python_codegen` (`max`, 5,055 / 4,384 tok) | E2E (Decode), tok/s | 58.35 (58.77) | **58.45** (**58.87**) | 37.31 (37.60) | 0.998× / 1.56× |
+| `math_reasoning` (`max`, 2,956 / 3,851 tok) | TTFT, ms | **441.3** | 483.2 | 719.7 | 1.09× / 1.63× |
+| `math_reasoning` (`max`, 2,956 / 3,851 tok) | E2E (Decode), tok/s | 52.84 (53.32) | **52.89** (**53.41**) | 32.76 (33.00) | 0.999× / 1.61× |
+| `chinese_qa` (`max`, 8,192 / 7,307 tok) | TTFT, ms | **378.7** | 379.0 | 586.0 | 1.001× / 1.55× |
+| `chinese_qa` (`max`, 8,192 / 7,307 tok) | E2E (Decode), tok/s | 29.34 (29.38) | **29.45** (**29.48**) | 16.14 (16.16) | 0.996× / 1.82× |
+| `multi_turn_tools` round 1 (`max`, 214 / 210 tok) | TTFT, ms | 664.0 | **659.4** | 1,104.6 | 0.993× / 1.66× |
+| `multi_turn_tools` round 1 (`max`, 214 / 210 tok) | E2E (Decode), tok/s | 44.45 (52.54) | **44.75** (**52.91**) | 23.42 (26.59) | 0.993× / 1.90× |
+| `multi_turn_tools` final (`max`, 118 / 182 tok) | TTFT, ms | 275.1 | **264.8** | 492.7 | 0.96× / 1.79× |
+| `multi_turn_tools` final (`max`, 118 / 182 tok) | E2E (Decode), tok/s | 41.72 (**45.82**) | **41.80** (45.73) | 23.78 (26.13) | 0.998× / 1.75× |
+| Mean `W=1, T=0` | E2E (Decode), tok/s | 21.65 (21.84) | **22.07** (**22.27**) | — (12.50) | 0.98× / 1.75× (Decode) |
+| `long_code_1k` (`W=24, T=0`) | TTFT, ms | 461.5 | 435.2 | **418.8** | 0.94× / 0.91× |
+| `long_code_1k` (`W=24, T=0`) | E2E (Decode), tok/s | 35.00 (35.52) | **37.06** (**37.62**) | 25.48 (25.56) | 0.94× / 1.37× |
+| `deep_math_proof` (`W=24, T=0`) | TTFT, ms | 481.7 | **448.5** | 499.5 | 0.93× / 1.04× |
+| `deep_math_proof` (`W=24, T=0`) | E2E (Decode), tok/s | 48.42 (49.50) | **52.01** (**53.17**) | 32.60 (32.76) | 0.93× / 1.49× |
+| `structured_json_spec` (`W=24, T=0`) | TTFT, ms | 477.7 | 435.4 | **407.8** | 0.91× / 0.85× |
+| `structured_json_spec` (`W=24, T=0`) | E2E (Decode), tok/s | 36.02 (36.60) | **37.78** (**38.36**) | 26.06 (26.14) | 0.95× / 1.38× |
+| Mean `W=24, T=0` | TTFT, ms | 473.7 | **439.7** | 442.0 | 0.93× / 0.93× |
+| Mean `W=24, T=0` | E2E (Decode), tok/s | 39.81 (40.54) | **42.28** (**43.05**) | 28.05 (28.15) | 0.94× / 1.42× |
+| Mean `W=24, T=1.0, top_p=0.95` | E2E (Decode), tok/s | 35.92 (36.51) | **37.76** (**38.39**) | — | 0.95× / — |
+
+The checkpoint stores all `896` routed experts (`top_k=16`, about `2.67T` parameters) in `MXFP4` and the shared layers (about `111B` parameters) in `BF16`. SGLang and `--bf16-dense` retain the shared weights in `BF16`, while `--dense-mxfp8` converts non-head shared projections to block-32 `MXFP8` in memory at startup and keeps the target LM-head in lossless `BF16`.
+
+### 2. Concurrent streams (512 tokens per stream)
+
+Batch throughput increased over Wave 9B at `C=1–16`. At `C=1`, Decode reached `39.30 tok/s`. At `C=32`, median TTFT fell by `1,256.5 ms` while batch throughput fell by `0.60 tok/s` under VRM pacing. SGLang measurements stopped at `C=8`, so the last two throughput ratios use that result.
+
+| Streams | Metric | Zero-CUDA Direct (2027-01-02, MXFP8) | Zero-CUDA Direct (2027-01-01, MXFP8) | SGLang (BF16) | 2027-01-02 vs 2027-01-01 / SGLang |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `C=1` | Batch E2E, tok/s | **38.03** | 35.40 | 23.38 (short) / 28.05 (long) | 1.07× / 1.36×–1.63× |
+| `C=1` | Median TTFT, ms | 460.4 | 439.1 | **416.4** | 0.95× / 0.90× |
+| `C=4` | Batch E2E, tok/s | **69.48** | 65.86 | 45.95 | 1.05× / 1.51× |
+| `C=4` | Median TTFT, ms | 1,058.4 | **801.4** | 1,498.4 | 0.76× / 1.42× |
+| `C=8` | Batch E2E, tok/s | **87.99** | 84.30 | 49.89 | 1.04× / 1.76× |
+| `C=8` | Median TTFT, ms | 1,609.8 | **1,299.8** | 1,543.2 | 0.81× / 0.96× |
+| `C=16` | Batch E2E, tok/s | **122.95** | 119.41 | — | 1.03× / 2.46× (`C=8`) |
+| `C=16` | Median TTFT, ms | 2,538.8 | **2,468.8** | — | 0.97× / — |
+| `C=32` | Batch E2E, tok/s | 153.00 | **153.60** | — | 0.996× / 3.07× (`C=8`) |
+| `C=32` | Median TTFT, ms | **3,106.4** | 4,362.9 | — | 1.40× / — |
+
+### 3. Long-context TTFT, startup and system footprint
+
+Warm requests changed the question and left 80 uncached tokens. Context lengths and cache counts refer to Direct. The unpaced SGLang run stopped at `112,640` tokens when the VRM reached `85.5 °C`. Wave 10.6 peaked at `77.7 °C` during the `1M` requests.
+
+| Context and system metrics | Zero-CUDA Direct (2027-01-02, MXFP8) | Zero-CUDA Direct (2027-01-01, MXFP8) | SGLang (BF16) | 2027-01-02 vs 2027-01-01 / SGLang |
+| --- | ---: | ---: | ---: | ---: |
+| `8K` cold TTFT, ms (tok/s), `8,192` tok | 11,010.3 (744.0) | **10,442.0** (**784.5**) | 13,554.0 (604.3) | 0.95× / 1.23× |
+| `8K` warm TTFT, ms (`8,112 / 8,192` cached) | **373.3** | 389.7 | 537.0 | 1.04× / 1.44× |
+| `32K` cold TTFT, ms (tok/s), `32,768` tok | **38,028.0** (**861.7**) | 38,466.5 (851.9) | 50,552.0 (648.2) | 1.01× / 1.33× |
+| `32K` warm TTFT, ms (`32,688 / 32,768` cached) | 380.4 | **373.7** | 547.0 | 0.98× / 1.44× |
+| `65K` cold TTFT, ms (tok/s), `65,536` tok | **78,309.3** (**836.9**) | — | 99,161.9 (660.9) | — / 1.27× |
+| `65K` warm TTFT, ms (`65,456 / 65,536` cached) | **391.2** | — | 527.0 | — / 1.35× |
+| `1M` cold TTFT, ms (tok/s), `1,031,168` tok | **1,580,156.1** (**652.6**) | — | Thermal trip | — / — |
+| `1M` warm TTFT, ms (`1,031,088 / 1,031,168` cached) | **530.9** | — | — | — / — |
+| Cold startup to ready, s | **44.5** | 44.6 | 210–300 | 1.002× / 4.72×–6.74× |
+| Minimum `MemAvailable` per node, GiB | 10.48 | **10.52** | 5.10 | −0.04 GiB / +5.38 GiB |
+| Highest concurrency tested | **32** | **32** | 8 | 1.00× / 4.00× |
+| Peak VRM at `C=32`, °C | 81.6 | **80.2** | — | +1.4 °C / — |
+| `libs16_fast.so`, MiB | 6.28 | **6.02** | — | +0.26 MiB / — |
+
+TTFT runs from HTTP dispatch to the first nonempty streamed token, including reasoning. E2E divides completion tokens by full request time. Decode uses `(completion_tokens - 1) / (t_last - t_first)`. Batch E2E divides total completion tokens by elapsed batch time.
 
 ---
 
-## 16-Spark Zero-CUDA Direct E2E Benchmark (2027-01-01)
+## Roofline Analysis
 
-Measured on the same 16 NVIDIA DGX Spark (`GB10`, `128 GiB` UMA) nodes over dual-port 200GbE ConnectX-7 RoCEv2 under the same `2,200 MHz` transient GPU clock cap, reading the identical `Kimi-K3.1-Pro-DERISKED-v2` (`85018f0b8b8724ae033e283a58e4562b7b6e2584`) and `Kimi-K3.1-Pro-DSpark` (`50f5a10c9385fb9a225c534dda8f7a1f5ae87110`) weights (`1,049,600`-token KV pool, `EP=2 / MoE-TP=8` online intra-island expert shuffle, sharded MLA `Q-A`, lossless `BF16` LM-head, client-side streaming HTTP/SSE). Full qualification log and digests: [16-Node Qualification Log](docs/direct-qualification.md) · [Direct Backend Architecture](docs/direct-blackwell.md).
+At the `2,200 MHz` cap, the 16 GB10 nodes sustain `3.92 TB/s` of LPDDR5X bandwidth. The model assumes `3.42 PFLOPS` for MXFP8×MXFP4 or MXFP8×MXFP8, `1.71 PFLOPS` for BF16 and `1.6 Tb/s` of cross-island bandwidth per direction. Each token requires `208.71 GFLOPs` of active matrix operations plus DSA indexing across 24 sparse MLA layers. At `M=1` the busier island reads about `5.83 GB` per node.
 
-### 1. Single-Stream (`C=1`) TTFT and E2E / Decode Speed
+| Workload | Estimated roofline | Measured on 2027-01-02 | Share of roofline | What limits performance |
+| --- | --- | --- | ---: | --- |
+| Greedy `C=1, W=1` | 33–37 tok/s | 21.84 Decode / 21.65 E2E tok/s | 59%–66% | Weight reads, expert imbalance and collective latency across 371 segments |
+| Greedy `C=1, W=24` | 75–110 tok/s | 40.54 Decode / 39.81 E2E tok/s | 37%–54% | Verification costs and 3.535 emitted tokens per step |
+| Batch `C=1 / 4 / 8 / 16` | — | 38.03 / 69.48 / 87.99 / 122.95 tok/s | — | Per-slot tree limits and verification work |
+| Batch `C=32` | 320–470 tok/s | 153.00 tok/s, 3,106.4 ms median TTFT | 33%–48% | Two nodes per tree and VRM pacing at 81.6 °C |
+| `32K` cold | 4,000–6,500 tok/s | 38.03 s, 861.7 tok/s | 13%–22% | RS16 reduce-scatter, staged routed-down gather and FFN work |
+| `1M` cold (1,031,168 tokens) | 2,800–4,300 tok/s with VRM pacing | 26.34 min (1,580.2 s), 652.6 tok/s, 2.85× vs the ~75 min extrapolation | 15%–23% | Fixed cost per chunk, DSA scoring and MLA owner traffic |
+| `32K` warm (+80 tokens) | 180–250 ms | 380.4 ms | 47%–66% | Prefix restoration and suffix prefill |
+| Minimum free UMA per node | 128 GiB installed | 10.48–10.67 GiB available | — | The 1,049,600-token KV pool stays allocated |
 
-| Single-Stream Workload | Metric | Zero-CUDA Direct (`2027-01-01`, MXFP8) | Zero-CUDA Direct (`2026-12-30`, Phase 3c) | SGLang (`BF16`) | `2027-01-01` vs Phase 3c / SGLang |
-| --- | --- | ---: | ---: | ---: | ---: |
-| `python_codegen` (`high` thinking, `2,712` / `2,399` / `4,384` tok) | TTFT, ms | **524.1** | 772.7 | 825.7 | **1.47×** / **1.58×** |
-| `python_codegen` (`high` thinking, `2,712` / `2,399` / `4,384` tok) | E2E (Decode), tok/s | **64.74** (**65.71**) | 48.02 (48.90) | 37.31 (37.60) | **1.35×** / **1.74×** |
-| `python_codegen` (`max` default, `5,055` / `3,341` / `4,384` tok) | TTFT, ms | **525.1** | 588.2 | 825.7 | **1.12×** / **1.57×** |
-| `python_codegen` (`max` default, `5,055` / `3,341` / `4,384` tok) | E2E (Decode), tok/s | **58.45** (**58.87**) | 39.34 (39.67) | 37.31 (37.60) | **1.49×** / **1.57×** |
-| `math_reasoning` (`max` default, `2,956` / `2,417` / `3,851` tok) | TTFT, ms | 483.2 | **473.0** | 719.7 | 0.98× / **1.49×** |
-| `math_reasoning` (`max` default, `2,956` / `2,417` / `3,851` tok) | E2E (Decode), tok/s | **52.89** (**53.41**) | 33.90 (34.18) | 32.76 (33.00) | **1.56×** / **1.61×** |
-| `chinese_qa` (`max` default, `8,192` / `8,192` / `7,307` tok) | TTFT, ms | **379.0** | 428.8 | 586.0 | **1.13×** / **1.55×** |
-| `chinese_qa` (`max` default, `8,192` / `8,192` / `7,307` tok) | E2E (Decode), tok/s | **29.45** (**29.48**) | 16.62 (16.63) | 16.14 (16.16) | **1.77×** / **1.82×** |
-| `multi_turn_tools` Round 1 (`214` / `214` / `210` tok) | TTFT, ms | **659.4** | 688.9 | 1,104.6 | **1.04×** / **1.68×** |
-| `multi_turn_tools` Round 1 (`214` / `214` / `210` tok) | E2E (Decode), tok/s | **44.75** (**52.91**) | 21.60 (24.08) | 23.42 (26.59) | **2.07×** / **1.91×** |
-| `multi_turn_tools` Final Turn (`118` / `184` / `182` tok, cached) | TTFT, ms | **264.8** | 335.6 | 492.7 | **1.27×** / **1.86×** |
-| `multi_turn_tools` Final Turn (`118` / `184` / `182` tok, cached) | E2E (Decode), tok/s | **41.80** (**45.73**) | 23.21 (24.57) | 23.78 (26.13) | **1.80×** / **1.76×** |
-| Non-speculative baseline (`W=1`, `T=0`, `1,024` tok) | E2E (Decode), tok/s | **22.07** (**22.27**) | 15.78 (15.88) | not measured (12.50) | **1.40×** / **1.78×** *(Decode)* |
-| `long_code_1k` (`1,024` / `1,024` / `3,072` tok, `T=0`) | TTFT, ms | 435.2 | 469.2 | **418.8** | **1.08×** / 0.96× |
-| `long_code_1k` (`1,024` / `1,024` / `3,072` tok, `T=0`) | E2E (Decode), tok/s | **37.06** (**37.62**) | 26.63 (26.94) | 25.48 (25.56) | **1.39×** / **1.45×** |
-| `deep_math_proof` (`1,024` / `1,024` / `3,072` tok, `T=0`) | TTFT, ms | **448.5** | 549.5 | 499.5 | **1.23×** / **1.11×** |
-| `deep_math_proof` (`1,024` / `1,024` / `3,072` tok, `T=0`) | E2E (Decode), tok/s | **52.01** (**53.17**) | 35.04 (35.68) | 32.60 (32.76) | **1.48×** / **1.60×** |
-| `structured_json_spec` (`1,024` / `1,024` / `3,072` tok, `T=0`) | TTFT, ms | 435.4 | 479.7 | **407.8** | **1.10×** / 0.94× |
-| `structured_json_spec` (`1,024` / `1,024` / `3,072` tok, `T=0`) | E2E (Decode), tok/s | **37.78** (**38.36**) | 22.93 (23.15) | 26.06 (26.14) | **1.65×** / **1.45×** |
-| **3-Case Long-Thinking Mean** (`W=24`, `T=0`, `1,024` tok) | Mean TTFT, ms | **439.7** | 499.5 | 442.0 | **1.14×** / **1.01×** |
-| **3-Case Long-Thinking Mean** (`W=24`, `T=0`, `1,024` tok) | Mean E2E (Decode), tok/s | **42.28** (**43.05**) | 28.20 (28.59) | 28.05 (28.15) | **1.50×** / **1.51×** |
-| **3-Case Stochastic Mean** (`W=24`, `T=1.0, top_p=0.95`) | Mean E2E (Decode), tok/s | **37.76** (**38.39**) | 24.22 (24.51) | not supported *(greedy only)* | **1.56×** *(6/6 `W=1 == W=24`)* |
+Single-stream percentages use Decode. The pre-Wave-10 projection assumed `~227 tok/s` at `1M`. The reported `2,976.2×` warm speedup compares two measured TTFTs. See [Roofline & Baselines](docs/roofline-and-targets.md) for the hardware model.
 
-**Two-part weight layout**: In the original Kimi K3.1 Pro (`2.78T` MoE) checkpoint, all `896` routed experts (`top_k = 16`, `~2.67T`) are stored natively in 4-bit `MXFP4`, while the shared layers (`~111B`: attention, shared experts, target LM-head, and the 5-layer `DSpark` drafter) are stored in 16-bit `BF16` (`FP8` KV cache). `SGLang (BF16)` and `--bf16-dense` keep those shared layers in original `BF16`, whereas `--dense-mxfp8` (default in the 16-node ops launcher) converts the non-head shared projections in GPU memory at startup to block-32 `MXFP8` while keeping the target LM-head in lossless `BF16` and leaving disk weights untouched.
+---
 
-### 2. Multi-Stream (`C=1 / 4 / 8 / 16 / 32`) Median TTFT and Batch E2E Speed
+## Optimization Roadmap
 
-| Concurrent Workload (`512` tok/stream) | Metric | Zero-CUDA Direct (`2027-01-01`, MXFP8) | Zero-CUDA Direct (`2026-12-30`, Phase 3c) | SGLang (`BF16`) | `2027-01-01` vs Phase 3c / SGLang |
-| --- | --- | ---: | ---: | ---: | ---: |
-| `C=1` (1 stream) | Batch E2E, tok/s | **35.40** | 27.61 | 23.38 *(short)* / 28.05 *(long)* | **1.28×** / **1.26× – 1.51×** |
-| `C=1` (1 stream) | Median TTFT, ms | 439.1 | 544.0 | **416.4** | **1.24×** / 0.95× |
-| `C=4` (4 concurrent streams) | Batch E2E, tok/s | **65.86** | 50.85 | 45.95 | **1.30×** / **1.43×** |
-| `C=4` (4 concurrent streams) | Median TTFT, ms | **801.4** | 897.1 | 1,498.4 | **1.12×** / **1.87×** |
-| `C=8` (8 concurrent streams) | Batch E2E, tok/s | **84.30** | 65.65 | 49.89 | **1.28×** / **1.69×** |
-| `C=8` (8 concurrent streams) | Median TTFT, ms | **1,299.8** | 1,627.2 | 1,543.2 | **1.25×** / **1.19×** |
-| `C=16` (16 concurrent streams) | Batch E2E, tok/s | **119.41** | 95.80 | not measured *(OOM >8)* | **1.25×** / **2.39×** *(vs SGLang C=8)* |
-| `C=16` (16 concurrent streams) | Median TTFT, ms | **2,468.8** | 2,950.2 | not measured *(OOM >8)* | **1.20×** / — |
-| `C=32` (32 concurrent streams) | Batch E2E, tok/s | **153.60** | 130.85 | not measured *(OOM >8)* | **1.17×** / **3.08×** *(vs SGLang C=8)* |
-| `C=32` (32 concurrent streams) | Median TTFT, ms | **4,362.9** | 5,428.8 | not measured *(OOM >8)* | **1.24×** / — |
+The [Wave 10 experiments](docs/wave10-test-plan.md) identified the [Wave 10.6 settings](docs/running-spark16.md#5-wave-106-launch-defaults) now qualified and enabled by default on 16× GB10. Contiguous prefills run eagerly. Eligible distributed prefills use adaptive 8/16-way DSA, Q8 scoring, radix11 Top-2048 and automatic MLA transport. W13 prefetch, KDA ancestor masks, exact decode widths, per-slot lexical bypass and fair prefill scheduling are on. Tree limits are `24/12/4/3/2` nodes at `1 / 2–3 / 4–8 / 9–16 / 17+` active slots.
 
-### 3. Long-Context TTFT, Cold Startup & System Footprint
+Three areas remain for the next round of measurements.
 
-| Long-Context / System Metric | Zero-CUDA Direct (`2027-01-01`, MXFP8) | Zero-CUDA Direct (`2026-12-30`, Phase 3c) | SGLang (`BF16`) | `2027-01-01` vs Phase 3c / SGLang |
-| --- | ---: | ---: | ---: | ---: |
-| `8K` Cold Prefill TTFT, ms (effective prefill tok/s) | **10,442.0** (**784.5**) | 12,249.8 (668.7) | 13,554.0 (604.3) | **1.17×** / **1.30×** |
-| `8K` Changed-Question TTFT (`8,112 / 8,192` tok cached), ms | **389.7** *(56.61 E2E / 59.63 Dec)* | 422.7 | 537.0 | **1.08×** / **1.38×** |
-| `32K` Cold Prefill TTFT, ms (effective prefill tok/s) | **38,466.5** (**851.9**) | 49,618.7 (660.4) | 50,552.0 (648.2) | **1.29×** / **1.31×** |
-| `32K` Changed-Question TTFT (`32,688 / 32,768` tok cached), ms | **373.7** *(51.66 E2E / 54.21 Dec)* | 404.0 | 547.0 | **1.08×** / **1.46×** |
-| Cold Startup to `/health` 200 (all 16 nodes), s | 44.6 *(includes EP2/TP8 shuffle)* | **34.2** | 210 – 300 | 0.77× / **4.7× – 6.7×** |
-| Min Free Unified Memory per Node (`1M` KV pool), GiB | **10.52 – 10.57** | 9.42 – 10.55 | 5.10 | **+1.10 GiB** / **+5.42 GiB** |
-| Max Concurrent Request Slots (`128 GiB` per node) | **64** | **64** | 8 | 1.00× / **8.0× capacity** |
-| Peak Board Power-Stage Temperature under Load, °C | 76.2 – 80.2 | **73.8 – 77.7** | 85.5 *(trips @ 112K)* | — / **5.3 – 9.3 °C cooler** |
-| 16-Node AllReduce (`14 KiB` BF16), µs | **20.52** | **20.52** | 44.34 *(NCCL ~320)* | 1.00× / **2.16×** *(15.6× vs NCCL)* |
-| Runtime Engine Library (`0` CUDA / Python libs) | `6.02 MiB` (`327` `sm_121a` cubins) | **5.49 MiB** (`284` cubins) | ~18 GiB container | — / **>3,000× lighter** |
-| Quality (`max` & `high`), Speculative Parity & Retrieval | **4/4 · 6/6 SHA-256 · 4/4 needles** | 3/4 `max` (`4/4` `high`) · 6/6 · 4/4 | Greedy only · 1 API | **Lossless greedy & seeded** |
-
-> **Metric Definitions**: **TTFT** measures client wall time from HTTP dispatch to the first non-empty streamed token (including reasoning deltas). **E2E** divides `completion_tokens` by full request wall time (including TTFT), while **Decode** in parentheses measures `(completion_tokens - 1) / (t_last - t_first)`. **Batch E2E** divides total completion tokens across all concurrent streams by total batch wall time. `BF16` mode (`--bf16-dense`) was not re-measured on the `2027-01-01` build (`2026-12-30` reference numbers remain archived in [docs/direct-qualification.md](docs/direct-qualification.md)).
+1. **Reduce the fixed `O(1)` prefill cost** per chunk in RS16 and the feed-forward network (FFN). The `163,840`-element shard had zero retransmits. The `262,144`-element shard overflowed the switch buffer.
+2. **Improve multi-block draft acceptance** to reach `E[τ] > 3.55` while preserving greedy and seeded parity.
+3. **Overlap MLA owner computation and communication** above `65K`, where the visible context exceeds the single-packet dictionary.
 
 ---
 
 ## Key Design Highlights
 
-1. **Zero-CUDA Direct-Blackwell Runtime (`OpenRM/UVM + GPFIFO + QMD v5.0 + MMIO Doorbell`)**
-   Offline-compiles `327` `sm_121a` kernel entries (`nvcc --cudart none --cubin`, `0` stack bytes, `0` register spills, audited for `ACQBULK -> PREEXIT` prologues) into a `6.02 MiB` shared engine library with runtime ABI dispatch across OpenRM `580.196.07` (`368 B` GPFIFO) and `620.73.04` (`376 B` GPFIFO). Whole-pass command graphs advance across `371` collective boundaries per decode step via host-stepped `GPPut` + user-mode MMIO doorbells with zero GPU host-semaphore spin-polling.
-2. **Online Intra-Island `EP=2 / MoE-TP=8` Shuffle & Bandwidth-Optimal `sm_121a` Kernels**
-   At startup, each 8-node switch island redistributes the `EP=8 / MoE-TP=2` source packs in-place over 200GbE into `EP=2 / MoE-TP=8` (`448` experts/island, `I_loc = 384`, zero extra memory), eliminating intra-island expert stragglers (`W=1` jumps `15.88 -> 22.27 tok/s`) with opt-in `EP=1 / MoE-TP=16` (`S16_MOE_EP1_TP16=1`) also supported. Dedicated singleton (`m = 1`) MoE `W13`/`W2 (K=384)` paths, compact tiny-M CSR compaction, coalesced 128-byte MXFP8 loads with two-deep `ld_global_u4_pol` prefetch, and sharded MLA `Q-A` (`S16_MLA_QA_SHARD=1`, freeing `0.50 GiB`/node) drive sustained LPDDR5X utilization across `C=1..32` (`851.9 tok/s` `32K` cold prefill via `SP=16` at `>= 64` rows and dual microbatching).
-3. **Aligned 5-Layer `DSpark` Tap Geometry, Conditional Confidence & Exact Renewal-Rate Tree DP**
-   Taps the exact 0-indexed Sparse-MLA hidden states (`{75, 79, 83, 87, 91}`), uses true conditional per-position confidence with exact prefix-closed renewal-rate trie DP and tiled 8-CTA Markov top-2 scoring, and combines `DSpark` blocks with lexical suffix extensions up to `W=24`—boosting greedy acceptance from `25%` to `40%` (`3.55 – 3.68 tok/step`) while preserving `6/6` SHA-256 bit-exact `W=1 == W=24` parity for both greedy (`T=0`) and seeded stochastic (`T=1.0, top_p=0.95`, Gumbel-coupled) decoding.
-4. **Direct 64-NIC RoCEv2 Collectives, 1M Sharded KV Pool & Three Native Agent APIs**
-   Drives all four 200GbE ConnectX-7 ports per Spark via `libibverbs` with arrival-driven L1 prefetching, canonical ARMv8.2 NEON BF16 reductions, and `20.52 µs` 16-node AllReduce. Shards the `1,049,600`-token KV pool across each 8-node island with admission-time page reservations, sub-page Radix snapshots isolated by `cache_salt` (`373.7 ms` `32K` warm TTFT), and native OpenAI Chat, OpenAI Responses, and Anthropic Messages servers (`10/10` native engine, gateway, and CLI tool checks passed).
+1. **Direct execution.** CUDA `13.0.88` compiles `340` functions offline. The `6.28 MiB` engine packages `337` `sm_121a` kernel entries with zero stack bytes or spills. The runtime drives OpenRM/UVM through `ioctl`, user-mode `GPFIFO`, QMD v5.0 and an MMIO doorbell. It supports OpenRM `580.196.07` and `620.73.04`. Before and after the run, `/proc/<pid>/maps` showed no CUDA libraries in any of the same 16 processes.
+2. **Weight layout.** Each eight-node island reshuffles its source packs from `EP=8 / MoE-TP=2` to `EP=2 / MoE-TP=8` in place. Sharded MLA `Q-A` saves `0.50 GiB` per node. The engine reads `Kimi-K3.1-Pro-DERISKED-v2` (`85018f0b8b8724ae033e283a58e4562b7b6e2584`) and `Kimi-K3.1-Pro-DSpark` (`50f5a10c9385fb9a225c534dda8f7a1f5ae87110`) read-only.
+3. **Speculative decoding.** DSpark uses sparse MLA layers `{75, 79, 83, 87, 91}`, conditional confidence and prefix-closed tree selection. All six greedy and seeded `W=1` and `W=24` pairs had matching SHA-256 digests. All 12 outputs also matched Wave 9B.
+4. **Transport and serving.** The engine uses `libibverbs` for RoCEv2 collectives, shards KV across each island and isolates prefix snapshots by `cache_salt`. The C++20 server supports `10 s` SSE heartbeats, authenticated `GET /v1/requests` and `POST /v1/cancel`. Cancelling an active `195,177`-token prefill took `19 ms`.
 
 ---
 
@@ -93,23 +130,23 @@ Measured on the same 16 NVIDIA DGX Spark (`GB10`, `128 GiB` UMA) nodes over dual
 
 ```mermaid
 flowchart LR
-  HTTP["s16-serve C++20 HTTP/SSE (Chat, Messages, Responses)"] --> RUN["libs16_fast.so Runner (6.02 MiB, 0 CUDA libs)"]
-  RUN --> CUBIN["327 Offline sm_121a Kernels (ACQBULK -> PREEXIT, 0 spills)"]
+  HTTP["s16-serve C++20 HTTP/SSE (Chat, Messages, Responses)"] --> RUN["libs16_fast.so Runner (6.28 MiB, 0 CUDA libs)"]
+  RUN --> CUBIN["337 Offline sm_121a Kernel Entries (ACQBULK -> PREEXIT, 0 spills)"]
   RUN --> RM["OpenRM / UVM ioctl (580.196.07 & 620.73.04 ABI)"]
   RM --> MEM["RM 0x3e Cached Weights/KV + RM 0x71 Pinned RDMA Slab"]
   CUBIN --> FIFO["4,096-Entry User GPFIFO + QMD v5.0 Graph"]
   FIFO --> BELL["Host-Stepped GPPut + User-Mode MMIO Doorbell"]
-  BELL <-->|"371 decode segments/pass, 0 GPU spin"| RDMA["64-Port 200GbE libibverbs RoCEv2 (20.52 us AR16)"]
+  BELL <-->|"371 decode segments/pass, 0 GPU spin"| RDMA["64-Port 200GbE libibverbs RoCEv2 (14 KiB AR16)"]
   BELL --> GPU["GB10 sm_121a Tensor Cores & 273 GB/s LPDDR5X"]
 ```
 
 | Execution Layer | Zero-CUDA Direct (`BACKEND=direct`, default) | CUDA Reference (`BACKEND=cuda`) | SGLang Container Baseline |
 | --- | --- | --- | --- |
-| Runtime GPU / Python Stack | **Zero `libcuda` / `libcudart` / Python** (`ioctl` on `/dev/nvidiactl`, `/dev/nvidia0`, `/dev/nvidia-uvm`) | `libcuda.so.1` + static `libcudart` (`0` Python) | Python + PyTorch + FlashInfer + Triton + CUDA |
-| Kernel Packaging & Submission | `327` offline `sm_121a` cubins -> `QMD v5.0` (`ACQBULK -> PREEXIT`) + `4,096`-slot `GPFIFO` | `.nv_fatbin` + `cudaGraphLaunch` (`WholePassGraph`) | Python runner + split CUDA Graphs + JIT caches |
-| MoE & Attention Sharding | Online **`EP=2 / MoE-TP=8`** (`448` experts/island, `I=384`) + sharded MLA `Q-A` (`EP=1/TP=16` opt-in) | Same engine code (`build/cuda-ref/`) | Static `EP=8 / MoE-TP=2` + replicated `Q-A` |
-| GPU <-> RDMA Collective Handoff | `QMD RELEASE0` ready word + **host-stepped `GPPut` & user-mode MMIO doorbell** (`0` GPU spin-wait) | `WholePassGraph` + GPU doorbell kernels | Python / custom Verbs / NCCL stream barriers |
-| Unified Memory Mapping (`GB10`) | `RM 0x3e` cached weights/KV + coherent `RM 0x71` (`gpuCachingType=0`) RDMA slab (`>= 10.52 GiB` free) | `cudaMalloc` + `cudaHostAlloc` pinned slab | PyTorch caching allocator (`5.10 GiB` min free) |
+| Runtime GPU / Python Stack | Zero `libcuda` / `libcudart` / Python (`ioctl` on `/dev/nvidiactl`, `/dev/nvidia0`, `/dev/nvidia-uvm`) | `libcuda.so.1` + static `libcudart` (`0` Python) | Python + PyTorch + FlashInfer + Triton + CUDA |
+| Kernel Packaging & Submission | `337` offline `sm_121a` entries -> `QMD v5.0` (`ACQBULK -> PREEXIT`) + `4,096`-slot `GPFIFO` | `.nv_fatbin` + `cudaGraphLaunch` (`WholePassGraph`) | Python runner + split CUDA Graphs + JIT caches |
+| MoE & Attention Sharding | Online `EP=2 / MoE-TP=8` (`448` experts/island, `I=384`) + sharded MLA `Q-A` (`EP=1/TP=16` opt-in) | Same engine code (`build/cuda-ref/`) | Static `EP=8 / MoE-TP=2` + replicated `Q-A` |
+| GPU <-> RDMA Collective Handoff | `QMD RELEASE0` ready word + host-stepped `GPPut` & user-mode MMIO doorbell (`0` GPU spin-wait) | `WholePassGraph` + GPU doorbell kernels | Python / custom Verbs / NCCL stream barriers |
+| Unified Memory Mapping (`GB10`) | `RM 0x3e` cached weights/KV + coherent `RM 0x71` (`gpuCachingType=0`) RDMA slab (`>= 10.48 GiB` free) | `cudaMalloc` + `cudaHostAlloc` pinned slab | PyTorch caching allocator (`5.10 GiB` min free) |
 
 ---
 
@@ -117,9 +154,9 @@ flowchart LR
 
 ![16-Node DGX Spark Dual-Island 200GbE Deployment Architecture](docs/deployment-architecture.svg)
 
-- **Dual-island 200GbE fabric with zero inter-switch bottleneck (`2 TiB` unified memory, `32` ports / `64` RoCEv2 HCAs)**: Eight DGX Spark (`GB10`, `128 GiB` UMA) nodes in Island A (`spark-00 .. spark-07`) connect port `P0` (`2 × 100GbE` dual-rail) to Switch A (`CRS804-4DDQ`), and eight nodes in Island B (`spark-08 .. spark-15`) connect `P0` to Switch B. The two switches have **no uplink between them**; every node's second 200GbE port (`P1`) connects 1-to-1 across islands over eight direct QSFP56 DAC cables (`1.6 Tb/s` bi-directional cross-island bandwidth).
+- **Dual-island 200GbE fabric.** The 16 nodes provide `2 TiB` of unified memory and 32 physical ports with 64 RoCEv2 rails. Each island connects eight nodes through port `P0` to its own `CRS804-4DDQ` switch. Eight QSFP56 cables pair the nodes across islands through `P1`, providing `1.6 Tb/s` per direction without a switch uplink.
 - **Direct LAN access.** The cluster launcher binds Rank 0 to `0.0.0.0:8199` with API key authentication. Clients use the head node’s LAN address. Ranks 1–15 expose no HTTP ports and receive commands over wired RDMA. Use `--loopback-only` for head-local access.
-- **Multi-model local NVMe coexistence & idle-checked switching**: Multiple 1M-context checkpoints live side-by-side read-only on each node's local NVMe under a single `fleet.lock` idle check—spanning full 16-node engines (`spark16-fast` Zero-CUDA Direct **Kimi K3.1 Pro**, SGLang **Kimi K3.1 Pro**, **GLM-5.4**, **DeepSeek V4.1 Flash**, and **MAGI-2 482B** video DiT) plus 8-node `TP=8` sub-rings (**NemoChonk-Flash-422B**).
+- **Model switching.** Each node stores read-only checkpoints on local NVMe. The deployment checks `fleet.lock` for an idle cluster before switching between 16-node deployments (Kimi K3.1 Pro on Direct or SGLang, GLM-5.4, DeepSeek V4.1 Flash and MAGI-2 482B) and eight-node `TP=8` groups (NemoChonk-Flash-422B).
 
 ---
 
@@ -155,4 +192,4 @@ You can select backend, precision, and layout via `S16_BACKEND=direct|cuda`, `S1
 
 ## Documentation
 
-[Direct Blackwell Backend](docs/direct-blackwell.md) · [16-Node Qualification Log](docs/direct-qualification.md) · [Roofline & Baselines](docs/roofline-and-targets.md) · [Architecture](docs/architecture.md) · [Kimi K3.1 Math](docs/kimi-k31-math.md) · [RoCEv2 Collectives](docs/k2k8-roce-collectives.md) · [Speculative Decoding](docs/speculative-tree-dspark.md) · [Operations Guide](docs/running-spark16.md) · [Qualification Guide](docs/parity-and-qualification.md) · [Ops Notes](docs/proven-ops-lessons.md)
+[Direct Blackwell Backend](docs/direct-blackwell.md) · [16-Node Qualification Log](docs/direct-qualification.md) · [Wave 10 Test Plan](docs/wave10-test-plan.md) · [Roofline & Baselines](docs/roofline-and-targets.md) · [Architecture](docs/architecture.md) · [Kimi K3.1 Math](docs/kimi-k31-math.md) · [RoCEv2 Collectives](docs/k2k8-roce-collectives.md) · [Speculative Decoding](docs/speculative-tree-dspark.md) · [Operations Guide](docs/running-spark16.md) · [Qualification Guide](docs/parity-and-qualification.md) · [Ops Notes](docs/proven-ops-lessons.md)

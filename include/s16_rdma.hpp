@@ -413,6 +413,8 @@ public:
     virtual uint32_t rank() const noexcept = 0;
     virtual uint32_t world_size() const noexcept = 0;
     virtual size_t ar16_two_hop_max_bytes() const noexcept = 0;
+    virtual uint32_t rs16_registered_shard_elems() const noexcept = 0;
+    virtual uint32_t rs16_switch_wave() const noexcept = 0;
     virtual DirectSlabMrInfo local_mr_info() const noexcept = 0;
     virtual GpuDirectRingControl* ring_control() noexcept = 0;
 
@@ -483,12 +485,16 @@ public:
 
     /* 2-Hop Reduce-Scatter (RS16: S -> S/16; canonical balanced binary FP32 sum).
      * Any contiguous strip within the registered reduce TX plane can be sent
-     * directly. Its producer may reuse the strip as soon as this call returns. */
+     * directly. Its producer may reuse the strip as soon as this call returns.
+     * Pass all_registered only when the collective plan guarantees all ranks
+     * use disjoint registered inputs. Mixed callers keep the staging geometry
+     * even on ranks that can send directly. */
     virtual bool rs16_bf16(
         uint64_t seq,
         const bf16_t* local_full_in,
         bf16_t* out_local_shard,
-        size_t total_elems) = 0;
+        size_t total_elems,
+        bool all_registered = false) = 0;
 
     /* Adaptive 2-Hop (DIRECT_AR2 -> SWITCH_FULL_AR8) /
      * 3-Hop (SWITCH_RS8 -> DIRECT_AR2 -> SWITCH_AG8 with 7-phase K8 XOR >512 KiB)

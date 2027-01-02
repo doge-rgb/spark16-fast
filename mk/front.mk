@@ -73,14 +73,13 @@ $(BUILD_DIR)/test_xtml_tokenizer_asan: tests/test_xtml_tokenizer.cpp $(FRONT_ASA
 $(BUILD_DIR)/test_http_e2e_asan: tests/test_http_e2e.cpp $(FRONT_ASAN_OBJS) $(FRONT_HEADERS) | $(BUILD_DIR)
 	$(CXX) $(SANITIZE_ASAN_FLAGS) $(FRONT_INC) tests/test_http_e2e.cpp $(FRONT_ASAN_OBJS) $(RPATH_FLAGS) -o $@ $(HOST_LIBS)
 
-run-test-front-asan: $(BUILD_DIR)/test_xtml_tokenizer_asan $(BUILD_DIR)/test_http_e2e_asan
+$(BUILD_DIR)/libs16_cpu_asan.$(SHLIB_EXT): $(ALL_CPU_HEADERS) $(CPU_SRCS) Makefile mk/front.mk | $(BUILD_DIR)
+	$(CXX) $(SANITIZE_ASAN_FLAGS) -fPIC $(SHLIB_FLAGS) $(CPU_SRCS) -o $@ $(HOST_LIBS)
+
+run-test-front-asan: $(BUILD_DIR)/test_xtml_tokenizer_asan $(BUILD_DIR)/test_http_e2e_asan \
+                     $(if $(CPU_SRCS),$(BUILD_DIR)/libs16_cpu_asan.$(SHLIB_EXT))
 	./$(BUILD_DIR)/test_xtml_tokenizer_asan
-	@if [ -n "$(CPU_SRCS)" ]; then \
-		$(CXX) $(SANITIZE_ASAN_FLAGS) -fPIC $(SHLIB_FLAGS) $(CPU_SRCS) -o $(BUILD_DIR)/libs16_cpu_asan.$(SHLIB_EXT) $(HOST_LIBS); \
-		S16_E2E_CPU_LIB=$(BUILD_DIR)/libs16_cpu_asan.$(SHLIB_EXT) ./$(BUILD_DIR)/test_http_e2e_asan; \
-	else \
-		./$(BUILD_DIR)/test_http_e2e_asan; \
-	fi
+	$(if $(CPU_SRCS),S16_E2E_CPU_LIB=$(BUILD_DIR)/libs16_cpu_asan.$(SHLIB_EXT)) ./$(BUILD_DIR)/test_http_e2e_asan
 
 $(BUILD_DIR)/test_xtml_tokenizer_tsan: tests/test_xtml_tokenizer.cpp $(FRONT_TSAN_OBJS) $(FRONT_HEADERS) | $(BUILD_DIR)
 	$(CXX) $(SANITIZE_TSAN_FLAGS) $(FRONT_INC) tests/test_xtml_tokenizer.cpp $(FRONT_TSAN_OBJS) -o $@ $(HOST_LIBS)
@@ -88,14 +87,13 @@ $(BUILD_DIR)/test_xtml_tokenizer_tsan: tests/test_xtml_tokenizer.cpp $(FRONT_TSA
 $(BUILD_DIR)/test_http_e2e_tsan: tests/test_http_e2e.cpp $(FRONT_TSAN_OBJS) $(FRONT_HEADERS) | $(BUILD_DIR)
 	$(CXX) $(SANITIZE_TSAN_FLAGS) $(FRONT_INC) tests/test_http_e2e.cpp $(FRONT_TSAN_OBJS) $(RPATH_FLAGS) -o $@ $(HOST_LIBS)
 
-run-test-front-tsan: $(BUILD_DIR)/test_xtml_tokenizer_tsan $(BUILD_DIR)/test_http_e2e_tsan
+$(BUILD_DIR)/libs16_cpu_tsan.$(SHLIB_EXT): $(ALL_CPU_HEADERS) $(CPU_SRCS) Makefile mk/front.mk | $(BUILD_DIR)
+	$(CXX) $(SANITIZE_TSAN_FLAGS) -fPIC $(SHLIB_FLAGS) $(CPU_SRCS) -o $@ $(HOST_LIBS)
+
+run-test-front-tsan: $(BUILD_DIR)/test_xtml_tokenizer_tsan $(BUILD_DIR)/test_http_e2e_tsan \
+                     $(if $(CPU_SRCS),$(BUILD_DIR)/libs16_cpu_tsan.$(SHLIB_EXT))
 	./$(BUILD_DIR)/test_xtml_tokenizer_tsan
-	@if [ -n "$(CPU_SRCS)" ]; then \
-		$(CXX) $(SANITIZE_TSAN_FLAGS) -fPIC $(SHLIB_FLAGS) $(CPU_SRCS) -o $(BUILD_DIR)/libs16_cpu_tsan.$(SHLIB_EXT) $(HOST_LIBS); \
-		S16_E2E_CPU_LIB=$(BUILD_DIR)/libs16_cpu_tsan.$(SHLIB_EXT) ./$(BUILD_DIR)/test_http_e2e_tsan; \
-	else \
-		./$(BUILD_DIR)/test_http_e2e_tsan; \
-	fi
+	$(if $(CPU_SRCS),S16_E2E_CPU_LIB=$(BUILD_DIR)/libs16_cpu_tsan.$(SHLIB_EXT)) ./$(BUILD_DIR)/test_http_e2e_tsan
 
 MODULE_TESTS      += s16-serve run-test-xtml-tokenizer run-test-grammar run-test-http-e2e
 MODULE_ASAN_TESTS += run-test-front-asan

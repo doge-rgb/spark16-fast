@@ -7,12 +7,14 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <random>
 #include <set>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "s16_cpu_ref.hpp"
+#include "s16_decode_scheduler.hpp"
 #include "s16_rdma.hpp"
 #include "s16_spec_planner.hpp"
 
@@ -54,11 +56,16 @@ void test_canonical_buckets_and_tree_cost_v2() {
         tc.observe_step(widths[i], widths[i], latency[i], widths[i]);
     }
     S16_CHECK(std::fabs(tc.predicted_step_ms(14u) - 106.5f) < 1e-4f);
+    S16_CHECK(std::fabs(tc.predicted_step_ms(96u) - 302.5f) < 1e-4f);
     S16_CHECK(std::fabs(tc.predicted_step_ms(256u) - 540.0f) < 1e-4f);
+    S16_CHECK(std::fabs(tc.predicted_step_ms(384u) - 730.0f) < 1e-4f);
     S16_CHECK(std::fabs(tc.marginal_node_cost_ms(6u) - 5.5f) < 1e-4f);
     S16_CHECK(std::fabs(tc.marginal_node_cost_ms(4u, 4u) - 4.0f) < 1e-4f);
     S16_CHECK(std::fabs(tc.marginal_node_cost_ms(6u, 4u) - 3.625f) < 1e-4f);
     S16_CHECK(std::fabs(tc.marginal_node_cost_ms(4u, 8u) - 2.5f) < 1e-4f);
+    // At 64 rows only the denominator includes the 12 ms spent drafting.
+    S16_CHECK(std::fabs(tc.batch_survival_hurdle(64u, 48.f, 12.f) -
+                        (95.f / 64.f) * 48.f / (255.f + 12.f)) < 1e-5f);
 
     // Hurdles price one additional physical row using the current tree's
     // expected yield. Neither a fixed survival floor nor a ceiling applies.
@@ -403,6 +410,107 @@ void test_dspark_trie_renewal_optimum() {
     }
 }
 
+void test_exact_batch_renewal_optimum() {
+    using namespace s16;
+    using namespace s16::engine;
+    TreeCostV2 cost;
+    // Independently enumerate every combination of slot prefixes. Retain
+    // the best mass at each width, then check every caller budget.
+    using Table = std::vector<std::vector<float>>;
+    auto check = [&](const Table& table, float draft_ms) {
+        const uint32_t active = table.size();
+        std::vector<WireTreeCmd> trees(active);
+        std::vector<TreeSurvival> survival(active);
+        uint32_t limit = 0u;
+        for (uint32_t i = 0; i < active; ++i) {
+            auto& t = trees[i];
+            t.slot = i;
+            t.num_nodes = table[i].size() + 1u;
+            limit += t.num_nodes;
+            t.nodes[0] = {0, -1, 0u, 1.f, 1.f};
+            for (uint16_t j = 1; j < t.num_nodes; ++j) {
+                t.nodes[j] = {j, static_cast<int16_t>(j - 1), j, 1.f, 1.f};
+                survival[i][j] = table[i][j - 1u];
+            }
+        }
+        limit = std::min(limit, kMaxDecodeRows);
+        std::vector<double> mass(limit + 1u);
+        auto enumerate = [&](auto& self, uint32_t i, uint32_t rows, double expected) -> void {
+            if (i == active) {
+                mass[rows] = std::max(mass[rows], expected);
+                return;
+            }
+            self(self, i + 1u, rows, expected);
+            for (float gain : table[i]) {
+                if (rows == limit) break;
+                expected += gain;
+                self(self, i + 1u, ++rows, expected);
+            }
+        };
+        enumerate(enumerate, 0u, active, active);
+        double best_rate = 0.0;
+        uint32_t best = 0u;
+        for (uint32_t cap = active; cap <= limit; ++cap) {
+            const double rate = mass[cap] / (cost.predicted_step_ms(cap) + std::max(0.f, draft_ms));
+            if (rate > best_rate) {
+                best_rate = rate;
+                best = cap;
+            }
+            auto selected = trees;
+            S16_CHECK(trim_decode_batch(selected, survival, cap, cost, draft_ms, true) == best);
+            double expected = active;
+            uint32_t rows = 0u;
+            for (const auto& t : selected) {
+                S16_CHECK(t.validate_topology() && t.num_nodes <= trees[t.slot].num_nodes);
+                rows += t.num_nodes;
+                for (uint16_t j = 1; j < t.num_nodes; ++j) expected += survival[t.slot][j];
+            }
+            S16_CHECK(rows == best && expected == mass[best]);
+        }
+        return best;
+    };
+
+    // After 24 strong proposals, the next gain clears the verification
+    // hurdle (2.5 * 29 / 175). Legacy packing skips the optimal M=33.
+    Table hit(8u, {0.875f, 0.875f, 0.875f, 0.03125f});
+    hit[3].back() = 0.46875f;
+    S16_CHECK(check(hit, 0.f) == 33u);
+    std::vector<WireTreeCmd> trees(8u);
+    std::vector<TreeSurvival> survival(8u);
+    for (size_t i = 0; i < trees.size(); ++i) {
+        trees[i].num_nodes = 5u;
+        std::copy(hit[i].begin(), hit[i].end(), survival[i].begin() + 1);
+    }
+    auto legacy = trees;
+    S16_CHECK(trim_decode_batch(legacy, survival, 40u, cost) == 32u);
+    for (auto& scores : survival) scores.fill(1.f);
+    S16_CHECK(trim_decode_batch(trees, survival, 35u, cost, 0.f, true) == 35u);
+    for (size_t i = 0; i < trees.size(); ++i) S16_CHECK(trees[i].num_nodes == (i < 3 ? 5 : 4));
+
+    // At M=32 a 256 ms latency makes the next gain exactly break even.
+    cost.reset_defaults(125.f);
+    Table tie(32u);
+    tie.front() = {2.5f * 32.f / 256.f};
+    S16_CHECK(check(tie, 0.f) == 32u && check(tie, 1.f) == 33u);
+    cost.reset_defaults();
+    Table wide(240u);
+    wide.back().assign(31u, 1.f);
+    S16_CHECK(check(wide, 0.f) == kMaxDecodeRows);
+
+    std::mt19937 rng(0x16b);
+    for (unsigned trial = 0; trial < 128; ++trial) {
+        Table random(2u + rng() % 3u);
+        for (auto& row : random) {
+            row.resize(rng() % (random.size() == 4u ? 16u : 32u));
+            // The planner emits non-increasing gains. Dyadic scores
+            // make sums exact regardless of the oracle's iteration order.
+            for (auto& gain : row) gain = (rng() % 33u) / 32.f;
+            std::sort(row.rbegin(), row.rend());
+        }
+        check(random, static_cast<float>(int(rng() % 100u) - 25));
+    }
+}
+
 void test_w24_matches_absolute_position_samples() {
     using namespace s16;
     constexpr uint32_t V = 41u;
@@ -499,11 +607,26 @@ void test_dspark_gumbel_coupling() {
     S16_CHECK(std::fabs(out.p1 - std::exp(-1.f) / z) < 1e-6f);
 }
 
+void test_gb10_tree_caps() {
+    using namespace s16;
+    static_assert(engine::DecodeBudgetConfig{}.slot_cap == 0u);
+    static_assert(gb10_tree_cap(4u, 25u) == 24u);
+    const auto check_tier = [](uint32_t first, uint32_t last, uint32_t width) {
+        for (uint32_t n = first; n <= last; ++n) {
+            S16_CHECK(gb10_tree_cap(n) == width && gb10_tree_cap(n, 0u) == width);
+            for (uint32_t cap = 1u; cap <= 24u; ++cap)
+                S16_CHECK(gb10_tree_cap(n, cap) == (n < 4u ? width : cap));
+        }
+    };
+    check_tier(0u, 1u, 24u);
+    check_tier(2u, 3u, 12u);
+    check_tier(4u, 8u, 4u);
+    check_tier(9u, 16u, 3u);
+    check_tier(17u, S16_MAX_SLOTS, 2u);
+}
+
 void test_dspark_proposal_continuation() {
     using namespace s16;
-    static_assert(gb10_tree_cap(1u) == 24u && gb10_tree_cap(2u) == 12u && gb10_tree_cap(4u) == 8u);
-    static_assert(gb10_tree_cap(5u) == 8u && gb10_tree_cap(8u) == 8u &&
-                  gb10_tree_cap(16u) == 8u && gb10_tree_cap(32u) == 8u);
     constexpr uint32_t B = S16_DSPARK_BLOCK_SIZE, V = 64u;
     const WireDsparkDraft first{3u, 2046, 10, B, 0u, 0.7f, 0.9f, 0u, 999u, 17u};
     WireDsparkDraft next{};
@@ -1616,12 +1739,14 @@ int main() {
     S16_RUN_TEST(test_baker_skeleton_sam_and_4gram_pld);
     S16_RUN_TEST(test_dspark_ragged_batches);
     S16_RUN_TEST(test_uniform_markov_lane_replay);
+    S16_RUN_TEST(test_gb10_tree_caps);
     S16_RUN_TEST(test_dspark_proposal_continuation);
     S16_RUN_TEST(test_dspark_conditional_confidence);
     S16_RUN_TEST(test_dspark_third_block_parity);
     S16_RUN_TEST(test_multiorder_suffix_and_single_stream_admission);
     S16_RUN_TEST(test_no_backfill_and_ranked_proposals);
     S16_RUN_TEST(test_dspark_trie_renewal_optimum);
+    S16_RUN_TEST(test_exact_batch_renewal_optimum);
     S16_RUN_TEST(test_w24_matches_absolute_position_samples);
     S16_RUN_TEST(test_dspark_gumbel_coupling);
     S16_RUN_TEST(test_dspark_1rank_vs_16rank_rollout_and_tree_verify);

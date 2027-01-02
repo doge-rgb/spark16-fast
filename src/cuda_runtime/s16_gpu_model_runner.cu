@@ -105,7 +105,7 @@ __global__ void s16_gpu_doorbell_wait_only_kernel(GpuCpuDoorbell* db, uint32_t s
 } // namespace
 
 enum class ForwardOp : uint8_t {
-    ReduceF32, ReduceBF16, ReduceToBF16, ScatterBF16, PairGather, SpGather,
+    ReduceF32, ReduceBF16, ReduceToBF16, ScatterBF16, PairGather, SpGather, RoutedGather,
     SpAllToAll, AllToAll, OwnerGather, OwnerScatter, OwnerBroadcast
 };
 
@@ -116,6 +116,7 @@ struct ForwardCollective {
     size_t count;  // Elements for reductions, bytes per rank for gathers and scatters.
     uint32_t mla_ordinal;
     ForwardStage stage;
+    size_t routed_offset = 0u; // Retained across graph replay.
 };
 
 struct WholePassGraph {
@@ -2101,6 +2102,9 @@ struct GpuRunnerHandle {
     bool                          dense_mxfp8_active = false;
     bool                          parity_probes_enabled = false;
     bool                          profile = false;
+    RuntimeModes                  modes{};
+    size_t                        agreed_coll_half_bytes = SIZE_MAX;
+    size_t                        dsa_free_offset = 0u, dsa_free_bytes = 0u;
 
     S16CudaMultiStreamRuntime     streams;
 
@@ -2295,7 +2299,6 @@ struct GpuRunnerHandle {
     ue8m0_t*                      d_moe_inter_scales  = nullptr; /* [M * top_k, I_exp_loc / 32] */
     bf16_t*                       d_moe_pair_out      = nullptr; /* [M, top_k, H_lat] */
     uint32_t*                     d_moe_work_counters = nullptr; /* [kMoeWorkWords] */
-    kernels::MoeTilePolicy        moe_tile_policy = kernels::MoeTilePolicy::Auto;
     bf16_t*                       d_znorm_all         = nullptr; /* [M, H_lat] */
     bf16_t*                       d_znorm_slice       = nullptr; /* [M, H_lat / W] */
     bf16_t*                       d_ffn_gu_bf16       = nullptr; /* [M, 2 * max(I_dense_loc, I_sh_loc)] */
@@ -2461,8 +2464,8 @@ bool GpuRunnerHandle::ensure_activation_workspace(uint32_t needed_rows, size_t r
     const bool compact = W == 16u && fabric && H == S16_K31_HIDDEN_SIZE &&
         cfg.num_hidden_layers == S16_K31_NUM_LAYERS && NB == 8u &&
         !parity_probes_enabled;
-    const uint32_t decode_rows = compact ? std::min(M, std::max({
-        256u, delta_pool_rows, init_cfg.max_slots * cfg.dspark_block_size})) : M;
+    const uint32_t decode_rows = compact ? std::min(M,
+        unsharded_rows(modes.sp16_rows, delta_pool_rows, init_cfg.max_slots * cfg.dspark_block_size)) : M;
     const size_t ds_stride = static_cast<size_t>(cfg.dspark_num_layers) * 2u *
         (cfg.dspark_num_kv_heads / W) * cfg.dspark_head_dim;
     bank_rows = compact && ds_stride * W <= static_cast<size_t>(NB) * H
@@ -2551,6 +2554,10 @@ bool GpuRunnerHandle::ensure_activation_workspace(uint32_t needed_rows, size_t r
         d_moe_inter_scales   = sub.alloc<ue8m0_t>(static_cast<size_t>(M) * TopK_moe * (I_exp_loc / 32u));
         d_moe_pair_out       = sub.alloc<bf16_t>(static_cast<size_t>(M) * TopK_moe * H_lat);
         const size_t moe_end = sub.cursor;
+        // Only the tail of the MoE workspace is dead during attention.
+        // Derive it in both passes, without moving any captured pointer.
+        dsa_free_offset = align_up_sz(attn_end);
+        dsa_free_bytes = moe_end > dsa_free_offset ? moe_end - dsa_free_offset : 0u;
         sub.cursor = phase_base;
         d_dspark_row_major   = sub.alloc<bf16_t>(static_cast<size_t>(M) * num_taps * H);
         d_h_final            = sub.alloc<bf16_t>(static_cast<size_t>(M) * H);
@@ -2956,10 +2963,17 @@ bool GpuRunnerHandle::bind_loaded_pack_weights(std::string* out_err) {
     std::vector<uint8_t> layer_needs_exp_repack(cfg.num_hidden_layers, 0u);
     SlabSubAllocator aux_dry;
 
-    aux_dry.alloc<mxfp4_e2m1x2_t>(static_cast<size_t>(V_loc) * (H / 2u));
-    aux_dry.alloc<ue8m0_t>(static_cast<size_t>(V_loc) * (H / 32u));
-    aux_dry.alloc<float>(V_loc);
-    aux_dry.alloc<float>(V_loc);
+    // Bind in the same order for dry sizing and real allocation. The
+    // shared verification buffers live separately in the activation slab.
+    auto bind_certified = [&](SlabSubAllocator& sub) {
+        const auto cert = certified_head_sizes(parity_probes_enabled, V_loc, H);
+        if (!cert.norms) return;
+        d_cert_wt_packed    = sub.alloc<mxfp4_e2m1x2_t>(cert.packed);
+        d_cert_wt_scales_rm = sub.alloc<ue8m0_t>(cert.scales);
+        d_cert_tilde_l2     = sub.alloc<float>(cert.norms);
+        d_cert_resid_l2     = sub.alloc<float>(cert.norms);
+    };
+    bind_certified(aux_dry);
 
     for (uint32_t l = 0u; l < cfg.num_hidden_layers; ++l) {
         const int32_t L = static_cast<int32_t>(l);
@@ -3007,15 +3021,13 @@ bool GpuRunnerHandle::bind_loaded_pack_weights(std::string* out_err) {
     SlabSubAllocator aux_sub;
     aux_sub.reset(aux_weight_slab.data(), aux_weight_slab.size());
 
-    d_cert_wt_packed    = aux_sub.alloc<mxfp4_e2m1x2_t>(static_cast<size_t>(V_loc) * (H / 2u));
-    d_cert_wt_scales_rm = aux_sub.alloc<ue8m0_t>(static_cast<size_t>(V_loc) * (H / 32u));
-    d_cert_tilde_l2     = aux_sub.alloc<float>(V_loc);
-    d_cert_resid_l2     = aux_sub.alloc<float>(V_loc);
-
-    S16_LAUNCH_KERNEL(
-        s16_build_certified_lmhead_4bit_kernel, V_loc, 256u, 0u, streams.compute_stream(),
-        d_lm_head_shard, d_cert_wt_packed, d_cert_wt_scales_rm,
-        d_cert_tilde_l2, d_cert_resid_l2, V_loc, H);
+    bind_certified(aux_sub);
+    if (parity_probes_enabled) {
+        S16_LAUNCH_KERNEL(
+            s16_build_certified_lmhead_4bit_kernel, V_loc, 256u, 0u, streams.compute_stream(),
+            d_lm_head_shard, d_cert_wt_packed, d_cert_wt_scales_rm,
+            d_cert_tilde_l2, d_cert_resid_l2, V_loc, H);
+    }
 
     auto bind_f32_or_convert = [&](const std::string& nm, size_t elems) -> const float* {
         const S16TensorEntry* e = main_pack_loader.find_entry(nm);
@@ -3454,8 +3466,9 @@ s16_status_t vt_create_runner_and_load_weights(
 
     r->device_ordinal = resolve_device_ordinal(init_cfg.rank);
     r->init_cfg       = init_cfg;
-    r->profile        = profile_rank(init_cfg.rank, std::getenv("S16_PROFILE"),
-                                     std::getenv("S16_PROFILE_ALL_RANKS"));
+    r->modes          = RuntimeModes::from_env();
+    r->parity_probes_enabled = parity_probes_enabled(init_cfg.init_flags, std::getenv("S16_ENABLE_PARITY_PROBES"));
+    r->profile        = r->modes.profile && (!init_cfg.rank || r->modes.profile_all_ranks);
     r->cfg            = model_cfg;
     r->uma_floor = std::max<uint64_t>(init_cfg.uma_free_floor_bytes, S16_GB10_UMA_SAFE_FLOOR_BYTES);
     if (const char* cg = std::getenv("S16_CUDA_GRAPHS")) {
@@ -3463,14 +3476,6 @@ s16_status_t vt_create_runner_and_load_weights(
     }
     if (const char* wg = std::getenv("S16_WHOLE_GRAPH")) {
         r->use_whole_graph = std::strcmp(wg, "0") != 0;
-    }
-    if (const char* policy = std::getenv("S16_MOE_TILE_POLICY")) {
-        if (!std::strcmp(policy, "narrow")) r->moe_tile_policy = kernels::MoeTilePolicy::Narrow;
-        else if (!std::strcmp(policy, "wide")) r->moe_tile_policy = kernels::MoeTilePolicy::Wide;
-        else if (std::strcmp(policy, "auto")) {
-            if (out_err) *out_err = "S16_MOE_TILE_POLICY must be auto, narrow or wide";
-            return S16_ERR_INVALID_ARG;
-        }
     }
 
     // A blocking launch cannot return control to the host doorbell loop.
@@ -3660,7 +3665,7 @@ bool replicate_mla_qa(GpuRunnerHandle* r) {
         ly.d_mla_q_a_proj_repl = reinterpret_cast<const bf16_t*>(base + stride * cfg.mla_ordinal(l));
         ly.mla_qa_replicated = true;
     }
-    if (r->init_cfg.rank == 0u && std::getenv("S16_PROFILE")) {
+    if (r->init_cfg.rank == 0u && r->profile) {
         std::fprintf(stderr, "[mla] replicated q_a layers=%u bytes=%zu\n", cfg.num_mla_layers, total);
     }
     return true;
@@ -3674,11 +3679,8 @@ bool plan_prefill_and_replica(GpuRunnerHandle* r) {
     struct Vote { uint32_t pages, slices; PrefillMode dual; };
     Vote local{0u, 1u, PrefillMode::Unsplit};
 #ifdef S16_DIRECT
-    local.dual = prefill_mode(std::getenv("S16_PREFILL_DUAL_MB"));
-    local.slices = 4u;
-    if (const char* arg = std::getenv("S16_PREFILL_RS_SLICES")) {
-        local.slices = !std::strcmp(arg, "4") ? 4u : !std::strcmp(arg, "2") ? 2u : 1u;
-    }
+    local.dual = r->modes.prefill_dual_mb;
+    local.slices = std::max(1u, r->modes.prefill_rs_slices);
 #endif
     if (!(r->init_cfg.init_flags & S16_INIT_FLAG_REPLICATE_MLA) &&
         (r->init_cfg.init_flags & S16_INIT_FLAG_DENSE_MXFP8) &&
@@ -3687,13 +3689,7 @@ bool plan_prefill_and_replica(GpuRunnerHandle* r) {
         cfg.kv_lora_rank == 512u && cfg.qk_rope_head_dim == 64u &&
         cfg.qk_nope_head_dim == 128u && cfg.dsa_index_topk == 2048u &&
         cfg.routed_expert_hidden_size >= 6u * cfg.mla_kv_a_dim()) {
-        uint32_t tokens = MlaReplicaCoverage::max_pages * kKvPageTokens;
-        if (const char* arg = std::getenv("S16_MLA_REPLICA_TOKENS")) {
-            char* end = nullptr;
-            const auto n = std::strtoul(arg, &end, 10);
-            tokens = *arg >= '0' && *arg <= '9' && !*end ? std::min<unsigned long>(tokens, n) : 0u;
-        }
-        local.pages = std::min(r->max_kv_pages, tokens / kKvPageTokens);
+        local.pages = std::min(r->max_kv_pages, r->modes.mla_replica_tokens / kKvPageTokens);
         if (local.pages && !cuda_runtime::verify_uma_allocation_headroom(640ULL << 20, r->uma_floor))
             local.pages = 0u;
     }
@@ -3707,7 +3703,7 @@ bool plan_prefill_and_replica(GpuRunnerHandle* r) {
         if (v.slices != local.slices) local.slices = 1u;
         if (v.dual != local.dual) local.dual = PrefillMode::Unsplit;
     }
-    if (!r->init_cfg.rank && (mismatch || std::getenv("S16_PROFILE"))) {
+    if (!r->init_cfg.rank && (mismatch || r->profile)) {
         std::fprintf(stderr, "[prefill] %sreplica_pages=%u rs_slices=%u dual_mb=%u "
                      "(rank0 requested %u/%u/%u)\n", mismatch ? "rank mismatch, downgraded " : "",
                      local.pages, local.slices, unsigned(local.dual),
@@ -3794,7 +3790,7 @@ bool replicate_mla_kva(GpuRunnerHandle* r) {
     if (!agree(ok) || std::find(votes.begin(), votes.end(), 0u) != votes.end()) return false;
     r->d_mla_replica_pool = static_cast<MlaFp8TokenEntry*>(slab.data());
     r->mla_replica_tokens = tokens;
-    if (!r->init_cfg.rank && std::getenv("S16_PROFILE"))
+    if (!r->init_cfg.rank && r->profile)
         std::fprintf(stderr, "[mla] replica pages=%u planes=%u bytes=%zu kva=in-place\n",
                      coverage.pages, plane, bytes);
     return true;
@@ -4256,7 +4252,17 @@ s16_status_t vt_bind_fabric_and_alloc_state(
     auto& prefill_chunk_tokens = effective_cfg.prefill_chunk_tokens;
     if (!r || r->dense_mxfp8_active) return S16_ERR_INVALID_ARG;
     const bool to_ep2 = (startup_flags & kStartupFlagMoeEp2Tp8) != 0u;
-    r->parity_probes_enabled = (startup_flags & kStartupFlagParityProbes) != 0u;
+    // Recheck the exact snapshot used for weight binding and graph policy.
+    // No optional conversion or differently sized fabric call precedes this vote.
+    auto local_modes = r->modes;
+    if (r->parity_probes_enabled != bool(startup_flags & kStartupFlagParityProbes) ||
+        local_modes != RuntimeModes::from_env()) local_modes.valid = 0;
+    if (r->init_cfg.world_size == 16u && fabric) {
+        std::array<RuntimeModes, 16> votes{};
+        if (!fabric->pair_ag16(1u, &local_modes, sizeof(local_modes), votes.data())) return S16_ERR_RDMA_FAULT;
+        if (!agree_runtime_modes(votes) || local_modes != votes.front()) return S16_ERR_STARTUP_DISAGREE;
+    }
+    if (!local_modes.valid) return S16_ERR_INVALID_ARG;
     (void)cudaSetDevice(r->device_ordinal);
 
     r->topo          = topo;
@@ -4469,7 +4475,7 @@ s16_status_t vt_bind_fabric_and_alloc_state(
     }
     // Coherent staging can differ even at the same logical prefill bound.
     WorkspaceVote limits{local_prefill, static_cast<uint32_t>(
-        r->coll_half_bytes / (size_t(r->cfg.vocab_size) * sizeof(float)))};
+        r->coll_half_bytes / (size_t(r->cfg.vocab_size) * sizeof(float))), r->coll_half_bytes};
     if (W == 16u && r->fabric) {
         std::array<WorkspaceVote, 16> votes{};
         if (!r->fabric->pair_ag16(1u, &limits, sizeof(limits), votes.data())) return S16_ERR_RDMA_FAULT;
@@ -4481,8 +4487,9 @@ s16_status_t vt_bind_fabric_and_alloc_state(
     }
     r->full_logits_tile_rows = limits.full_logits_tile_rows;
     if (production) {
+        r->agreed_coll_half_bytes = limits.collective_half_bytes;
         const uint32_t agreed = limits.prefill_rows;
-        if (!R && (agreed != prefill_chunk_tokens || std::getenv("S16_PROFILE"))) {
+        if (!R && (agreed != prefill_chunk_tokens || r->profile)) {
             std::fprintf(stderr, "[prefill] requested=%u provisioned=%u full_logits_tile_rows=%u mla_qa_repl=%u\n",
                          prefill_chunk_tokens, agreed, r->full_logits_tile_rows,
                          unsigned(r->mla_qa_repl_slab.data() != nullptr));
@@ -4493,17 +4500,25 @@ s16_status_t vt_bind_fabric_and_alloc_state(
         if (out_err) *out_err = "MLA KV-A startup broadcast failed";
         return S16_ERR_RDMA_FAULT;
     }
-    const bool warm = !prewarm || prewarm_whole_pass_graphs(r);
-    const auto ready = !warm ? S16_ERR_INTERNAL :
-        production && !cuda_runtime::verify_uma_allocation_headroom(0u, r->uma_floor)
-            ? S16_ERR_OOM_UMA_FLOOR : S16_OK;
+    // Decode and short suffixes cannot borrow the MoE tail. Reserve their
+    // shared slab before graph capture and vote even if this rank runs out.
+    static_assert(S16_K31_MAX_POSITION_EMBEDDINGS <= kDsaScratchFloats);
+    const bool need_scores = production && r->cfg.dsa_index_topk > 0u &&
+        static_cast<size_t>(r->max_kv_pages) * kKvPageTokens > r->cfg.dsa_index_topk;
+    auto ready = S16_OK;
+    if (need_scores && !r->ensure_dsa_score_scratch(kDsaScratchFloats))
+        ready = S16_ERR_OOM_UMA_FLOOR;
+    else if (prewarm && !prewarm_whole_pass_graphs(r))
+        ready = S16_ERR_INTERNAL;
+    else if (production && !cuda_runtime::verify_uma_allocation_headroom(0u, r->uma_floor))
+        ready = S16_ERR_OOM_UMA_FLOOR;
     if (auto status = vote_status(ready); status != S16_OK) {
         if (out_err) *out_err = status == S16_ERR_OOM_UMA_FLOOR
-            ? "Insufficient MemAvailable after graph warmup" : "Failed initializing graph scratch metadata";
+            ? "Insufficient MemAvailable for DSA scratch or graph warmup" : "Failed initializing graph scratch metadata";
         return status;
     }
 #ifdef S16_DIRECT
-    if (production && std::getenv("S16_PROFILE")) {
+    if (production && r->profile) {
         const size_t ring = r->d_dspark_rings ? size_t(max_slots + r->max_kda_snaps) *
             r->cfg.dspark_num_layers * r->cfg.dspark_block_size * 2u *
             (r->cfg.dspark_num_kv_heads / W) * r->cfg.dspark_head_dim * sizeof(bf16_t) : 0u;
@@ -5265,6 +5280,7 @@ struct CollectiveSlice {
     size_t staged = 0u;       // bytes in each host staging half
     size_t reduction = 0u;    // BF16 TX elements, RX holds one sixteenth
     size_t gather = 0u;       // bytes beyond the registered RS result
+    size_t routed = 0u;       // after all padded SP hidden packets
 };
 
 struct CollectivePass {
@@ -5293,9 +5309,13 @@ struct CollectivePass {
     ForwardCollective outstanding{};
     CollectiveSlice outstanding_wire{};
 
+    bool registered_reduction(size_t count, CollectiveSlice slice) const {
+        const auto capacity = r->slab_layout.reduce_plane_bytes / sizeof(bf16_t);
+        return r->coherent_slab && count && slice.reduction < capacity && count <= capacity - slice.reduction;
+    }
     bf16_t* reduce_plane(size_t count, bool input, CollectiveSlice slice) const {
         const auto& layout = r->slab_layout;
-        if (r->coherent_slab && count && slice.reduction + count <= layout.reduce_plane_bytes / sizeof(bf16_t)) {
+        if (registered_reduction(count, slice)) {
             const auto offset = input ? layout.reduce_tx_offset : layout.reduce_rx_offset;
             return reinterpret_cast<bf16_t*>(static_cast<uint8_t*>(r->coherent_slab) + offset)
                    + (input ? slice.reduction : slice.reduction / 16u);
@@ -5376,6 +5396,8 @@ struct ForwardPass : CollectivePass {
     bf16_t* hybrid_ffn_out = nullptr;
     uint32_t max_possible_vis = 0u;
     uint32_t score_tile_rows = 0u;
+    bool reclaimed_scores = false, radix11 = false;
+    LongPrefillProfile<> timing{};
     uint32_t max_slot_span = 0u;
     std::vector<kernels::KdaVerifySpan> kda_spans{};
     std::vector<int32_t> host_vis_idx{};
@@ -5435,7 +5457,10 @@ bool ForwardPass::prepare() {
     if (is_contiguous_prefill) {
         const auto& spans = out_result.prefill_spans;
         if (spans.empty() || spans.size() > num_rows) return false;
-        use_mla_replica = num_rows < 256u && r->mla_replica_tokens && !record_layer_probes;
+        // An explicit long-context transport also applies to warm prefixes.
+        // Keep the replica for short prompts and the default policy.
+        use_mla_replica = num_rows < 256u && r->mla_replica_tokens && !record_layer_probes &&
+            (!owner_cache || max_possible_vis <= cfg.dsa_index_topk || r->modes.mla_long == MlaLongMode::Auto);
         uint32_t next = 0u;
         for (const auto& s : spans) {
             if (!s.count || s.first != next || s.count > num_rows - next || s.slot >= max_slots)
@@ -5528,7 +5553,23 @@ bool ForwardPass::prepare() {
         max_possible_vis = std::min(std::bit_ceil(max_possible_vis), cfg.max_position_embeddings);
     }
     score_tile_rows = std::min(num_rows, std::max(1u, kDsaScratchFloats / std::max(1u, max_possible_vis)));
-    return !has_any_long_dsa || r->ensure_dsa_score_scratch(score_tile_rows * max_possible_vis);
+    if (!has_any_long_dsa) return true;
+    const auto& modes = r->modes;
+    if (is_contiguous_prefill && (modes.dsa_q8 || modes.dsa_radix11 || modes.dsa_score_rows)) {
+        // Only large prefills reclaim activation scratch. Short suffixes
+        // share the existing score slab with decode.
+        const size_t available = !recording && num_rows >= 256u ? r->dsa_free_bytes : 0u;
+        const auto histogram = modes.dsa_radix11 && cfg.dsa_index_topk == S16_K31_DSA_INDEX_TOPK
+            ? kernels::dsa_radix11_scratch_bytes(1u, max_possible_vis) : 0u;
+        const auto plan = dsa_scratch_plan(num_rows, max_possible_vis, available, histogram, modes.dsa_score_rows);
+        score_tile_rows = plan.rows;
+        reclaimed_scores = plan.reclaimed;
+        radix11 = plan.radix;
+        if (reclaimed_scores) return true;
+    }
+    const uint32_t histogram_words = radix11
+        ? static_cast<uint32_t>(kernels::dsa_radix11_row_words(max_possible_vis)) : 0u;
+    return r->ensure_dsa_score_scratch(score_tile_rows * (max_possible_vis + histogram_words));
 }
 
 bool CollectivePass::run_collective(const ForwardCollective& step, CollectiveSlice slice) {
@@ -5551,11 +5592,15 @@ bool CollectivePass::run_collective(const ForwardCollective& step, CollectiveSli
             break;
         case ForwardOp::ScatterBF16:
             ok = r->fabric->rs16_bf16(seq, reduce_plane(step.count, true, slice),
-                                     reduce_plane(step.count, false, slice), step.count);
+                                     reduce_plane(step.count, false, slice), step.count,
+                                     registered_reduction(step.count, slice));
             break;
         case ForwardOp::PairGather:
             ok = r->fabric->pair_ag16(seq, tx, step.count, rx);
             break;
+        case ForwardOp::RoutedGather:
+            slice.gather = step.routed_offset;
+            [[fallthrough]];
         case ForwardOp::SpGather:
             ok = r->fabric->pair_ag16(seq, tx, step.count, sp_gather_rx(step.count, slice));
             break;
@@ -5617,7 +5662,7 @@ bool CollectivePass::drain_pipeline() {
 
 bool CollectivePass::collective(ForwardOp op, size_t count, uint32_t mla_ordinal) {
     if (!launch_ok) return false;
-    const ForwardCollective step{op, count, mla_ordinal, stage};
+    const ForwardCollective step{op, count, mla_ordinal, stage, wire.routed};
     if (recording) return record_collective(step, false);
     if (pipelined) return collective_begin(op, count, mla_ordinal) && collective_end() && drain_pipeline();
     if (!r->fabric || W == 1u) {
@@ -5638,7 +5683,7 @@ bool CollectivePass::collective(ForwardOp op, size_t count, uint32_t mla_ordinal
 
 bool CollectivePass::collective_begin(ForwardOp op, size_t count, uint32_t mla_ordinal) {
     if (!launch_ok) return false;
-    pending_step = {op, count, mla_ordinal, stage};
+    pending_step = {op, count, mla_ordinal, stage, wire.routed};
     if (recording) return record_collective(pending_step, true);
     if (pipelined) {
         if (!count || (outstanding.count && outstanding_wire.staged == wire.staged)) return false;
@@ -5732,10 +5777,14 @@ bool ForwardPass::enqueue_slice(SpRows mb, Phase phase, uint32_t layer, uint32_t
     // (attention QKV, dense projection scratch and expert CSR) are ordered
     // on the same queue and can be reused immediately by the other slice.
     const size_t row_offset = mb.first;
-    const size_t stride = r->coll_half_bytes / this->num_rows;
-    const size_t coll_half_bytes = dual ? stride * num_rows : r->coll_half_bytes;
+    const size_t common_half = std::min(r->coll_half_bytes, r->agreed_coll_half_bytes);
+    const size_t stride = common_half / this->num_rows;
+    const size_t coll_half_bytes = dual ? stride * num_rows : common_half;
+    const size_t hidden_row = H + H / 32u + 6u * cfg.num_experts_per_token;
+    const size_t routed_row = cfg.routed_expert_hidden_size + cfg.routed_expert_hidden_size / 32u;
     const auto slice_wire = [&](size_t first) {
-        return CollectiveSlice{first * stride, first * H, first * (H + H / 32u + 6u * cfg.num_experts_per_token)};
+        return CollectiveSlice{first * stride, first * H, first * hidden_row,
+            routed_gather_offset(this->num_rows, first, hidden_row, routed_row)};
     };
     wire = slice_wire(row_offset);
     // The two gathers have independent source pitches and may even use
@@ -6017,7 +6066,8 @@ bool ForwardPass::enqueue_slice(SpRows mb, Phase phase, uint32_t layer, uint32_t
             launch_ok = last ? doorbell.finish() : submit(s + 1u) && doorbell.wait_ready();
             if (!launch_ok) return;
             const auto start = std::chrono::steady_clock::now();
-            launch_ok = r->fabric->rs16_bf16(inout_rdma_seq++, tx + s * count, rx + s * (count / W), count);
+            launch_ok = r->fabric->rs16_bf16(inout_rdma_seq++, tx + s * count, rx + s * (count / W),
+                                              count, registered_reduction(sublayer_size, wire));
             const double us = std::chrono::duration<double, std::micro>(
                 std::chrono::steady_clock::now() - start).count();
             rdma_us_accum += us;
@@ -6290,7 +6340,8 @@ bool ForwardPass::enqueue_slice(SpRows mb, Phase phase, uint32_t layer, uint32_t
                         nullptr, ssm, r->d_kda_attn_f32,
                         r->d_delta_k_f32 + vec, r->d_delta_v_f32 + vec, r->d_delta_g_f32 + vec,
                         r->d_delta_beta_f32 + sc, static_cast<uint32_t>(kda_spans.size()),
-                        num_rows, H_loc, D_kda, cstream, r->d_kda_spans, row_meta, max_slot_span));
+                        num_rows, H_loc, D_kda, cstream, r->d_kda_spans, row_meta, max_slot_span,
+                        r->modes.kda_ancestor_masks));
                 }
 
                 const bool quant = use_mx && ly.mx_attn_o && !(D_kda & 31u);
@@ -6504,21 +6555,19 @@ bool ForwardPass::enqueue_slice(SpRows mb, Phase phase, uint32_t layer, uint32_t
                 }
             });
 
-            /* Long-context (`vis_len > dsa_index_topk`, `> 2048`) Strict-NoPE `m16n8k32` Tensor-Core DSA Top-K */
+            // Profiling fences only complete stages, never individual radix passes.
+            const bool measure = r->profile && is_contiguous_prefill && has_any_long_dsa && !recording;
+            auto mark = [&](double* elapsed) {
+                return timing.mark(measure, elapsed, [&] { return rt::stream_sync(cstream) == cudaSuccess; });
+            };
             if (has_any_long_dsa) {
-                constexpr uint32_t ways = S16ClusterTopology::kOwnerCacheWays;
-                const uint32_t chunk_rows = (num_rows + ways - 1u) / ways;
                 const size_t row_bytes = cfg.dsa_index_topk * sizeof(int32_t);
-                const size_t slice_bytes = chunk_rows * row_bytes;
-                const bool split = owner_cache && num_rows >= ways &&
-                    distribute_dsa_scores(num_rows, max_possible_vis, is_contiguous_prefill) &&
-                    slice_bytes <= coll_half_bytes / (use_mla_replica ? W : ways);
-                const uint32_t begin = split ? std::min(num_rows, r->topo.entry(R).island_pos * chunk_rows) : 0u;
-                const uint32_t end = split ? std::min(num_rows, begin + chunk_rows)
-                                           : (owned_slot >= 0 || use_mla_replica ? num_rows : 0u);
                 const size_t q_bytes = size_t(Hidx_loc) * Didx * sizeof(bf16_t);
-                const bool routed = split && is_contiguous_prefill && !(q_bytes % sizeof(uint4)) &&
-                                    chunk_rows * q_bytes <= coll_half_bytes / W;
+                const auto [ways, chunk_rows, begin, end, routed] = dsa_shard(
+                    r->modes.dsa_ways, W, R, r->topo.entry(R).island_pos, num_rows, max_possible_vis,
+                    is_contiguous_prefill, owner_cache, use_mla_replica, owned_slot >= 0,
+                    coll_half_bytes, q_bytes, row_bytes);
+                const size_t slice_bytes = chunk_rows * row_bytes;
                 auto route = [&](const void* src, void* dst, uint64_t sources,
                                  size_t width, size_t input, size_t output) {
                     S16_LAUNCH_KERNEL(s16_dsa_route_slices_kernel,
@@ -6530,7 +6579,8 @@ bool ForwardPass::enqueue_slice(SpRows mb, Phase phase, uint32_t layer, uint32_t
                 if (W > 1u) {
                     const uint32_t gathered = routed ? chunk_rows : num_rows;
                     if (routed) {
-                        route(r->d_dsa_q_loc, tx_bf16, dsa_query_positions(r->topo), chunk_rows * q_bytes,
+                        route(r->d_dsa_q_loc, tx_bf16, ways == 16u ? kDsaLogicalRanks : dsa_query_positions(r->topo),
+                              chunk_rows * q_bytes,
                               num_rows * q_bytes, W * chunk_rows * q_bytes);
                         if (!collective(ForwardOp::AllToAll, chunk_rows * q_bytes)) return false;
                     } else {
@@ -6562,28 +6612,43 @@ bool ForwardPass::enqueue_slice(SpRows mb, Phase phase, uint32_t layer, uint32_t
 
                 // Score in device memory. The scorer uses this buffer as packed
                 // query scratch and leaves precomputed short rows untouched.
+                if (!mark(nullptr)) return false;
+                if (reclaimed_scores && recording) return false;
+                auto* scores = reclaimed_scores
+                    ? reinterpret_cast<float*>(static_cast<uint8_t*>(r->act_slab.data()) + r->dsa_free_offset)
+                    : static_cast<float*>(r->dsa_score_slab.data());
+                auto* histogram = radix11
+                    ? reinterpret_cast<uint32_t*>(scores + size_t(score_tile_rows) * max_possible_vis) : nullptr;
+                const uint32_t pages = is_contiguous_prefill && r->modes.dsa_q8 ? r->modes.dsa_k_pages : 0u;
                 for (uint32_t base = begin; base < end; base += score_tile_rows) {
                     const kernels::DsaPagedBatch batch{
                         row_meta, long_dsa,
                         is_contiguous_prefill ? nullptr : r->d_slot_seq_lens,
-                        r->max_pages_per_slot, base};
+                        r->max_pages_per_slot, base, pages};
                     const cudaError_t status = kernels::launch_dsa_paged_batch(
                         r->d_dsa_q_full + size_t(routed ? base - begin : base) * Hidx * Didx,
                         r->d_dsa_w_full + static_cast<size_t>(base) * Hidx,
                         dsa_layer_pool, r->d_slot_page_tables, batch,
-                        static_cast<float*>(r->dsa_score_slab.data()),
+                        scores,
                         phys_topk + static_cast<size_t>(base) * cfg.dsa_index_topk,
                         std::min(end - base, score_tile_rows), max_possible_vis,
-                        Hidx, Didx, cfg.dsa_index_topk, cstream);
+                        Hidx, Didx, cfg.dsa_index_topk, cstream, histogram);
                     if (status != cudaSuccess) return false;
                 }
-                if (split) {
+                if (!mark(&timing.score_us)) return false;
+                if (ways > 1u) {
                     const size_t bytes = (end - begin) * row_bytes;
                     const auto* indices = phys_topk + static_cast<size_t>(begin) * cfg.dsa_index_topk;
-                    if (rt::memcpy_d2d_async(tx, indices, bytes, cstream) != cudaSuccess) return false;
+                    if (bytes && rt::memcpy_d2d_async(tx, indices, bytes, cstream) != cudaSuccess) return false;
                     if (bytes < slice_bytes && cudaMemsetAsync(tx + bytes, 0xff,
                             slice_bytes - bytes, cstream) != cudaSuccess) return false;
-                    if (use_mla_replica) {
+                    if (ways == 16u) {
+                        // PairGather writes rank * slice_bytes regardless of island order.
+                        // Only the contiguous prefix comprises actual prompt rows.
+                        if (!collective(ForwardOp::PairGather, slice_bytes) ||
+                            rt::memcpy_d2d_async(phys_topk, rx, num_rows * row_bytes, cstream) != cudaSuccess)
+                            return false;
+                    } else if (use_mla_replica) {
                         if (!collective(ForwardOp::PairGather, slice_bytes)) return false;
                         route(rx, phys_topk, dsa_scorer_ranks(r->topo, R), slice_bytes,
                               W * slice_bytes, num_rows * row_bytes);
@@ -6592,6 +6657,7 @@ bool ForwardPass::enqueue_slice(SpRows mb, Phase phase, uint32_t layer, uint32_t
                         if (owned_slot >= 0 && rt::memcpy_d2d_async(phys_topk, rx,
                                 num_rows * row_bytes, cstream) != cudaSuccess) return false;
                     }
+                    if (!mark(&timing.index_us)) return false;
                 }
             }
 
@@ -6609,11 +6675,24 @@ bool ForwardPass::enqueue_slice(SpRows mb, Phase phase, uint32_t layer, uint32_t
             const size_t scratch_words = static_cast<size_t>(num_rows) * H;
             const uint32_t capacity = static_cast<uint32_t>(std::min<size_t>(
                 UINT16_MAX, scratch_words * sizeof(float) / sizeof(MlaFp8TokenEntry)));
-            const bool parallel_mla = native_owner && is_contiguous_prefill && num_rows >= 256u &&
+            const auto mode = r->modes.mla_long;
+            const bool parallel_mla = native_owner && is_contiguous_prefill && !use_mla_replica &&
+                mla_broadcast_requested(mode, num_rows >= 256u, num_rows >= sm121::kNumSms,
+                                        visible_bound <= capacity) &&
                 H == S16_K31_HIDDEN_SIZE && cfg.routed_expert_hidden_size >= H_loc * Kva &&
                 capacity >= cfg.dsa_index_topk &&
                 static_cast<size_t>(slots) + capacity + 1u <= scratch_words;
             const size_t wire_bytes = owner_bf16 ? sizeof(bf16_t) : sizeof(float);
+            const size_t query_row = size_t(H_loc) * Kva * wire_bytes;
+            const size_t context_row = size_t(H_loc) * Rkv * wire_bytes;
+            const bool gather_native = native_owner && !parallel_mla && !use_mla_replica;
+            const uint32_t owner_tile = gather_native
+                ? owner_mla_tile_rows(num_rows, coll_half_bytes, query_row, context_row) : num_rows;
+            const bool tiled = owner_tile < num_rows;
+            if (gather_native && (!owner_tile || !r->owner_mla_scratch.data ||
+                r->owner_mla_scratch.bytes < kernels::owner_mla_scratch_bytes() ||
+                (tiled && cfg.routed_expert_hidden_size < H_loc * Kva))) return false;
+            const bool device_io = parallel_mla || use_mla_replica || tiled;
             // Only the non-native owner fallback still expands full gathered buffers.
             auto pack_tx = [&](const float* src, size_t n) {
                 S16_LAUNCH_KERNEL(s16_cast_f32_to_bf16_kernel, s16_vec4_blocks(n),
@@ -6628,7 +6707,7 @@ bool ForwardPass::enqueue_slice(SpRows mb, Phase phase, uint32_t layer, uint32_t
                 check_launch(kernels::launch_owner_mla_absorb(
                     r->d_mla_qb, ly.d_w_kc, owner_bf16 ? nullptr : tx_f32,
                     num_rows, H_loc, D_nope, D_pe, Rkv, cstream,
-                    (parallel_mla || use_mla_replica) ? zin : owner_bf16 ? tx_bf16 : nullptr));
+                    device_io ? zin : owner_bf16 ? tx_bf16 : nullptr));
             });
 
             if (use_mla_replica) {
@@ -6653,11 +6732,29 @@ bool ForwardPass::enqueue_slice(SpRows mb, Phase phase, uint32_t layer, uint32_t
                             tx, cstream));
                     }
                     if (!collective(ForwardOp::OwnerBroadcast, packet_bytes, mo)) return false;
+                    if (measure) timing.packet(tx, limit);
                     check_launch(kernels::launch_mla_local_prefill(
                         zin + size_t(first) * H_loc * Kva, tx,
                         reinterpret_cast<int32_t*>(r->d_proj_f32_scratch),
                         reinterpret_cast<MlaFp8TokenEntry*>(shared_out),
                         znorm + size_t(first) * H_loc * Rkv, count, cstream));
+                }
+            } else if (tiled) {
+                // Use the same device Q/O storage as parallel MLA. The two
+                // wire halves hold only a tile, in way-major order on the owner.
+                for (uint32_t first = 0; first < num_rows; first += owner_tile) {
+                    const auto count = std::min(owner_tile, num_rows - first);
+                    if (rt::memcpy_d2d_async(tx, zin + size_t(first) * H_loc * Kva,
+                            count * query_row, cstream) != cudaSuccess ||
+                        !collective(ForwardOp::OwnerGather, count * query_row, mo)) return false;
+                    if (owned_slot >= 0)
+                        check_launch(kernels::launch_owner_sparse_mla_bf16(
+                            rx_bf16, mla_layer_pool, phys_topk + size_t(first) * cfg.dsa_index_topk, tx_bf16,
+                            count, cfg.dsa_index_topk, cstream, !is_contiguous_prefill, r->owner_mla_scratch,
+                            num_rows));
+                    if (!collective(ForwardOp::OwnerScatter, count * context_row, mo) ||
+                        rt::memcpy_d2d_async(znorm + size_t(first) * H_loc * Rkv, rx,
+                            count * context_row, cstream) != cudaSuccess) return false;
                 }
             } else if (owner_cache) {
                 // Non-owners record both handoffs with no intervening MLA kernel.
@@ -6691,12 +6788,14 @@ bool ForwardPass::enqueue_slice(SpRows mb, Phase phase, uint32_t layer, uint32_t
                 });
             }
 
+            if (!mark(use_mla_replica ? &timing.replica_us :
+                      parallel_mla ? &timing.broadcast_us : &timing.owner_us)) return false;
             exec_gpu_segment([&]() {
                 const bool quant = use_mx && ly.mx_attn_o && !(D_v & 31u);
                 check_launch(kernels::launch_owner_mla_project(
                     owner_bf16 ? nullptr : rx_f32, ly.d_w_vc_t, r->d_g_out,
                     quant ? nullptr : r->d_attn_gated_bf16, num_rows, H_loc, Rkv, D_v, cstream,
-                    (parallel_mla || use_mla_replica) ? znorm : owner_bf16 ? rx_bf16 : nullptr,
+                    device_io ? znorm : owner_bf16 ? rx_bf16 : nullptr,
                     quant ? r->d_dense_act_fp8 : nullptr, quant ? r->d_dense_act_sc : nullptr));
 
                 project_sublayer(r->d_attn_gated_bf16, ly.d_attn_o_proj, ly.mx_attn_o, O_loc, quant);
@@ -6782,6 +6881,11 @@ bool ForwardPass::enqueue_slice(SpRows mb, Phase phase, uint32_t layer, uint32_t
             const size_t local_shard_bytes = shard_gate ? shard_bytes :
                 (gather_mxfp8 ? fp8_bytes : local_elems * sizeof(bf16_t));
             if (local_shard_bytes > coll_half_bytes / W) return false;
+            // Check the entire A+B region with the full prompt geometry.
+            // Unpack and the fabric must make exactly the same fallback.
+            const bool reg_down = r->modes.reg_routed_gather && sp && gather_mxfp8 &&
+                r->coherent_slab && r->slab_layout.can_gather_sp(
+                    size_t(this->num_rows) * routed_row / W, slice_wire(0u).routed);
 
             bool sh_quant = use_mx && ly.mx_moe_sh_down && !(Ish_loc & 31u);
             if (down) {
@@ -6843,7 +6947,8 @@ bool ForwardPass::enqueue_slice(SpRows mb, Phase phase, uint32_t layer, uint32_t
 
                 // Fork outside individual segments, after publishing the gather.
                 // The activation stays on the shared stream until the latent reduction.
-                if (!collective_begin(ForwardOp::PairGather, local_shard_bytes)) return false;
+                if (!collective_begin(reg_down ? ForwardOp::RoutedGather : ForwardOp::PairGather,
+                                      local_shard_bytes)) return false;
                 if (!r->streams.fork_shared_stream()) return false;
                 const uint32_t sh_stride = ly.moe_sh_gu_fused ? 2u * Ish_loc : Ish_loc;
                 bf16_t* sh_gate = gu;
@@ -6866,7 +6971,9 @@ bool ForwardPass::enqueue_slice(SpRows mb, Phase phase, uint32_t layer, uint32_t
                 float* latent = fast_bf16_wire ? (H_lat <= H ? r->d_proj_f32_scratch : rx_f32) : tx_f32;
                 exec_gpu_segment([&]() {
                     unpack_gathers([&](SpRows part, CollectiveSlice src) {
-                        const auto* input = r->h_coll_rx + src.staged;
+                        src.gather = src.routed;
+                        const auto* input = reg_down ? sp_gather_rx(size_t(part.count) * routed_row / W, src)
+                                                     : r->h_coll_rx + src.staged;
                         const size_t offset = size_t(part.first - mb.first) * H_lat;
                         if (gather_mxfp8) {
                             const uint32_t gate_cols = shard_gate ? E_loc : 0u;
@@ -6919,6 +7026,9 @@ bool ForwardPass::enqueue_slice(SpRows mb, Phase phase, uint32_t layer, uint32_t
                             cfg.routed_scaling_factor, cstream, r->d_moe_work_counters));
                     }
 
+                    static_assert(uint32_t(kernels::MoeTilePolicy::Auto) == 0u &&
+                                  uint32_t(kernels::MoeTilePolicy::Narrow) == 1u &&
+                                  uint32_t(kernels::MoeTilePolicy::Wide) == 2u);
                     check_launch(kernels::launch_moe_lpt144_mxfp8_mxfp4_grouped(
                         zin_fp, zin_sc,
                         r->d_exp_offsets, r->d_exp_rows, r->d_exp_kslots, r->d_exp_rweights,
@@ -6930,7 +7040,8 @@ bool ForwardPass::enqueue_slice(SpRows mb, Phase phase, uint32_t layer, uint32_t
                         fast_bf16_wire ? nullptr : latent,
                         num_rows, TopK_moe, H_lat, I_exp_loc, cstream,
                         fast_bf16_wire ? reduce_plane(latent_elems, true) : nullptr,
-                        topk_ids, ly.experts, r->moe_tile_policy, true));
+                        topk_ids, ly.experts, static_cast<kernels::MoeTilePolicy>(r->modes.moe_tile_policy), true,
+                        r->modes.moe_w13_prefetch, r->modes.moe_w13_tile));
                 });
 
                 // Reduce all expert and TP partials before routed_expert_norm.
@@ -7121,7 +7232,8 @@ bool ForwardPass::capture_whole_pass_graph(WholePassGraph& graph) {
     if (kernels::launch_kda_delta_log_tree_verify(
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
         nullptr, nullptr, nullptr, nullptr, 0u, S16_DSPARK_MAX_TREE_NODES,
-        cfg.kda_num_heads / std::max(1u, W), cfg.kda_head_dim, cstream) != cudaSuccess) return false;
+        cfg.kda_num_heads / std::max(1u, W), cfg.kda_head_dim, cstream, nullptr, nullptr,
+        S16_DSPARK_MAX_TREE_NODES, r->modes.kda_ancestor_masks) != cudaSuccess) return false;
 
     graph.steps.reserve(kDoorbellStride);
     return capture_graph(graph, [&] { return enqueue_layers(); });
@@ -7329,7 +7441,7 @@ const WholePassGraph* ForwardPass::cached_whole_pass_graph() {
 }
 
 bool prewarm_whole_pass_graphs(GpuRunnerHandle* r) {
-    // Allow room for graph executables and DSA scores.
+    // DSA scratch is already reserved. Allow room for graph executables.
     if (!cuda_runtime::verify_uma_allocation_headroom(128ULL << 20, r->uma_floor)) return true;
 
     // Bypass prepare() to leave host verify history and slot cursors untouched.
@@ -7338,9 +7450,11 @@ bool prewarm_whole_pass_graphs(GpuRunnerHandle* r) {
 
     uint64_t unused_seq = 0u;
     engine::StepForwardResult unused_result{};
-    // Leave room for demand-captured ragged trees and warm prefills.
-    for (const uint32_t vis : {0u, 16384u}) {
-        if (vis && (vis <= r->cfg.dsa_index_topk || vis > r->cfg.max_position_embeddings ||
+    // Leave room for demand-captured ragged trees.
+    constexpr uint32_t long_stride = 16384u;
+    static_assert(kPrewarmLongWidths.back() * long_stride <= kDsaScratchFloats);
+    for (const uint32_t vis : {0u, long_stride}) {
+        if (vis && (!r->cfg.dsa_index_topk || vis <= r->cfg.dsa_index_topk || vis > r->cfg.max_position_embeddings ||
                     vis > static_cast<size_t>(r->max_kv_pages) * kKvPageTokens)) continue;
         const std::span<const uint32_t> widths = vis ? std::span<const uint32_t>(kPrewarmLongWidths)
                                                       : std::span<const uint32_t>(kPrewarmWidths);
@@ -7349,10 +7463,6 @@ bool prewarm_whole_pass_graphs(GpuRunnerHandle* r) {
             if (!spans || m > r->delta_pool_rows) continue;
             if (r->graph_bytes() + (8ULL << 20) > kPinnedGraphLimit ||
                 !cuda_runtime::verify_uma_allocation_headroom(32ULL << 20, r->uma_floor)) break;
-            if (vis && !r->ensure_dsa_score_scratch(m * vis)) {
-                (void)cudaGetLastError();
-                continue;
-            }
             ForwardPass pass{{r, unused_seq}, rows.data(), m, false, false, false, false, unused_result};
             pass.is_contiguous_prefill = false;
             pass.use_mla_replica = r->mla_replica_tokens && vis <= r->mla_replica_tokens;
@@ -7389,10 +7499,9 @@ bool ForwardPass::run() {
     if (!prepare()) return false;
     eager_doorbell = r->use_whole_graph && r->fabric != nullptr && W > 1u;
 
-    // A prefill broadcast depends on the exact visible span lengths,
-    // which are deliberately absent from the small-graph cache key.
-    const bool graph_eligible = r->use_cuda_graphs && num_rows <= 256u &&
-        !(is_contiguous_prefill && num_rows >= 256u) &&
+    // Exact prefill shapes rarely repeat. Avoid one-shot instantiation
+    // and reserve graph cache space for decode and tree verification.
+    const bool graph_eligible = r->use_cuda_graphs && !is_contiguous_prefill && num_rows <= 256u &&
         !record_layer_probes && !any_visual;
     const WholePassGraph* whole = (graph_eligible && r->use_whole_graph && owner_cache)
         ? cached_whole_pass_graph() : nullptr;
@@ -7400,7 +7509,7 @@ bool ForwardPass::run() {
         if (!run_doorbell(*whole)) return false;
     } else {
         // Segment keys omit the extra DSA projections used for long contexts.
-        seg_graph_active = graph_eligible && !use_mla_replica && !is_contiguous_prefill &&
+        seg_graph_active = graph_eligible && !use_mla_replica &&
                            !has_any_long_dsa && single_slot_batch && first_slot == 0 &&
                            sm121::graph_bucket_index(num_rows) >= 0;
         if (!enqueue_layers()) {
@@ -7608,11 +7717,19 @@ bool ForwardPass::run() {
                          R, static_cast<unsigned long long>(seq_start), boundary.gpu_wait_us, boundary.coll_us,
                          boundary.ack_us, boundary.finish_us, split_rows, int(use_mla_replica),
                          split_rows ? static_cast<unsigned>(r->prefill_dual) : 0u);
+            if (is_contiguous_prefill && has_any_long_dsa)
+                std::fprintf(stderr, "[long_prefill] rank=%u M=%u stride=%u score_rows=%u reclaimed=%d "
+                             "dsa_pack_score_topk_us=%.1f dsa_index_exchange_us=%.1f mla_packets=%zu "
+                             "mla_broadcast_bytes=%zu unique_key_bound=%zu mla_broadcast_us=%.1f "
+                             "mla_owner_us=%.1f mla_replica_us=%.1f\n",
+                             R, num_rows, max_possible_vis, score_tile_rows, int(reclaimed_scores),
+                             timing.score_us, timing.index_us, timing.packets, timing.broadcast_bytes,
+                             timing.unique_bound, timing.broadcast_us, timing.owner_us, timing.replica_us);
             auto elapsed = [&](ForwardOp op) { return fabric_us[static_cast<size_t>(op)]; };
             std::fprintf(stderr, "[fabric] M=%u ar_us=%.0f rs_us=%.0f pair_us=%.0f gather_us=%.0f scatter_us=%.0f bcast_us=%.0f rank=%u seq=%llu\n",
                          num_rows, elapsed(ForwardOp::ReduceF32) + elapsed(ForwardOp::ReduceBF16) +
                          elapsed(ForwardOp::ReduceToBF16), elapsed(ForwardOp::ScatterBF16),
-                         elapsed(ForwardOp::PairGather) + elapsed(ForwardOp::SpGather) +
+                         elapsed(ForwardOp::PairGather) + elapsed(ForwardOp::SpGather) + elapsed(ForwardOp::RoutedGather) +
                          elapsed(ForwardOp::SpAllToAll) + elapsed(ForwardOp::AllToAll),
                          elapsed(ForwardOp::OwnerGather), elapsed(ForwardOp::OwnerScatter),
                          elapsed(ForwardOp::OwnerBroadcast), R, static_cast<unsigned long long>(seq_start));

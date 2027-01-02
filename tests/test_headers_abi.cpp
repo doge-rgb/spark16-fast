@@ -82,6 +82,11 @@ void test_abi_and_wire_struct_layouts() {
 
     /* Extern "C" s16_fast.h layout locks */
     S16_CHECK(S16_ABI_VERSION == 1u);
+    static_assert(S16_OK == 0 && S16_ERR_ABI_MISMATCH == 1 && S16_ERR_INVALID_ARG == 2 &&
+                  S16_ERR_IO == 3 && S16_ERR_PACK_CORRUPT == 4 && S16_ERR_STARTUP_DISAGREE == 5 &&
+                  S16_ERR_OOM_UMA_FLOOR == 6 && S16_ERR_RDMA_FAULT == 7 && S16_ERR_THERMAL_TRIP == 8 &&
+                  S16_ERR_SLOT_FULL == 9 && S16_ERR_NOT_FOUND == 10 && S16_ERR_INTERNAL == 11 &&
+                  S16_ERR_KV_FULL == 12);
     S16_CHECK(sizeof(s16_init_cfg_t) == 128 && alignof(s16_init_cfg_t) == 8);
     S16_CHECK(sizeof(s16_engine_info_t) == 128 && alignof(s16_engine_info_t) == 8);
     S16_CHECK(sizeof(s16_submit_opts_t) == 80 && alignof(s16_submit_opts_t) == 8);

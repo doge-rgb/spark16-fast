@@ -1,12 +1,18 @@
 # Compile device code offline. Only normal C++ objects and the packed image
 # enter the shared library. No runtime stubs or toolkit headers enter the host.
 DIRECT_SRCS := $(filter-out src/cuda_runtime/s16_cuda_backend.cu,$(CUDA_SRCS)) src/direct/copy.cu
+# These translation units export both conservative and opt-in prefill
+# entries. The image builder validates the individual specializations.
+DIRECT_PREFILL_SRCS := kernels/s16_sparse_mla_dsa_sm121.cu kernels/s16_latent_moe_mxfp4_sm121.cu
+ifneq ($(filter-out $(DIRECT_SRCS),$(DIRECT_PREFILL_SRCS)),)
+    $(error Missing Direct prefill kernel source)
+endif
 DIRECT_CUBINS := $(patsubst %.cu,$(BUILD_DIR)/device/%.cubin,$(DIRECT_SRCS))
 GEN := $(BUILD_DIR)/generated
 DIRECT_OBJS := $(BUILD_DIR)/fast/src/direct/runtime.cpp.o $(GEN)/catalog.o $(GEN)/image.o
 FAST_OBJS += $(DIRECT_OBJS)
 FAST_CXXFLAGS += -DS16_DIRECT=1
-DIRECT_NVCCFLAGS := $(filter-out --cudart=static,$(NVCCFLAGS)) --cudart none --cubin -Xptxas=--warning-as-error -DS16_DIRECT_DEVICE=1
+DIRECT_NVCCFLAGS := $(filter-out --cudart=static,$(NVCCFLAGS)) --cudart none --cubin -DS16_DIRECT_DEVICE=1
 
 $(BUILD_DIR)/device/%.cubin: %.cu Makefile mk/direct.rules scripts/direct_host.py
 	@mkdir -p $(@D)

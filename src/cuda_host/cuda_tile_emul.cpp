@@ -1,6 +1,7 @@
 #include "s16_kernels.cuh"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -443,10 +444,20 @@ const std::vector<KernelSmemSpec>& query_all_sm121_kernel_smem_specs() {
         {"s16_kda_linear_prefill_kernel",                  "kernels/s16_kda_sm121.cu",                   0u,                            128u, 192u},
         {"s16_kda_chunk_wy_prefill_kernel",                "kernels/s16_kda_sm121.cu",                   sizeof(KdaChunkWySmem),        128u,  48u},
         {"s16_dsa_mqa_relu_scores_m16n8k32_kernel",        "kernels/s16_sparse_mla_dsa_sm121.cu",        sizeof(DsaMqaScorerSmem),      256u,  96u},
+        {"s16_dsa_mqa_relu_scores_q8_m16n8k32_kernel",     "kernels/s16_sparse_mla_dsa_sm121.cu",        sizeof(DsaQ8ScorerSmem),       256u,  96u},
         {"s16_dsa_topk2048_radix_select_kernel",           "kernels/s16_sparse_mla_dsa_sm121.cu",        sizeof(DsaRadixTopKSmem),      256u,  48u},
+        {"s16_dsa_topk2048_radix11_hist_kernel", "kernels/s16_sparse_mla_dsa_sm121.cu", 8192u, 256u, 48u},
+        {"s16_dsa_topk2048_radix11_pivot_kernel", "kernels/s16_sparse_mla_dsa_sm121.cu", 8240u, 256u, 48u},
+        {"s16_dsa_topk2048_radix11_count_kernel", "kernels/s16_sparse_mla_dsa_sm121.cu", 0u, 256u, 48u},
+        {"s16_dsa_topk2048_radix11_prefix_kernel", "kernels/s16_sparse_mla_dsa_sm121.cu", 64u, 256u, 48u},
+        {"s16_dsa_topk2048_radix11_scatter_kernel", "kernels/s16_sparse_mla_dsa_sm121.cu", 0u, 256u, 48u},
+        {"s16_dsa_topk2048_radix11_compact_kernel", "kernels/s16_sparse_mla_dsa_sm121.cu", sizeof(DsaRadix11CompactSmem), 256u, 48u},
         {"s16_mla_absorb_q_and_splitk8_kernel",            "kernels/s16_sparse_mla_dsa_sm121.cu",        sizeof(SparseMlaSplitKSmem),   256u,  48u},
         {"s16_moe_router_topk16_csr_1cta_kernel",          "kernels/s16_latent_moe_mxfp4_sm121.cu",      sizeof(MoeRouterCsr1CtaSmem),  256u,   1u},
         {"s16_moe_lpt144_w13_situ_quant_kernel",           "kernels/s16_latent_moe_mxfp4_sm121.cu",      sizeof(MoeLptMxfp4TileSmem),   256u, 144u},
+        {"s16_moe_lpt_wide_w13_prefetch_kernel",           "kernels/s16_latent_moe_mxfp4_sm121.cu",      kMoeWideW13SmemBytes,          256u,  96u},
+        {"s16_moe_lpt_wide_w13_n64_kernel<false>",         "kernels/s16_latent_moe_mxfp4_sm121.cu",      kMoeWideW13SmemBytes,          256u,  96u},
+        {"s16_moe_lpt_wide_w13_n64_kernel<true>",          "kernels/s16_latent_moe_mxfp4_sm121.cu",      kMoeWideW13SmemBytes,          256u,  96u},
         {"s16_moe_lpt144_w2_mxfp4_kernel",                 "kernels/s16_latent_moe_mxfp4_sm121.cu",      sizeof(MoeLptMxfp4TileSmem),   256u, 192u},
         {"s16_moe_lpt144_w2_k192_nosplit_kernel<16>",      "kernels/s16_latent_moe_mxfp4_sm121.cu",     2u * sizeof(MoeW2K192Smem<16u>), 256u, 384u},
         {"s16_moe_lpt144_w2_k192_nosplit_kernel<32>",      "kernels/s16_latent_moe_mxfp4_sm121.cu",     2u * sizeof(MoeW2K192Smem<32u>), 256u, 240u},
@@ -461,6 +472,109 @@ const std::vector<KernelSmemSpec>& query_all_sm121_kernel_smem_specs() {
         {"s16_gpu_sharded_nucleus_tree_verify_kernel",     "kernels/s16_dspark_lmhead_vision_sm121.cu",  sizeof(ShardedNucleusVerifySmem), 256u,  32u}
     };
     return s_specs;
+}
+
+// Mirror stripe storage and both chronological scatters. In particular the
+// compact path must refine the remaining score bits before truncating ties.
+void emulate_dsa_topk2048_radix11(
+    const float* scores, const int32_t* query_pos, int32_t* selected,
+    uint32_t rows, uint32_t stride, const uint32_t* pages,
+    DsaPagedBatch batch, uint32_t* scratch)
+{
+    constexpr uint32_t k = S16_K31_DSA_INDEX_TOPK;
+    for (uint32_t q = 0u; q < rows; ++q) {
+        const uint32_t len = batch.rows ? batch.long_lengths[batch.row_offset + q] :
+            (query_pos ? std::min(stride, static_cast<uint32_t>(std::max(0, query_pos[q] + 1))) : stride);
+        int32_t* out = selected + size_t(q) * k;
+        if (batch.rows && !len) continue;
+        if (len <= k) {
+            for (uint32_t i = 0u; i < k; ++i) out[i] = i < len ? static_cast<int32_t>(i) : -1;
+            continue;
+        }
+        const uint32_t stripes = dsa_radix11_stripes(len);
+        uint32_t* row = scratch + q * dsa_radix11_row_words(stride);
+        uint32_t* plane = row + 4u;
+        auto key_at = [&](uint32_t s) {
+            const uint32_t u = f32_to_bits_hd(scores[size_t(q) * stride + s]);
+            return u & 0x80000000u ? ~u : (u | 0x80000000u);
+        };
+        DsaRadix11Pivot pivot{};
+        auto refine = [&](uint32_t shift, uint32_t n, const uint32_t* keys) {
+            const uint32_t bins = shift ? kDsaRadixBins : 1024u;
+            for (uint32_t stripe = 0u; stripe < dsa_radix11_stripes(n); ++stripe) {
+                uint32_t* hist = plane + stripe * kDsaRadixBins;
+                std::fill_n(hist, bins, 0u);
+                const uint32_t begin = stripe * kDsaRadixStripe;
+                const uint32_t end = std::min(n, begin + kDsaRadixStripe);
+                for (uint32_t s = begin; s < end; ++s) {
+                    const uint32_t key = keys ? keys[s] : key_at(s);
+                    if ((key & pivot.mask) == pivot.key) ++hist[(key >> shift) & (bins - 1u)];
+                }
+            }
+            for (uint32_t b = bins; b--;) {
+                uint32_t count = 0u;
+                for (uint32_t stripe = 0u; stripe < dsa_radix11_stripes(n); ++stripe)
+                    count += plane[stripe * kDsaRadixBins + b];
+                if (pivot.above + count >= k) {
+                    pivot = {pivot.key | (b << shift), UINT32_MAX << shift, pivot.above, pivot.above + count};
+                    return;
+                }
+                pivot.above += count;
+            }
+        };
+        for (uint32_t shift : {21u, 10u, 0u}) {
+            refine(shift, len, nullptr);
+            if (pivot.done() || pivot.compact_ready()) break;
+        }
+        row[0] = pivot.key;
+        row[1] = pivot.mask;
+        row[2] = pivot.above;
+        row[3] = pivot.covered;
+        const uint32_t warps = stripes * kDsaRadixWarps;
+        constexpr uint32_t span = kDsaRadixStripe / kDsaRadixWarps;
+        uint32_t gt = 0u, eq = 0u;
+        for (uint32_t w = 0u; w < warps; ++w) {
+            plane[2u * w] = gt;
+            plane[2u * w + 1u] = eq;
+            for (uint32_t s = w * span; s < std::min(len, (w + 1u) * span); ++s) {
+                const uint32_t key = key_at(s) & pivot.mask;
+                gt += key > pivot.key;
+                eq += key == pivot.key;
+            }
+        }
+        auto store = [&](uint32_t i, uint32_t s) {
+            out[i] = static_cast<int32_t>(batch.rows ? dsa_physical_token(pages, batch, q, len, s) : s);
+        };
+        uint32_t* positions = plane + 2u * warps;
+        for (uint32_t w = 0u; w < warps; ++w) {
+            uint32_t ties = plane[2u * w + 1u];
+            uint32_t cursor = plane[2u * w] + std::min(ties, pivot.tie_budget());
+            for (uint32_t s = w * span; s < std::min(len, (w + 1u) * span); ++s) {
+                const uint32_t key = key_at(s) & pivot.mask;
+                if (key > pivot.key || (key == pivot.key && ties++ < pivot.tie_budget())) {
+                    if (pivot.compact_ready()) positions[cursor++] = s;
+                    else store(cursor++, s);
+                }
+            }
+        }
+        if (pivot.compact_ready()) {
+            const uint32_t count = pivot.covered;
+            std::array<uint32_t, kDsaRadixCompact> keys, logical;
+            // Copy positions first, since refine reuses the histogram plane.
+            for (uint32_t i = 0u; i < count; ++i) {
+                logical[i] = positions[i];
+                keys[i] = key_at(logical[i]);
+            }
+            if (pivot.mask == (UINT32_MAX << 21u)) refine(10u, count, keys.data());
+            if (!pivot.done()) refine(0u, count, keys.data());
+            uint32_t cursor = 0u, ties = 0u;
+            for (uint32_t i = 0u; i < count; ++i) {
+                const uint32_t key = keys[i] & pivot.mask;
+                if (key > pivot.key || (key == pivot.key && ties++ < pivot.tie_budget()))
+                    store(cursor++, logical[i]);
+            }
+        }
+    }
 }
 
 MoeLptSchedulePlan plan_moe_lpt_schedule(
@@ -497,6 +611,154 @@ MoeLptSchedulePlan plan_moe_lpt_schedule(
 /* ============================================================================
  * 4. Host Tiled GEMM Emulators (Exact 32-Lane Register Packing + SfAtom32x4)
  * ============================================================================ */
+
+// Compare the scalar K32 reference with the actual warp register mapping.
+// Both materialize the rounded contributions before summing heads in order.
+void emulate_dsa_scores(
+    const bf16_t* queries, const bf16_t* weights, const DsaIndexKTokenEntry* keys,
+    const uint32_t* pages, const int32_t* query_pos, DsaPagedBatch batch,
+    float* scores, uint32_t rows, uint32_t stride)
+{
+    using namespace sm121;
+    const bool q8 = dsa_q8_eligible(batch);
+    WarpScale1X unit{};
+    for (auto& lane : unit.lane_reg) lane = 0x7f7f7f7fu;
+    for (uint32_t q = 0; q < rows; ++q) {
+        const uint32_t row = batch.row_offset + q;
+        const uint32_t len = batch.rows ? batch.long_lengths[row] : stride;
+        if (!len) continue;
+        const int32_t max_pos = query_pos ? query_pos[q] : int32_t(stride) - 1;
+        float* out = scores + size_t(q) * stride;
+        float scale[32], gate[32];
+        fp8_e4m3_t packed[32 * 128];
+        for (uint32_t h = 0; h < 32u; ++h) {
+            const auto* head = queries + (size_t(q) * 32u + h) * 128u;
+            float amax = 0.f;
+            for (uint32_t d = 0; d < 128u; ++d)
+                amax = std::fmax(amax, std::fabs(head[d].to_float()));
+            scale[h] = amax > 0.f ? amax * (1.f / fp8_e4m3_t::kMaxFinite) : 1.f;
+            gate[h] = weights[size_t(q) * 32u + h].to_float() * (1.f / 64.f);
+            for (uint32_t d = 0; d < 128u; ++d)
+                packed[h * 128u + d] = fp8_e4m3_t::from_float_sat(head[d].to_float() / scale[h]);
+        }
+        if (!q8) {
+            for (uint32_t s = 0; s < len; ++s) {
+                const auto& key = keys[dsa_physical_token(pages, batch, q, len, s)];
+                float sum = 0.f;
+                for (uint32_t h = 0; h < 32u; ++h) {
+                    float dot = 0.f;
+                    for (uint32_t k = 0; k < 128u; k += 32u) {
+                        float partial = 0.f;
+                        for (uint32_t d = k; d < k + 32u; ++d)
+                            partial += packed[h * 128u + d].to_float() * key.k_idx[d].to_float();
+                        dot += partial;
+                    }
+                    const float value = gate[h] * std::fmax(0.f, dot * scale[h] * key.k_idx_scale);
+                    sum += value;
+                }
+                out[s] = int32_t(s) <= max_pos ? sum : -INFINITY;
+            }
+            continue;
+        }
+        WarpFragA4 a[2][4];
+        for (uint32_t m = 0; m < 2u; ++m)
+            for (uint32_t k = 0; k < 4u; ++k)
+                pack_warp_a_m16k32_e4m3(packed + m * 16u * 128u + k * 32u, 16u, 128u, a[m][k]);
+        const uint32_t strip = batch.q8_pages * 64u;
+        for (uint32_t first = 0; first < len; first += strip) {
+            uint32_t leader = q & ~7u;
+            if (batch.rows) {
+                while (batch.long_lengths[batch.row_offset + leader] <= first ||
+                       batch.rows[batch.row_offset + leader].slot != batch.rows[row].slot) ++leader;
+            }
+            for (uint32_t base = first; base < std::min(first + strip, len); base += 16u) {
+                const auto* page = keys + dsa_physical_token(pages, batch, leader, len, base);
+                const uint32_t count = std::min(16u, len - base);
+                fp8_e4m3_t bdata[16 * 128];
+                for (uint32_t i = 0; i < count; ++i)
+                    std::memcpy(bdata + i * 128u, page[i].k_idx, 128u);
+                float contrib[32][16];
+                for (uint32_t n = 0; n < count; n += 8u) {
+                    WarpAccF32x4 acc[2]{};
+                    for (uint32_t k = 0; k < 4u; ++k) {
+                        WarpFragB2 b;
+                        pack_warp_b_n8k32_e4m3(bdata + n * 128u + k * 32u, count - n, 128u, b);
+                        for (uint32_t m = 0; m < 2u; ++m)
+                            emulate_mma_m16n8k32_mxf8f8(acc[m], a[m][k], b, unit, 0u, unit, 0u);
+                    }
+                    for (uint32_t lane = 0; lane < 32u; ++lane) {
+                        for (uint32_t i = 0; i < 8u; ++i) {
+                            const uint32_t h = lane / 4u + (i / 2u) * 8u;
+                            const uint32_t c = n + 2u * (lane & 3u) + i % 2u;
+                            if (c >= count) continue;
+                            const float dot = acc[i / 4u].lane_reg[lane][i % 4u];
+                            contrib[h][c ^ dsa_q8_swizzle(h)] =
+                                gate[h] * std::fmax(0.f, dot * scale[h] * page[c].k_idx_scale);
+                        }
+                    }
+                }
+                for (uint32_t i = 0; i < count; ++i) {
+                    float sum = 0.f;
+                    for (uint32_t h = 0; h < 32u; ++h) sum += contrib[h][i ^ dsa_q8_swizzle(h)];
+                    out[base + i] = int32_t(base + i) <= max_pos ? sum : -INFINITY;
+                }
+            }
+        }
+    }
+}
+
+void emulate_moe_wide_w13(
+    const fp8_e4m3_t* input, const ue8m0_t* scales,
+    const mxfp4_e2m1x2_t* packed, const ue8m0_t* sf,
+    fp8_e4m3_t* inter, ue8m0_t* inter_scales,
+    uint32_t rows, uint32_t K, uint32_t N, bool prefetch, uint32_t tile)
+{
+    const uint32_t blocks = K / 32u;
+    const uint32_t cols = tile == 64u && !(N % 64u) ? 64u : 32u;
+    for (uint32_t m = 0; m < rows; ++m) {
+        for (uint32_t n = 0; n < N; n += cols) {
+            float partial[2][2][64]{};
+            for (uint32_t split = 0; split < 2u; ++split) {
+                // Each vector spans one K32, addressed by the panel's
+                // absolute output column and split-local K128 offset.
+                const mxfp4_e2m1x2_t* next[2][64];
+                const auto load = [&](uint32_t b) {
+                    for (uint32_t w = 0; w < 2u; ++w)
+                        for (uint32_t c = 0; c < cols; ++c)
+                            next[w][c] = packed + (size_t(w * N + n + c) * blocks + b + split * 4u) * 16u;
+                };
+                if (prefetch) load(0u);
+                for (uint32_t b = 0; b < blocks; b += 8u) {
+                    if (!prefetch) load(b);
+                    const mxfp4_e2m1x2_t* current[2][64];
+                    for (uint32_t w = 0; w < 2u; ++w) std::copy_n(next[w], cols, current[w]);
+                    if (prefetch && b + 8u < blocks) load(b + 8u);
+                    for (uint32_t j = 0; j < 4u; ++j) {
+                        const uint32_t kb = b + 4u * split + j;
+                        const size_t a = size_t(m) * blocks + kb;
+                        for (uint32_t w = 0; w < 2u; ++w) {
+                            for (uint32_t c = 0; c < cols; ++c) {
+                                const size_t offset = SfAtom32x4::swizzled_offset(w * N + n + c, kb, blocks);
+                                partial[split][w][c] += dot_mxfp8_mxfp4_block32(
+                                    input + a * 32u, scales[a], current[w][c] + j * 16u, sf[offset]);
+                            }
+                        }
+                    }
+                }
+            }
+            for (uint32_t panel = 0; panel < cols; panel += 32u) {
+                float values[32];
+                for (uint32_t lane = 0; lane < 32u; ++lane) {
+                    const uint32_t c = panel + lane;
+                    values[lane] = sm121::situ_f32(partial[0][0][c] + partial[1][0][c],
+                                                   partial[0][1][c] + partial[1][1][c]);
+                }
+                const size_t pos = size_t(m) * N + n + panel;
+                quantize_mxfp8_block32(values, inter + pos, inter_scales[pos / 32u]);
+            }
+        }
+    }
+}
 
 void emulate_tiled_gemm_mxfp8_mxfp4_sfatom(
     const bf16_t* act_bf16,
@@ -905,10 +1167,17 @@ void emulate_kda_delta_log_tree_verify_and_commit(
     uint32_t tau,
     uint32_t num_tree_nodes,
     uint32_t local_heads,
-    uint32_t head_dim)
+    uint32_t head_dim,
+    bool ancestor_masks)
 {
     const float s_kda = 1.0f / std::sqrt(static_cast<float>(head_dim));
     std::vector<float> s_work(static_cast<size_t>(head_dim) * head_dim);
+    if (ancestor_masks && num_tree_nodes > S16_DSPARK_MAX_TREE_NODES) return;
+    std::vector<KdaStep> tile(ancestor_masks ? num_tree_nodes : 0u);
+    if (ancestor_masks) {
+        for (uint32_t u = 0u; u < num_tree_nodes; ++u) tile[u].parent = parent_idx[u];
+        kda_prepare_ancestor_masks(tile.data(), num_tree_nodes);
+    }
 
     for (uint32_t h = 0u; h < local_heads; ++h) {
         const float* s_base = inout_committed_ssm + static_cast<size_t>(h) * head_dim * head_dim;
@@ -917,9 +1186,20 @@ void emulate_kda_delta_log_tree_verify_and_commit(
         /* 1. Tree-Verify Phase: mirrors s16_kda_delta_log_tree_verify_kernel (never mutates s_base!) */
         for (uint32_t u = 0u; u < num_tree_nodes; ++u) {
             const int16_t p = parent_idx[u];
-            if (static_cast<int32_t>(p) != cur_state_node) {
+            if (u == 0u || (ancestor_masks ? !kda_mask_continues(uint32_t(tile[u].parent), u)
+                                           : static_cast<int32_t>(p) != cur_state_node)) {
                 std::memcpy(s_work.data(), s_base, s_work.size() * sizeof(float));
-                if (p >= 0) {
+                const auto replay = [&](uint32_t a) {
+                    const size_t a_off = (static_cast<size_t>(a) * local_heads + h) * head_dim;
+                    kda_apply_rank1_step_f32(
+                        s_work.data(), s_work.data(),
+                        k_hat + a_off, v_conv + a_off, g_log + a_off,
+                        beta[static_cast<size_t>(a) * local_heads + h], head_dim);
+                };
+                if (ancestor_masks) {
+                    for (uint32_t path = uint32_t(tile[u].parent); path; path &= path - 1u)
+                        replay(std::countr_zero(path));
+                } else if (p >= 0) {
                     uint16_t anc[S16_DSPARK_MAX_TREE_NODES]{};
                     uint32_t len = 0u;
                     int16_t c = p;
@@ -927,15 +1207,7 @@ void emulate_kda_delta_log_tree_verify_and_commit(
                         anc[len++] = static_cast<uint16_t>(c);
                         c = parent_idx[c];
                     }
-                    for (uint32_t idx = len; idx > 0u; --idx) {
-                        const uint32_t a = anc[idx - 1u];
-                        const size_t a_off = (static_cast<size_t>(a) * local_heads + h) * head_dim;
-                        kda_apply_rank1_step_f32(
-                            s_work.data(), s_work.data(),
-                            k_hat + a_off, v_conv + a_off, g_log + a_off,
-                            beta[static_cast<size_t>(a) * local_heads + h],
-                            head_dim);
-                    }
+                    for (uint32_t idx = len; idx > 0u; --idx) replay(anc[idx - 1u]);
                 }
             }
 

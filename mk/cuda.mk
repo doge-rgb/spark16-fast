@@ -2,6 +2,7 @@
 CUDA_TRACK_HEADERS := \
     $(PUBLIC_HEADERS) \
     tests/moe_rounding.hpp \
+    tests/dsa_radix_cases.hpp \
     include/s16_boundary_profile.hpp \
     include/s16_decode_limits.hpp \
     include/s16_decode_scheduler.hpp \

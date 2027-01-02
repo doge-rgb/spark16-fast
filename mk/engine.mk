@@ -1,8 +1,6 @@
 # Phase 2B Track 3: 16-Rank Lockstep Engine & Speculative Tree Planner Module Fragment
 
-ENGINE_HEADERS := $(PUBLIC_HEADERS) include/s16_spec_planner.hpp include/s16_gpu_engine.cuh \
-    include/s16_ep16_repack.hpp include/s16_graph_cache.hpp include/s16_gpu_startup.hpp \
-    include/s16_decode_scheduler.hpp include/s16_decode_limits.hpp
+ENGINE_HEADERS := $(ALL_CPU_HEADERS)
 
 $(BUILD_DIR)/test_spec_tree: tests/test_spec_tree.cpp $(ENGINE_HEADERS) $(BUILD_DIR)/libs16_cpu.$(SHLIB_EXT) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) tests/test_spec_tree.cpp $(BUILD_DIR)/libs16_cpu.$(SHLIB_EXT) $(RPATH_FLAGS) -o $@ $(HOST_LIBS)

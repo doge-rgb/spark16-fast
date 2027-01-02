@@ -78,7 +78,8 @@ typedef enum s16_status_t {
     S16_ERR_THERMAL_TRIP     = 8,
     S16_ERR_SLOT_FULL        = 9,
     S16_ERR_NOT_FOUND        = 10,
-    S16_ERR_INTERNAL         = 11
+    S16_ERR_INTERNAL         = 11,
+    S16_ERR_KV_FULL          = 12
 } s16_status_t;
 
 typedef struct s16_engine_s s16_engine_t;

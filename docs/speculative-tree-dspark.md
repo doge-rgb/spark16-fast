@@ -59,15 +59,15 @@ The planner merges identical prefixes into one trie, retaining the strongest est
 
 For a single request, the tree dynamic program merges child lists in descending order of absolute survival. A parent always has at least as much probability as its children. This makes every ranked prefix an optimal closed subtree for its size. The planner evaluates every width through the cap, dividing one guaranteed token plus the selected gains by verification time plus elapsed draft time. Ties favor smaller trees, then shallower nodes and lower token IDs.
 
-[`TreeCostV2`](../include/s16_spec_planner.hpp) interpolates the measured Wave 9A EP2/TP8 curve with a BF16 target head and sharded Q-A and extends its last slope past 128 rows. Each verification batch updates the base time and slope using a clipped timing residual. Verification timing excludes prefill and drafting.
+[`TreeCostV2`](../include/s16_spec_planner.hpp) interpolates the GB10 EP2/TP8 verification times below. Above 128 rows it extends the last segment at 95/64 ms per additional row. Each verification batch updates the base time and slope using a clipped timing residual. Verification timing excludes prefill and drafting. Both `batch_survival_hurdle` and the batch width search add measured draft time once when computing the expected rate.
 
 | Packed rows | 1 | 4 | 8 | 10 | 12 | 16 | 24 | 32 | 64 | 128 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Prior latency (ms) | 44.0 | 60.0 | 82.0 | 91.0 | 99.0 | 114.0 | 146.0 | 175.0 | 255.0 | 350.0 |
+| Verification prior (ms) | 44.0 | 60.0 | 82.0 | 91.0 | 99.0 | 114.0 | 146.0 | 175.0 | 255.0 | 350.0 |
 
-Each slot can propose up to 12 nodes at two or three active requests and eight nodes at higher concurrency. The scheduler reserves one root per slot. The batch caps are 24 rows for one or two requests, 32 for three or four, 40 for five through eight, 64 for nine through sixteen and 128 for seventeen through thirty-two.
+With `S16_DECODE_SLOT_CAP=auto`, each slot can propose up to 12 nodes at two or three active requests, four at 4–8, three at 9–16 and two at 17 or more. An explicit cap of 1–24 applies from four active requests onward. The scheduler reserves one root per slot. The [default batch caps](wave10-pass-b.md#rank-0-settings) are 24 rows for one or two requests, 32 for three or four, 40 for five through eight, 64 for nine through sixteen and 128 for seventeen through thirty-two.
 
-For multiple requests the scheduler merges the proposals by absolute path survival and scans every prefix. At each eligible width it divides expected emissions by predicted verification time plus measured draft time. The highest rate wins, with ties going to the shorter batch. Above 32 rows it uses multiples of eight whenever the mandatory roots fit. Each graph processes real rows only.
+For multiple requests the scheduler merges the proposals by absolute path survival and scans every prefix. At each eligible width it divides expected emissions by predicted verification time plus measured draft time. The highest rate wins, with ties going to the shorter batch. By default every feasible width is eligible. Setting `S16_DECODE_EXACT_ROWS=0` restores multiple-of-eight selection above 32 rows while preserving mandatory roots. Each graph processes real rows only.
 
 ---
 

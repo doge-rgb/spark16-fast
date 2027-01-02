@@ -2,6 +2,7 @@
 #define S16_BOUNDARY_PROFILE_HPP_
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
@@ -11,6 +12,34 @@ inline bool profile_rank(uint32_t rank, const char* profile, const char* all_ran
     return profile && std::strcmp(profile, "1") == 0 &&
            (!rank || (all_ranks && std::strcmp(all_ranks, "1") == 0));
 }
+
+// Time completed compute-stream intervals. A null accumulator starts a
+// fresh layer after its query exchange. Count payload bytes from the
+// published header, since the reserved packet can be considerably larger.
+template<class Clock = std::chrono::steady_clock>
+struct LongPrefillProfile {
+    decltype(Clock::now()) start{};
+    double score_us = 0, index_us = 0, owner_us = 0, broadcast_us = 0, replica_us = 0;
+    size_t packets = 0, broadcast_bytes = 0, unique_bound = 0;
+
+    template<class Fence>
+    bool mark(bool enabled, double* elapsed, Fence fence) {
+        if (!enabled) return true;
+        if (!fence()) return false;
+        const auto now = Clock::now();
+        if (elapsed) *elapsed += std::chrono::duration<double, std::micro>(now - start).count();
+        start = now;
+        return true;
+    }
+
+    void packet(const void* header, uint32_t limit) noexcept {
+        uint32_t used;
+        std::memcpy(&used, header, sizeof(used));
+        ++packets;
+        broadcast_bytes += used;
+        unique_bound += limit;
+    }
+};
 
 // The final ready signal has no collective or acknowledgement. Count it
 // separately so the four intervals are disjoint even on the Direct queue.

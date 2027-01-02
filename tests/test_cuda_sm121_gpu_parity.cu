@@ -25,6 +25,7 @@
 #include "moe_rounding.hpp"
 #include "s16_decode_limits.hpp"
 #include "s16_kernels.cuh"
+#include "dsa_radix_cases.hpp"
 
 namespace {
 
@@ -1296,6 +1297,22 @@ void test_03_kda_conv_tree_verify_commit_and_chunk_wy() {
     d_db.download(h_db);
     S16_GPU_CHECK(h_dk == g_kh && h_dv == g_vc && h_dg == g_gl && h_db == g_bt,
                   "FP32 replay log must preserve every verify operand");
+    {
+        DevBuf<float> masked(W * P);
+        S16_CUDA_OK(s16::kernels::launch_kda_delta_log_tree_verify(
+            d_qh.ptr, d_kh.ptr, d_vc.ptr, d_gl.ptr, d_bt.ptr, d_par.ptr,
+            d_ssm.ptr, masked.ptr, d_dk.ptr, d_dv.ptr, d_dg.ptr, d_db.ptr,
+            1u, W, H_loc, D, nullptr, nullptr, nullptr, W, true));
+        const auto same = [](auto& buf, const std::vector<float>& ref) {
+            std::vector<float> actual;
+            buf.download(actual);
+            return actual.size() == ref.size() &&
+                   !std::memcmp(actual.data(), ref.data(), ref.size() * sizeof(float));
+        };
+        S16_GPU_CHECK(same(masked, g_tree_out) && same(d_ssm, ssm_init) && same(d_dk, h_dk) &&
+                      same(d_dv, h_dv) && same(d_dg, h_dg) && same(d_db, h_db),
+                      "KDA ancestor masks preserve all attention, state and replay bits");
+    }
 
     std::vector<float>       all69_ssm(kNumKda * H_loc * D * D);
     std::vector<s16::bf16_t> all69_conv(kNumKda * 9u * P);
@@ -1381,7 +1398,7 @@ void test_03_kda_conv_tree_verify_commit_and_chunk_wy() {
         DevBuf<int16_t> d_local(std::vector<int16_t>(local, local + W));
         DevBuf<float> d_state(state), d_packed(W * P), d_isolated(W * P);
         DevBuf<s16::bf16_t> d_history(hist), d_raw_qkv(W * 3u * P);
-        auto run = [&](uint32_t rb, uint32_t n, uint32_t slot, bool packed) {
+        auto run = [&](uint32_t rb, uint32_t n, uint32_t slot, bool packed, bool masks = false) {
             const size_t vo = rb * P, so = rb * H_loc;
             const auto* meta = packed ? d_rows.ptr : nullptr;
             const auto* parent = packed ? nullptr : d_local.ptr + rb;
@@ -1398,7 +1415,7 @@ void test_03_kda_conv_tree_verify_commit_and_chunk_wy() {
                 packed ? d_dk.ptr : nullptr, packed ? d_dv.ptr : nullptr,
                 packed ? d_dg.ptr : nullptr, packed ? d_db.ptr : nullptr,
                 packed ? 2u : 1u, n, H_loc, D, nullptr,
-                packed ? d_spans.ptr : nullptr, meta, packed ? 6u : n));
+                packed ? d_spans.ptr : nullptr, meta, packed ? 6u : n, masks));
         };
         run(0u, W, 0u, true);
         std::vector<s16::bf16_t> packed_qkv;
@@ -1411,6 +1428,12 @@ void test_03_kda_conv_tree_verify_commit_and_chunk_wy() {
         d_isolated.download(isolated);
         d_state.download(after);
         S16_GPU_CHECK(packed == isolated && after == state, "ragged verification must isolate slot histories");
+        run(0u, W, 0u, true, true);
+        std::vector<float> masked_packed;
+        d_packed.download(masked_packed);
+        d_state.download(after);
+        S16_GPU_CHECK(!std::memcmp(packed.data(), masked_packed.data(), packed.size() * sizeof(float)) &&
+                      after == state, "packed KDA masks use slot-local ancestors and preserve attention bits");
 
         // The second tree begins at packed row 3 but belongs to physical slot 0.
         // Its accepted path [0,2,4,5] is packed at rows [3,5,7,8].
@@ -1949,8 +1972,52 @@ void test_owner_mla_finite_bf16_queries(const s16::MlaFp8TokenEntry* pool) {
     }
 }
 
+void test_dsa_radix11_gpu() {
+    using namespace s16;
+    using namespace s16::kernels;
+    for (const uint32_t stride : {4096u, 65537u, 1048576u}) {
+        for (const bool paged : {false, true}) {
+            const test::DsaRadixCases data(stride, paged);
+            DevBuf<float> scores(data.scores);
+            DevBuf<int32_t> pos(data.query_pos);
+            DevBuf<WireRowMeta> rows(data.rows);
+            DevBuf<uint32_t> lengths(data.lengths), pages(data.pages);
+            const DsaPagedBatch batch = paged ?
+                DsaPagedBatch{rows.ptr, lengths.ptr, nullptr, data.page_count, data.offset} : DsaPagedBatch{};
+            const std::vector<int32_t> blank(data.expected.size(), data.untouched);
+            DevBuf<int32_t> legacy(blank), radix(blank);
+            const size_t words = dsa_radix11_scratch_bytes(data.size(), stride) / sizeof(uint32_t);
+            constexpr uint32_t guard = 0xabcdef98u;
+            DevBuf<uint32_t> scratch(std::vector<uint32_t>(words + 2u, guard));
+            S16_CUDA_OK(launch_dsa_topk2048(scores.ptr, paged ? nullptr : pos.ptr, legacy.ptr,
+                data.size(), stride, data.k, paged ? pages.ptr : nullptr, batch, nullptr));
+            S16_CUDA_OK(launch_dsa_topk2048(scores.ptr, paged ? nullptr : pos.ptr, radix.ptr,
+                data.size(), stride, data.k, paged ? pages.ptr : nullptr, batch, nullptr, scratch.ptr + 1u));
+            std::vector<int32_t> old, got;
+            legacy.download(old);
+            radix.download(got);
+            S16_GPU_CHECK(old == data.expected, "legacy radix agrees with full-bit chronological oracle");
+            S16_GPU_CHECK(std::memcmp(got.data(), old.data(), got.size() * sizeof(int32_t)) == 0,
+                          "parallel 11/11/10 and legacy DSA winners are bit-identical through 1M");
+            std::vector<uint32_t> check;
+            scratch.download(check);
+            S16_GPU_CHECK(check.front() == guard && check.back() == guard &&
+                          data.check_pivots(check.data() + 1u),
+                          "radix11 early exit, compact and full-depth paths respect scratch bounds");
+            const size_t row_words = dsa_radix11_row_words(stride);
+            for (uint32_t q = 0u; q < data.size(); ++q) {
+                if (data.lengths[data.offset + q] > data.k) continue;
+                const uint32_t* row = check.data() + 1u + q * row_words;
+                S16_GPU_CHECK(std::all_of(row, row + row_words, [](uint32_t v) { return v == guard; }),
+                              "mixed-length radix11 leaves short-row scratch untouched");
+            }
+        }
+    }
+}
+
 /* 4. Strict-NoPE DsaIndexer (LayerNorm(128), MQA m16n8k32 FP8 ReLU, Radix Top-2048) & Sparse-MLA Split-K=8 */
 void test_04_strict_nope_dsa_indexer_and_sparse_mla_splitk8(bool profile = false) {
+    test_dsa_radix11_gpu();
     uint64_t rng = 0xD5A2048121ULL;
     const uint32_t T_q    = 2u;
     const uint32_t L_kv   = 2560u; /* > 2048: exercises full MQA m16n8k32 scorer + exact Radix Top-2048! */
@@ -2072,6 +2139,70 @@ void test_04_strict_nope_dsa_indexer_and_sparse_mla_splitk8(bool profile = false
     }
     S16_GPU_CHECK(max_mqa_score_diff <= 1e-4f, "DSA m16n8k32.e4m3.e4m3 MQA ReLU scores match CPU oracle");
 
+    // Reuse the exact same cache bytes, including the two freshly written
+    // keys. Poison both output planes on every run to catch missed stores.
+    for (uint32_t strip : {8u, 16u, 32u}) {
+        S16_CUDA_OK(cudaMemset(d_scores.ptr, 0xff, g_scores.size() * sizeof(float)));
+        S16_CUDA_OK(cudaMemset(d_topk.ptr, 0xff, g_topk.size() * sizeof(int32_t)));
+        S16_CUDA_OK(s16::kernels::launch_dsa_indexer_strict_nope(
+            d_qidx.ptr, nullptr, d_wraw.ptr, nullptr, nullptr,
+            d_kpool.ptr, nullptr, nullptr, d_qpos.ptr, d_scores.ptr, d_topk.ptr,
+            T_q, L_kv, H_idx, D_idx, TopK, S16_K31_DSA_LAYERNORM_EPS, nullptr, strip));
+        std::vector<float> scores;
+        std::vector<int32_t> ids;
+        d_scores.download(scores);
+        d_topk.download(ids);
+        S16_GPU_CHECK(std::memcmp(scores.data(), g_scores.data(), g_scores.size() * sizeof(float)) == 0 &&
+                      scores[L_kv - 1u] == -INFINITY && ids == g_topk,
+                      "Q8 and legacy scores, masked suffix and indices match bitwise");
+    }
+
+    {
+        // The first group shares a slot. The second one straddles a slot
+        // boundary, contains a bypass row, and has fewer than eight queries.
+        constexpr uint32_t n = 13u, first = 2u, pages = L_kv / 64u;
+        std::vector<s16::WireRowMeta> meta(first + n);
+        std::vector<uint32_t> lengths(first + n), table(2u * pages);
+        for (uint32_t q = 0; q < n; ++q) {
+            lengths[first + q] = q == 9u ? 0u : 2049u + 39u * q;
+            meta[first + q] = {int32_t(q >= 10u), int32_t(lengths[first + q]) - 1, 0, -1};
+        }
+        std::iota(table.begin(), table.begin() + pages, 0u);
+        std::iota(table.rbegin(), table.rbegin() + pages, 0u);
+        std::vector<s16::bf16_t> query(n * H_idx * D_idx), gates(n * H_idx);
+        uint64_t seed = 0xa83d5au;
+        for (auto& v : query) v = s16::bf16_t::from_float(rand_uniform(seed, -1.5f, 1.5f));
+        for (auto& v : gates) v = s16::bf16_t::from_float(rand_uniform(seed, -1.5f, 1.5f));
+        DevBuf<s16::WireRowMeta> d_meta(meta);
+        DevBuf<uint32_t> d_lengths(lengths), d_table(table);
+        DevBuf<s16::bf16_t> d_query(query), d_gates(gates);
+        DevBuf<float> scores(n * L_kv);
+        DevBuf<int32_t> ids(n * TopK);
+        DevBuf<uint32_t> scratch(s16::kernels::dsa_radix11_scratch_bytes(n, L_kv) / sizeof(uint32_t));
+        std::vector<float> expected, got;
+        std::vector<int32_t> expected_ids, got_ids;
+        const auto run = [&](uint32_t strip, bool radix) {
+            S16_CUDA_OK(cudaMemset(scores.ptr, 0xff, n * L_kv * sizeof(float)));
+            S16_CUDA_OK(cudaMemset(ids.ptr, 0xff, n * TopK * sizeof(int32_t)));
+            const s16::kernels::DsaPagedBatch batch{d_meta.ptr, d_lengths.ptr, nullptr, pages, first, strip};
+            S16_CUDA_OK(s16::kernels::launch_dsa_paged_batch(
+                d_query.ptr, d_gates.ptr, d_kpool.ptr, d_table.ptr, batch, scores.ptr, ids.ptr,
+                n, L_kv, H_idx, D_idx, TopK, nullptr, radix ? scratch.ptr : nullptr));
+            scores.download(got);
+            ids.download(got_ids);
+        };
+        run(0u, false);
+        expected = got;
+        expected_ids = got_ids;
+        S16_GPU_CHECK(std::all_of(expected_ids.begin() + 9u * TopK, expected_ids.begin() + 10u * TopK,
+                                  [](int32_t id) { return id == -1; }), "DSA preserves bypass rows");
+        for (uint32_t strip : {8u, 16u, 32u}) for (bool radix : {false, true}) {
+            run(strip, radix);
+            S16_GPU_CHECK(std::memcmp(expected.data(), got.data(), expected.size() * sizeof(float)) == 0 &&
+                          got_ids == expected_ids, "Q8 and radix11 preserve mixed-slot DSA scores and physical IDs");
+        }
+    }
+
     /* A tile beginning mid-tree must follow absolute parents through its
      * earlier rows. Query 0 sees {0..6, 8}, excluding the sibling at 7.
      * Query 1 sees another slot's page with tied scores. Query 2 already
@@ -2147,8 +2278,8 @@ void test_04_strict_nope_dsa_indexer_and_sparse_mla_splitk8(bool profile = false
         DevBuf<s16::bf16_t> gates(std::vector<s16::bf16_t>(n * H_idx, s16::bf16_t::from_float(1.f)));
         DevBuf<int32_t> selected(std::vector<int32_t>(n * TopK, -7));
         DevBuf<float> scores(n * stride);
-        auto scan = [&](uint32_t first) {
-            const s16::kernels::DsaPagedBatch batch{meta.ptr, lengths.ptr, bases.ptr, pages, first};
+        auto scan = [&](uint32_t first, uint32_t strip = 0u) {
+            const s16::kernels::DsaPagedBatch batch{meta.ptr, lengths.ptr, bases.ptr, pages, first, strip};
             S16_CUDA_OK(s16::kernels::launch_dsa_paged_batch(
                 queries.ptr + first * H_idx * D_idx, gates.ptr + first * H_idx, pool.ptr, pt.ptr,
                 batch, scores.ptr, selected.ptr, n - first, stride, H_idx, D_idx, TopK, nullptr));
@@ -2172,6 +2303,15 @@ void test_04_strict_nope_dsa_indexer_and_sparse_mla_splitk8(bool profile = false
                       std::memcmp(single_scores.data(), packed_scores.data() + (n - 1u) * stride,
                                   lens.back() * sizeof(float)) == 0,
                       "one-row DSA tile and full W=24 tree agree on scores and addresses");
+        S16_CUDA_OK(cudaMemset(scores.ptr, 0xff, stride * sizeof(float)));
+        S16_CUDA_OK(cudaMemset(selected.ptr, 0xff, TopK * sizeof(int32_t)));
+        scan(n - 1u, 16u);
+        selected.download(ids);
+        scores.download(single_scores);
+        S16_GPU_CHECK(std::equal(want.begin(), want.end(), ids.begin()) &&
+                      std::memcmp(single_scores.data(), packed_scores.data() + (n - 1u) * stride,
+                                  lens.back() * sizeof(float)) == 0,
+                      "Q8 request preserves tree suffix lookup via fallback");
     }
 
     /* 4B: Matrix-Absorbed Strict-NoPE Sparse-MLA Split-K=8 (656B fp8_ds_mla + sigmoid(g_proj)) */
@@ -2454,6 +2594,32 @@ void test_04_strict_nope_dsa_indexer_and_sparse_mla_splitk8(bool profile = false
                          rows, i, out[i].bits, want.bits);
             S16_GPU_CHECK(false, "OwnerCache BF16 wire matches FP32 path rounded to BF16");
             break;
+        }
+        if (rows == 33u || rows == 83u || rows == 256u) {
+            // Exercise the balanced wire plan at 83 rows. Keep the forced
+            // one-row tails to check the original full-prefill split count.
+            const size_t query_row = H_loc * D_kva * sizeof(s16::bf16_t);
+            const size_t context_row = H_loc * R_kv * sizeof(s16::bf16_t);
+            constexpr uint32_t balanced = s16::owner_mla_tile_rows(
+                83u, 17u * ways * query_row, query_row, context_row);
+            static_assert(balanced > 0u && balanced <= 17u);
+            const uint32_t tile = rows == 83u ? balanced : rows == 33u ? 16u : 17u;
+            for (uint32_t first = 0; first < rows; first += tile) {
+                const auto count = std::min(tile, rows - first);
+                const size_t nq = size_t(count) * H_loc * D_kva, no = size_t(count) * H_loc * R_kv;
+                std::vector<s16::bf16_t> joined(ways * nq), scattered;
+                for (uint32_t w = 0; w < ways; ++w)
+                    std::copy_n(q + (w * rows + first) * H_loc * D_kva, nq, joined.data() + w * nq);
+                DevBuf<s16::bf16_t> d_joined(joined), d_tile(ways * no);
+                S16_CUDA_OK(s16::kernels::launch_owner_sparse_mla_bf16(
+                    d_joined.ptr, d_mlapool.ptr, d_indices.ptr + first * TopK, d_tile.ptr,
+                    count, TopK, nullptr, false, {}, rows));
+                d_tile.download(scattered);
+                for (uint32_t w = 0; w < ways; ++w)
+                    S16_GPU_CHECK(std::memcmp(scattered.data() + w * no,
+                        out + (w * rows + first) * H_loc * R_kv, no * sizeof(s16::bf16_t)) == 0,
+                        "wire tiling preserves BF16 owner results and head order on every rank");
+            }
         }
         if (rows == 33u) {
             // The one-row tail must still load all eight ways using
@@ -4129,13 +4295,14 @@ void test_08_production_topk16_moe896() {
         std::vector<float> prefix;
 
         using Policy = s16::kernels::MoeTilePolicy;
-        const auto grouped = [&](uint32_t M, Policy policy, bool prepared = false) {
+        const auto grouped = [&](uint32_t M, Policy policy, bool prepared = false,
+                                 bool prefetch = false, uint32_t tile = 32u) {
             S16_CUDA_OK(s16::kernels::launch_moe_lpt144_mxfp8_mxfp4_grouped(
                 d_zfp8.ptr, d_zsc.ptr, d_offs.ptr, d_rows.ptr, d_kslots.ptr, d_csr_rw.ptr,
                 d_lpt.ptr, d_nact.ptr, d_w13.ptr, d_w13sf.ptr, nullptr, nullptr,
                 d_w2.ptr, d_w2sf.ptr, nullptr, nullptr, nullptr,
                 d_ifp8.ptr, d_isc.ptr, d_pair.ptr, d_wcnt.ptr, d_lat_f32.ptr,
-                M, TopK, D_lat, I_loc, nullptr, nullptr, d_ids.ptr, experts, policy, prepared));
+                M, TopK, D_lat, I_loc, nullptr, nullptr, d_ids.ptr, experts, policy, prepared, prefetch, tile));
         };
         const auto check_remote_slots = [&](const std::vector<uint16_t>& ids) {
             std::vector<s16::bf16_t> pairs(ids.size() * D_lat);
@@ -4292,6 +4459,36 @@ void test_08_production_topk16_moe896() {
                 } else {
                     S16_GPU_CHECK(std::memcmp(expected.data(), actual.data(), elems * sizeof(float)) == 0,
                                   "mixed, narrow and wide MoE agree on 1/16/17/32/33/65-row experts");
+                }
+            }
+            // The prebuilt CSR preserves row order. Compare all intermediate
+            // bytes, including the last row of a second 64-row tile.
+            const size_t bytes = m * TopK * I_loc, scales = m * TopK * kb_int;
+            std::vector<uint8_t> baseline(bytes + scales), observed(bytes + scales);
+            const auto capture = [&](std::vector<uint8_t>& out) {
+                S16_CUDA_OK(cudaMemcpy(out.data(), d_ifp8.ptr, bytes, cudaMemcpyDeviceToHost));
+                S16_CUDA_OK(cudaMemcpy(out.data() + bytes, d_isc.ptr, scales, cudaMemcpyDeviceToHost));
+            };
+            capture(baseline);
+            static_assert(s16::kernels::moe_mixed_tiles(Policy::Auto, m));
+            for (const auto policy : {Policy::Wide, Policy::Auto}) {
+                const bool prepared = policy == Policy::Auto;
+                for (bool prefetch : {false, true}) for (uint32_t tile : {32u, 64u}) {
+                    // Restore the CSR builder's four tickets and wide count
+                    // without rerunning its potentially unordered scatter.
+                    if (prepared)
+                        S16_CUDA_OK(cudaMemcpy(d_wcnt.ptr, tickets, sizeof(tickets), cudaMemcpyHostToDevice));
+                    S16_CUDA_OK(cudaMemset(d_pair.ptr, 0xff, elems * TopK * sizeof(s16::bf16_t)));
+                    S16_CUDA_OK(cudaMemset(d_ifp8.ptr, 0xff, bytes));
+                    S16_CUDA_OK(cudaMemset(d_isc.ptr, 0xff, scales));
+                    S16_CUDA_OK(cudaMemset(d_lat_f32.ptr, 0xff, elems * sizeof(float)));
+                    grouped(m, policy, prepared, prefetch, tile);
+                    capture(observed);
+                    check_remote_slots(ids);
+                    S16_CUDA_OK(cudaMemcpy(actual.data(), d_lat_f32.ptr, elems * sizeof(float), cudaMemcpyDeviceToHost));
+                    S16_GPU_CHECK(observed == baseline &&
+                                  std::memcmp(expected.data(), actual.data(), elems * sizeof(float)) == 0,
+                                  "mixed and wide W13 prefetch and N64 preserve E4M3, UE8M0 and combined output bits");
                 }
             }
         }

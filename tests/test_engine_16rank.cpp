@@ -17,6 +17,7 @@
 #include "s16_fast.h"
 #include "s16_gpu_engine.cuh"
 #include "s16_gpu_startup.hpp"
+#include "s16_runtime_modes.hpp"
 #include "s16_graph_cache.hpp"
 #include "s16_pack_loader.hpp"
 #include "s16_rdma.hpp"
@@ -42,12 +43,29 @@ int g_tests_run = 0;
         std::printf("  [PASS] %-50s\n", #fn);             \
     } while (0)
 
+struct ScopedSetting {
+    const char* name;
+    bool present;
+    std::string old;
+
+    ScopedSetting(const char* key, const char* value) : name(key), present(std::getenv(key) != nullptr) {
+        if (present) old = std::getenv(key);
+        set(value);
+    }
+    void set(const char* value) const {
+        S16_CHECK((value ? ::setenv(name, value, 1) : ::unsetenv(name)) == 0);
+    }
+    ~ScopedSetting() { set(present ? old.c_str() : nullptr); }
+};
+
 /* ============================================================================
  * 1. 1-Rank Golden CPU Oracle vs 16-Rank K_2 □ K_8 Parity (EP=16, SP=16+EP=16, EP=8xTP=2)
  * ============================================================================ */
 
 // Exercise production pool geometry without allocating model or KV tensors.
 void test_kv_admission_headroom() {
+    static_assert(S16_ERR_KV_FULL == 12 && S16_ERR_SLOT_FULL == 9);
+    S16_CHECK(std::strcmp(s16_status_str(S16_ERR_KV_FULL), "S16_ERR_KV_FULL") == 0);
     s16_engine_t eng{};
     eng.model_cfg = S16ModelConfig::micro_16rank();
     eng.init_cfg.world_size = 1u;
@@ -65,6 +83,8 @@ void test_kv_admission_headroom() {
         S16_CHECK(s16_engine_submit(&eng, prompt.data(), 8192u, &opts) == S16_OK);
         S16_CHECK(eng.slots[i].reserved_kv_pages == 136u);
     }
+    opts.request_id = 33u;
+    S16_CHECK(s16_engine_submit(&eng, prompt.data(), 8192u, &opts) == S16_ERR_SLOT_FULL);
     for (uint32_t i = 0; i < 32u; ++i)
         S16_CHECK(s16_engine_cancel(&eng, i + 1u) == S16_OK);
     S16_CHECK(s16_engine_submit(&eng, prompt.data(), 32768u, &opts) == S16_OK);
@@ -292,7 +312,8 @@ void test_16thread_spec_tree_and_delta_log_kda_exactness() {
         S16_CHECK(s16_engine_submit(engines[0], prompt, 16u, &extra) == S16_OK);
     }
     extra.request_id = 3007u;
-    S16_CHECK(s16_engine_submit(engines[0], prompt, 16u, &extra) == S16_ERR_SLOT_FULL);
+    S16_CHECK(s16_engine_submit(engines[0], prompt, 16u, &extra) == S16_ERR_KV_FULL);
+    S16_CHECK(engines[0]->slots[8].reserved_kv_pages == 0u);
     extra.max_new_tokens = 1u;
     S16_CHECK(s16_engine_submit(engines[0], prompt, 16u, &extra) == S16_OK);
     for (unsigned i = 0; i < 8; ++i)
@@ -436,7 +457,8 @@ void test_16thread_spec_tree_and_delta_log_kda_exactness() {
             S16_CHECK(engines[0]->last_fwd.prefill_spans.size() == 4u);
             for (uint32_t j = 0; j < n; ++j) {
                 S16_CHECK((out[j].token_flags & S16_TOK_FLAG_PREFILL_DONE) != 0u);
-                S16_CHECK(out[j].request_id == 2010u + j);
+                const auto slot = engines[0]->last_fwd.prefill_spans[j].slot;
+                S16_CHECK(out[j].slot == static_cast<int32_t>(slot) && out[j].request_id == 2010u + slot);
             }
         }
         uint32_t accepted_in_batch = 0u;
@@ -714,6 +736,59 @@ void test_hybrid_radix_kda_snapshot_parity_and_dlopen() {
     }
 }
 
+void test_fair_prefill() {
+    auto run = [](bool fair) {
+        ScopedSetting toggle("S16_PREFILL_FAIR_SCHED", fair ? nullptr : "0");
+        s16_init_cfg_t cfg{};
+        cfg.abi_version = S16_ABI_VERSION;
+        cfg.struct_size = sizeof(cfg);
+        cfg.world_size = cfg.ep_size = cfg.moe_tp_size = 1u;
+        cfg.max_slots = 3u;
+        cfg.prefill_chunk_tokens = 64u;
+        cfg.kv_pool_tokens = 512u;
+        cfg.init_flags = S16_INIT_FLAG_CPU_BACKEND | S16_INIT_FLAG_MICRO_16RANK;
+        s16_engine_t* eng = nullptr;
+        S16_CHECK(s16_engine_create(&cfg, &eng) == S16_OK && eng);
+        eng->thermal_state.chunk_max_tokens = 32u;
+        std::vector<int32_t> prompt(129u);
+        for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = 10 + i;
+        auto submit = [&](uint64_t id, bool long_prompt) {
+            s16_submit_opts_t opts{};
+            opts.request_id = id;
+            opts.req_flags = S16_REQ_FLAG_IGNORE_EOS | (long_prompt ? 0u : S16_REQ_FLAG_NO_PREFIX_CACHE);
+            opts.max_new_tokens = long_prompt ? 2u : 1u;
+            S16_CHECK(s16_engine_submit(eng, prompt.data(), long_prompt ? 129u : 7u, &opts) == S16_OK);
+        };
+        submit(1u, true);
+        submit(2u, false);
+        submit(3u, false);
+        // Keep both short slots occupied. With one output at a time,
+        // rotating ties and aging yield 1,2,0 until slot 0 has a short tail.
+        for (uint32_t step = 0; step < 20u; ++step) {
+            s16_step_token_t out{};
+            uint32_t n = 0;
+            S16_CHECK(s16_engine_step(eng, &out, 1u, &n) == S16_OK);
+            const auto& span = eng->last_fwd.prefill_spans.front();
+            S16_CHECK(span.count <= 32u);
+            if (!fair) S16_CHECK(span.slot == 0u);
+            if (fair && step < 9u) S16_CHECK(span.slot == (step + 1u) % 3u);
+            const auto& sl = eng->slots[0];
+            S16_CHECK(eng->kv_kda.slot_seq_lens[0] == sl.prefill_cursor);
+            if (!span.slot && sl.prefill_cursor == 128u) S16_CHECK(span.snap_rows[0] == 32u);
+            if (!n) continue;
+            S16_CHECK(out.seq_pos == (out.slot ? 7 : 129));
+            if (!out.slot) break;
+            submit(4u + step, false);
+        }
+        S16_CHECK(eng->slots[0].generated_tokens == 1u);
+        auto result = std::make_tuple(eng->slots[0].tokens, eng->kv_kda.slot_kda_ssm[0],
+                                      eng->kv_kda.slot_kda_conv[0]);
+        s16_engine_destroy(eng);
+        return result;
+    };
+    S16_CHECK(run(true) == run(false));
+}
+
 void test_ragged_prefill_and_salted_snapshots() {
     s16_init_cfg_t cfg{};
     cfg.abi_version = S16_ABI_VERSION;
@@ -749,6 +824,8 @@ void test_ragged_prefill_and_salted_snapshots() {
             S16_CHECK(out[i].token_flags & S16_TOK_FLAG_PREFILL_DONE);
             S16_CHECK(out[i].token_flags & S16_TOK_FLAG_FINISHED_LENGTH);
         }
+        // Fair prefill rotates the first slot. Compare snapshots in submission order.
+        std::sort(out, out + n, [](const auto& a, const auto& b) { return a.request_id < b.request_id; });
     };
 
     // The third slot must remain queued when only two outputs fit.
@@ -1073,6 +1150,16 @@ void test_shared_decode_budget() {
     static_assert(decode_batch_budget(32, 256, 32, 24) == 128);
     static_assert(decode_batch_budget(128, 512, 256, 24) == 256);
     static_assert(decode_batch_budget(2, 3, 32, 8) == 3);
+    static_assert(kMaxDecodeRows == 256u);
+    static_assert(decode_batch_budget(16, 63, 16, 24, true) == 63);
+    static_assert(decode_batch_budget(8, 128, 8, 4, true) == 32);
+    static_assert(decode_batch_budget(40, 41, 40, 8, true) == 41);
+    constexpr DecodeBudgetConfig tuning{43u, 97u, 256u, 16u};
+    static_assert(decode_batch_budget(8, 128, 8, 24, true, tuning) == 43);
+    static_assert(decode_batch_budget(8, 128, 8, 24, false, tuning) == 40);
+    static_assert(decode_batch_budget(9, 128, 16, 24, true, tuning) == 97);
+    static_assert(decode_batch_budget(17, 512, 32, 24, true, tuning) == 256);
+    static_assert(gb10_tree_cap(3, tuning.slot_cap) == 12 && gb10_tree_cap(4, tuning.slot_cap) == 16);
     TreeCostV2 cost;
     uint32_t previous = 0u;
     for (uint32_t n = 2u; n <= S16_MAX_SLOTS; ++n) {
@@ -1083,7 +1170,8 @@ void test_shared_decode_budget() {
         std::vector<TreeSurvival> survival(n);
         for (uint32_t i = 0; i < n; ++i) {
             trees[i].slot = i;
-            trees[i].num_nodes = gb10_tree_cap(n);
+            // Supply enough proposals to exercise the entire budget even at high concurrency.
+            trees[i].num_nodes = gb10_tree_cap(n, 8u);
             trees[i].nodes[0] = {0, -1, 0u, 1.0f, 1.0f};
             for (uint16_t j = 1u; j < trees[i].num_nodes; ++j)
                 trees[i].nodes[j] = {j, static_cast<int16_t>(j - 1), j, 0.95f, 0.95f};
@@ -1119,6 +1207,118 @@ void test_shared_decode_budget() {
         S16_CHECK(trim_decode_batch(trees, survival, budget, cost) == n);
         S16_CHECK(!trim_decode_batch(trees, survival, n - 1u, cost));
     }
+}
+
+void test_sp16_threshold_frozen_at_init() {
+    ScopedSetting threshold("S16_SP16_MIN_ROWS", nullptr);
+    ScopedSetting profile("S16_PROFILE", "0");
+    S16_CHECK(s16::engine::SchedulerConfig::from_env().sp16_min_rows == 64u);
+    const auto run = [&](uint32_t initial, const char* changed) {
+        threshold.set(std::to_string(initial).c_str());
+        s16_init_cfg_t cfg{};
+        cfg.abi_version = S16_ABI_VERSION;
+        cfg.struct_size = sizeof(cfg);
+        cfg.world_size = cfg.ep_size = 16u;
+        cfg.moe_tp_size = cfg.max_slots = cfg.max_tree_nodes = 1u;
+        cfg.kv_pool_tokens = 512u;
+        cfg.init_flags = S16_INIT_FLAG_CPU_BACKEND | S16_INIT_FLAG_MICRO_16RANK | S16_INIT_FLAG_SIM_FABRIC;
+        s16_engine_t* eng = nullptr;
+        S16_CHECK(s16_engine_create(&cfg, &eng) == S16_OK && eng);
+        threshold.set(changed);
+        S16_CHECK(eng->scheduler_config.sp16_min_rows == initial && !eng->scheduler_config.profile);
+
+        const std::vector<int32_t> prompt(16u, 42);
+        s16_submit_opts_t opts{};
+        opts.request_id = 1u;
+        opts.max_new_tokens = 2u;
+        opts.req_flags = S16_REQ_FLAG_IGNORE_EOS | S16_REQ_FLAG_NO_PREFIX_CACHE;
+        S16_CHECK(s16_engine_submit(eng, prompt.data(), prompt.size(), &opts) == S16_OK);
+        s16_step_token_t token{};
+        uint32_t n = 0u;
+        const auto before = eng->rdma_seq;
+        S16_CHECK(s16_engine_step(eng, &token, 1u, &n) == S16_OK && n == 1u);
+        const auto collectives = eng->rdma_seq - before;
+        s16_engine_destroy(eng);
+        return collectives;
+    };
+    // SP16 dispatch, combine and gather replace one all-reduce per MoE layer.
+    // A live environment read would reverse these two paths.
+    const auto sp16 = run(16u, "512");
+    const auto replicated = run(17u, "1");
+    const auto model = S16ModelConfig::micro_16rank();
+    S16_CHECK(sp16 == replicated + 2u * (model.num_hidden_layers - model.first_k_dense_replace));
+}
+
+void test_scheduler_config_and_limits() {
+    using namespace s16::engine;
+    ScopedSetting cap("S16_DECODE_SLOT_CAP", nullptr), exact("S16_DECODE_EXACT_ROWS", nullptr);
+    ScopedSetting bypass("S16_PER_SLOT_LEXICAL_BYPASS", nullptr), fair("S16_PREFILL_FAIR_SCHED", nullptr);
+    const auto defaults = SchedulerConfig::from_env();
+    S16_CHECK(defaults.decode.slot_cap == 0u && defaults.exact_rows &&
+              defaults.per_slot_lexical_bypass && defaults.fair_prefill);
+    for (const char* value : {"auto", "", "0", "-1", "+1", "01", " 8", "8x", "abc", "25", "999999999999999999999"}) {
+        cap.set(value);
+        S16_CHECK(SchedulerConfig::from_env().decode.slot_cap == 0u);
+    }
+    for (uint32_t width = 1u; width <= 24u; ++width) {
+        cap.set(std::to_string(width).c_str());
+        S16_CHECK(SchedulerConfig::from_env().decode.slot_cap == width);
+    }
+    for (const char* value : {"0", "1"}) {
+        exact.set(value);
+        bypass.set(value);
+        fair.set(value);
+        const auto cfg = SchedulerConfig::from_env();
+        const bool enabled = *value == '1';
+        S16_CHECK(cfg.exact_rows == enabled && cfg.per_slot_lexical_bypass == enabled && cfg.fair_prefill == enabled);
+    }
+    ScopedSetting b8("S16_DECODE_BUDGET_8", "-1"), b16("S16_DECODE_BUDGET_16", "9999");
+    ScopedSetting b32("S16_DECODE_BUDGET_32", "33bad");
+    exact.set("yes");
+    const auto config = SchedulerConfig::from_env();
+    S16_CHECK(config.decode.budget_8 == 8u && config.decode.budget_16 == 256u);
+    S16_CHECK(config.decode.budget_32 == 128u && !config.exact_rows);
+    cap.set("7");
+    b8.set("43");
+    exact.set("1");
+
+    s16_init_cfg_t cfg{};
+    cfg.abi_version = S16_ABI_VERSION;
+    cfg.struct_size = sizeof(cfg);
+    cfg.world_size = cfg.ep_size = cfg.moe_tp_size = 1u;
+    cfg.max_slots = 8u;
+    cfg.max_tree_nodes = 16u;
+    cfg.kv_pool_tokens = 1024u;
+    cfg.init_flags = S16_INIT_FLAG_CPU_BACKEND | S16_INIT_FLAG_MICRO_16RANK;
+    s16_engine_t* eng = nullptr;
+    S16_CHECK(s16_engine_create(&cfg, &eng) == S16_OK && eng);
+    b8.set("8"); // Settings are fixed at creation.
+    exact.set("0");
+    std::vector<int32_t> prompt(63u, 7);
+    for (int32_t i = 0; i < 7; ++i) prompt[i] = prompt[56 + i] = 20 + i;
+    for (uint32_t i = 0; i < cfg.max_slots; ++i) {
+        s16_submit_opts_t opts{};
+        opts.request_id = i + 1u;
+        opts.max_new_tokens = i == 7 ? 2u : 24u;
+        opts.max_spec_tree_nodes = i == 6 ? 3u : 0u;
+        opts.req_flags = S16_REQ_FLAG_SPEC_TREE | S16_REQ_FLAG_IGNORE_EOS | S16_REQ_FLAG_NO_PREFIX_CACHE;
+        S16_CHECK(s16_engine_submit(eng, prompt.data(), prompt.size(), &opts) == S16_OK);
+        auto& sl = eng->slots[i];
+        sl.has_grammar = true;
+        sl.grammar_allowed_vocab.resize(eng->model_cfg.vocab_size);
+        sl.grammar_allowed_vocab[7] = 1u;
+    }
+    s16_step_token_t out[64]{};
+    uint32_t n = 0;
+    S16_CHECK(s16_engine_step(eng, out, 64u, &n) == S16_OK && n == 8u);
+    S16_CHECK(s16_engine_step(eng, out, 64u, &n) == S16_OK && n == 43u);
+    for (uint32_t i = 0; i < n; ++i) {
+        S16_CHECK(out[i].draft_tree_size <= 7u);
+        if (out[i].slot == 6) S16_CHECK(out[i].draft_tree_size <= 3u);
+        if (out[i].slot == 7) S16_CHECK(out[i].draft_tree_size == 1u);
+    }
+    S16_CHECK(s16_engine_step(eng, out, 35u, &n) == S16_OK && n == 35u);
+    s16_engine_destroy(eng);
 }
 
 void test_forked_dsa_crossover_and_compaction() {
@@ -1229,6 +1429,7 @@ void test_tree_penalty_bit_exact() {
 
 void test_lexical_first_draft_bypass() {
     using namespace s16;
+    ScopedSetting toggle("S16_PER_SLOT_LEXICAL_BYPASS", "0");
     s16_init_cfg_t cfg{};
     cfg.abi_version = S16_ABI_VERSION;
     cfg.struct_size = sizeof(cfg);
@@ -1338,6 +1539,66 @@ void test_lexical_first_draft_bypass() {
     S16_CHECK(s16_engine_step(eng, burst, 24u, &n) == S16_OK);
     S16_CHECK(slot.prev_lexical_accepted < 5u);
     s16_engine_destroy(eng);
+}
+
+void test_per_slot_lexical_parity() {
+    using namespace s16;
+    ScopedSetting toggle("S16_PER_SLOT_LEXICAL_BYPASS", nullptr);
+    auto run = [](uint32_t width) {
+        s16_init_cfg_t cfg{};
+        cfg.abi_version = S16_ABI_VERSION;
+        cfg.struct_size = sizeof(cfg);
+        cfg.world_size = cfg.ep_size = cfg.moe_tp_size = 1u;
+        cfg.max_slots = 3u;
+        cfg.max_tree_nodes = width;
+        cfg.kv_pool_tokens = 384u;
+        cfg.init_flags = S16_INIT_FLAG_CPU_BACKEND | S16_INIT_FLAG_MICRO_16RANK | S16_INIT_FLAG_DSPARK;
+        s16_engine_t* eng = nullptr;
+        S16_CHECK(s16_engine_create(&cfg, &eng) == S16_OK && eng);
+        std::vector<int32_t> prompt(63u, 7);
+        for (int32_t i = 0; i < 7; ++i) prompt[i] = prompt[56 + i] = 20 + i;
+        for (uint32_t i = 0; i < 3u; ++i) {
+            s16_submit_opts_t opts{};
+            opts.request_id = i + 1u;
+            opts.max_new_tokens = 18u;
+            opts.temperature = 0.7f;
+            opts.seed = 0x100000029ULL + i;
+            opts.req_flags = S16_REQ_FLAG_IGNORE_EOS | S16_REQ_FLAG_NO_PREFIX_CACHE;
+            S16_CHECK(s16_engine_submit(eng, prompt.data(), i == 1 ? 4u : 63u, &opts) == S16_OK);
+            if (i == 1) continue; // Independent, unconstrained stochastic stream.
+            auto& sl = eng->slots[i];
+            sl.has_grammar = true;
+            sl.grammar_allowed_vocab.resize(eng->model_cfg.vocab_size);
+            sl.grammar_allowed_vocab[7] = 1u;
+        }
+        std::array<std::vector<int32_t>, 3> tokens;
+        for (uint32_t step = 0; eng->metrics.active_slots; ++step) {
+            if (step == 1u && width > 1u) {
+                // Same lexical match in slots 0 and 2. Only the first fits.
+                eng->slots[0].dspark_pending_rows = 24u;
+                eng->slots[2].dspark_pending_rows = 25u;
+            }
+            const auto before = eng->ctrl_seq;
+            s16_step_token_t out[24]{};
+            uint32_t n = 0;
+            S16_CHECK(s16_engine_step(eng, out, 24u, &n) == S16_OK && n);
+            for (uint32_t i = 0; i < n; ++i) tokens[out[i].slot].push_back(out[i].token_id);
+            if (step == 1u && width > 1u) {
+                S16_CHECK(eng->ctrl_seq == before + 3u); // Two CPU drafts and one verify.
+                const auto& copy = eng->slots[0];
+                S16_CHECK(copy.prev_lexical_accepted == 8u && copy.dspark_pending_rows == 32u);
+                for (size_t i : {1u, 2u}) {
+                    const auto& sl = eng->slots[i];
+                    S16_CHECK(!sl.prev_lexical_accepted && sl.dspark_pending_rows == tokens[i].size() - 1u);
+                }
+                for (const auto& pending : eng->pending_truncates) S16_CHECK(pending.tree.philox_step == 1u);
+            }
+        }
+        for (const auto& stream : tokens) S16_CHECK(stream.size() == 18u);
+        s16_engine_destroy(eng);
+        return tokens;
+    };
+    S16_CHECK(run(8u) == run(1u));
 }
 
 void test_dspark_gumbel_engine_parity() {
@@ -1487,9 +1748,90 @@ void test_dspark_continuation_lockstep() {
     S16_CHECK((saved ? ::setenv(setting, old.c_str(), 1) : ::unsetenv(setting)) == 0);
 }
 
+void test_runtime_mode_agreement() {
+    using namespace s16;
+    struct Setting { const char *name, *standard, *alternate; };
+    const Setting settings[] = {
+        {"S16_DSA_WAYS", "auto", "8"}, {"S16_DSA_SCORER", "q8", "legacy"},
+        {"S16_DSA_K_PAGES", "16", "32"}, {"S16_DSA_TOPK_MODE", "radix11", "legacy"},
+        {"S16_DSA_SCORE_ROWS", "auto", "8"}, {"S16_MLA_LONG_MODE", "auto", "owner"},
+        {"S16_REG_ROUTED_GATHER", "0", "1"}, {"S16_MOE_W13_PREFETCH", "1", "0"},
+        {"S16_MOE_W13_TILE", "32", "64"}, {"S16_RS16_REGISTERED_SHARD_ELEMS", "163840", "262144"},
+        {"S16_RS16_SWITCH_WAVE", "auto", "4"}, {"S16_KDA_ANCESTOR_MASKS", "1", "0"},
+        {"S16_SP16_MIN_ROWS", "64", "512"}, {"S16_PROFILE", "0", "1"},
+        {"S16_PROFILE_ALL_RANKS", "0", "1"},
+        {"S16_MOE_EP2_TP8", "1", "0"}, {"S16_PREFILL_DUAL_MB", "1", "2"},
+        {"S16_PREFILL_RS_SLICES", "4", "0"}, {"S16_MOE_TILE_POLICY", "auto", "narrow"},
+        {"S16_MLA_REPLICA_TOKENS", "32768", "0"},
+    };
+    const auto handshake = [](s16_status_t expected) {
+        s16_engine_s e{};
+        e.model_cfg = S16ModelConfig::micro_16rank();
+        e.init_cfg.init_flags = S16_INIT_FLAG_CPU_BACKEND;
+        e.init_cfg.world_size = e.init_cfg.max_slots = e.init_cfg.ep_size = e.init_cfg.moe_tp_size = 1;
+        S16_CHECK(engine::cluster_init_and_handshake(&e) == expected);
+        const auto agreement = e.startup_agree;
+        engine::cluster_shutdown(&e);
+        return agreement;
+    };
+    std::map<std::string, std::string> restore;
+    for (const auto& setting : settings) {
+        if (const char* old = std::getenv(setting.name)) restore[setting.name] = old;
+        S16_CHECK(::unsetenv(setting.name) == 0);
+    }
+    const auto standard = RuntimeModes::from_env();
+    S16_CHECK(standard == RuntimeModes{});
+    const auto driver = handshake(S16_OK);
+    for (const auto& setting : settings) {
+        S16_CHECK(::setenv(setting.name, setting.standard, 1) == 0);
+        S16_CHECK(RuntimeModes::from_env() == standard);
+        S16_CHECK(::setenv(setting.name, setting.alternate, 1) == 0);
+        const auto alternate = RuntimeModes::from_env();
+        S16_CHECK(alternate.valid && alternate != standard);
+        const auto peer = handshake(S16_OK);
+        std::string reason;
+        S16_CHECK(!verify_startup_agreement(driver, peer, 15, &reason));
+        S16_CHECK(reason.find("runtime_env_digest") != std::string::npos);
+        std::array<RuntimeModes, 16> votes{};
+        votes.fill(alternate);
+        S16_CHECK(agree_runtime_modes(votes));
+        for (auto& vote : votes) {
+            vote = standard;
+            S16_CHECK(!agree_runtime_modes(votes));
+            vote = alternate;
+        }
+        for (const char* bad : {"", "-1", "+1", " 1", "other", "512x", "32769", "18446744073709551616"}) {
+            S16_CHECK(::setenv(setting.name, bad, 1) == 0);
+            votes.fill(RuntimeModes::from_env());
+            S16_CHECK(!votes.front().valid);
+            S16_CHECK(!agree_runtime_modes(votes));
+        }
+        (void)handshake(S16_ERR_INVALID_ARG);
+        S16_CHECK(::setenv(setting.name, setting.standard, 1) == 0);
+    }
+    S16_CHECK(verify_startup_agreement(driver, handshake(S16_OK), 1));
+    // Vote on the exact token limit before page rounding or the UMA resource vote.
+    std::array<RuntimeModes, 16> replicas{};
+    S16_CHECK(::setenv("S16_MLA_REPLICA_TOKENS", "00064", 1) == 0);
+    replicas.fill(RuntimeModes::from_env());
+    S16_CHECK(replicas.front().mla_replica_tokens == 64u && agree_runtime_modes(replicas));
+    S16_CHECK(::setenv("S16_MLA_REPLICA_TOKENS", "65", 1) == 0);
+    replicas.back() = RuntimeModes::from_env();
+    S16_CHECK(replicas.back().valid && !agree_runtime_modes(replicas));
+    for (const auto& setting : settings) {
+        const auto it = restore.find(setting.name);
+        S16_CHECK((it == restore.end() ? ::unsetenv(setting.name) :
+                   ::setenv(setting.name, it->second.c_str(), 1)) == 0);
+    }
+}
+
 void test_gpu_startup_consensus() {
     using namespace s16;
     using namespace s16::gpu_engine;
+    constexpr auto off = certified_head_sizes(false, S16_K31_VOCAB_SIZE / 16u, S16_K31_HIDDEN_SIZE);
+    constexpr auto on = certified_head_sizes(true, S16_K31_VOCAB_SIZE / 16u, S16_K31_HIDDEN_SIZE);
+    static_assert(!off.packed && !off.scales && !off.norms);
+    static_assert(on.packed + on.scales + 2u * on.norms * sizeof(float) == 39075840u);
     S16_CHECK(!parity_probes_enabled(0, nullptr));
     S16_CHECK(!parity_probes_enabled(0, ""));
     S16_CHECK(!parity_probes_enabled(0, "0"));
@@ -1515,11 +1857,13 @@ void test_gpu_startup_consensus() {
     std::array<WorkspaceVote, 16> capacities{};
     for (uint32_t i = 0; i < capacities.size(); ++i) capacities[i] = {8192u, 24u + 4u * i};
     capacities[1].prefill_rows = 4800;
+    capacities[4].collective_half_bytes = 4800u * 110592u;
     capacities[15].full_logits_tile_rows = 8;
     for (uint32_t i = 0; i < capacities.size(); ++i) {
         std::rotate(capacities.begin(), capacities.begin() + 1, capacities.end());
         const auto common = agree_workspace(capacities);
         S16_CHECK(common.prefill_rows == 4800 && common.full_logits_tile_rows == 8);
+        S16_CHECK(common.collective_half_bytes == 4800u * 110592u);
         std::vector<uint32_t> tile_rows;
         for (uint32_t row = 0; row < 37; row += common.full_logits_tile_rows)
             tile_rows.push_back(std::min(37u - row, common.full_logits_tile_rows));
@@ -1680,12 +2024,17 @@ void test_verify_metadata_wire() {
 int main() {
     std::printf("=== spark16-fast Phase 2B 16-Rank Lockstep Engine Verification ===\n");
     S16_RUN_TEST(test_shared_decode_budget);
+    S16_RUN_TEST(test_scheduler_config_and_limits);
+    S16_RUN_TEST(test_sp16_threshold_frozen_at_init);
+    S16_RUN_TEST(test_fair_prefill);
+    S16_RUN_TEST(test_per_slot_lexical_parity);
     S16_RUN_TEST(test_tree_penalty_bit_exact);
     S16_RUN_TEST(test_forked_dsa_crossover_and_compaction);
     S16_RUN_TEST(test_lexical_first_draft_bypass);
     S16_RUN_TEST(test_dspark_gumbel_engine_parity);
     S16_RUN_TEST(test_dspark_continuation_lockstep);
     S16_RUN_TEST(test_verify_metadata_wire);
+    S16_RUN_TEST(test_runtime_mode_agreement);
     S16_RUN_TEST(test_gpu_startup_consensus);
     S16_RUN_TEST(test_unified_graph_budget);
     S16_RUN_TEST(test_1rank_vs_16rank_oracle_parity);

@@ -8,6 +8,8 @@ import struct
 import subprocess
 import sys
 
+from direct_image import prefill_entries
+
 
 def require(ok, message):
     if not ok:
@@ -39,6 +41,11 @@ def main(root):
     kernels = manifest['kernels']
     require(any(k['name'] == 's16_copy_bytes' for k in kernels), 'missing copy kernel')
     require(any(k['module'] == 's16_gpu_model_runner' for k in kernels), 'missing model runner')
+    try:
+        for k in prefill_entries(kernels):
+            print(f"{k['name']} regs/thread={k['regs']} shared_bytes={k['smem']}")
+    except ValueError as exc:
+        require(False, str(exc))
     # Image packing already rejects any nonzero stack frame. Surface the
     # assembled register counts for all wide and compact W2 shapes.
     w2 = [f's16_moe_lpt_wide_kernel<false,{k384}>' for k384 in ('false', 'true')]

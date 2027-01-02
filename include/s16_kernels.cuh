@@ -97,9 +97,24 @@ struct KdaStep {
     float decay[S16_K31_KDA_HEAD_DIM];
     float v[kKdaValueRows];
     float beta;
-    int32_t parent;
+    int32_t parent; // reused for the ancestor bitset after staging
 };
 static_assert(sizeof(KdaStep) * S16_DSPARK_MAX_TREE_NODES <= 101376u);
+
+// Topological order lets one producer overwrite parent IDs in place.
+// Even at 32 nodes the highest possible ancestor is node 30.
+S16_HOST_DEVICE inline void kda_prepare_ancestor_masks(KdaStep* tile, uint32_t count) noexcept {
+    static_assert(S16_DSPARK_MAX_TREE_NODES <= 32u);
+    for (uint32_t u = 0u; u < count; ++u) {
+        const uint32_t p = static_cast<uint32_t>(tile[u].parent);
+        tile[u].parent = p < u ? static_cast<int32_t>(uint32_t(tile[p].parent) | (1u << p)) : 0;
+    }
+}
+
+S16_HOST_DEVICE constexpr bool kda_mask_continues(uint32_t path, uint32_t u) noexcept {
+    // A path can contain the preceding node only as its immediate parent.
+    return u == 0u || (path & (1u << (u - 1u)));
+}
 
 constexpr uint32_t kda_verify_steps(uint32_t max_slot_span) noexcept {
     return span_bucket(max_slot_span);
@@ -151,7 +166,19 @@ struct DsaPagedBatch {
     const uint32_t* slot_seq_lens; // null for contiguous prefill, where all ancestors are consecutive
     uint32_t pages_per_slot;
     uint32_t row_offset;
+    uint32_t q8_pages = 0u; // 0 keeps the single-query scorer
 };
+
+constexpr bool dsa_q8_eligible(const DsaPagedBatch& batch) noexcept {
+    return !batch.slot_seq_lens &&
+        (batch.q8_pages == 8u || batch.q8_pages == 16u || batch.q8_pages == 32u);
+}
+
+S16_HOST_DEVICE constexpr uint32_t dsa_q8_swizzle(uint32_t h) noexcept {
+    // A 16-float pitch already assigns odd heads to the upper half of
+    // the banks. Bits 3 and 0 distinguish the four heads in each half.
+    return ((h & 2u) << 2u) | ((h & 4u) >> 2u);
+}
 
 /* Keep the tree path compact. Rank by position in that path, then use the
  * same lookup to gather the index key and to emit the selected MLA address.
@@ -226,6 +253,19 @@ struct alignas(128) DsaMqaScorerSmem {
 };
 static_assert(sizeof(DsaMqaScorerSmem) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
 
+struct alignas(128) DsaQ8ScorerSmem {
+    struct Page {
+        uint32_t key[64][32];
+        float scale[64];
+        float contrib[8][32][16];
+    };
+    union {
+        uint32_t query[8][32][32];
+        Page page;
+    };
+};
+static_assert(sizeof(DsaQ8ScorerSmem) == 32768u);
+
 struct alignas(128) DsaRadixTopKSmem {
     uint32_t hist[256];
     uint32_t warp_above[8];
@@ -234,6 +274,56 @@ struct alignas(128) DsaRadixTopKSmem {
     uint32_t pivot_key;
 };
 static_assert(sizeof(DsaRadixTopKSmem) <= 101376, "GB10 sm_121a 99 KiB SMEM limit");
+
+// A row owns four pivot words and a reusable histogram plane. After the
+// last histogram, each stripe stores one (greater,equal) pair per warp.
+// A compact finish also stashes up to 4096 chronological logical positions.
+inline constexpr uint32_t kDsaRadixStripe = 16384u;
+inline constexpr uint32_t kDsaRadixBins = 2048u;
+inline constexpr uint32_t kDsaRadixCompact = 4096u;
+inline constexpr uint32_t kDsaRadixWarps = 8u;
+
+S16_HOST_DEVICE constexpr uint32_t dsa_radix11_stripes(uint32_t len) noexcept {
+    return len / kDsaRadixStripe + (len % kDsaRadixStripe != 0u);
+}
+
+S16_HOST_DEVICE constexpr size_t dsa_radix11_row_words(uint32_t stride) noexcept {
+    const size_t stripes = dsa_radix11_stripes(stride);
+    const size_t hist = stripes * kDsaRadixBins;
+    const size_t emit = stripes * 2u * kDsaRadixWarps + kDsaRadixCompact;
+    return 4u + (hist > emit ? hist : emit);
+}
+
+constexpr size_t dsa_radix11_scratch_bytes(uint32_t rows, uint32_t stride) noexcept {
+    return sizeof(uint32_t) * rows * dsa_radix11_row_words(stride);
+}
+
+struct DsaRadix11Pivot {
+    uint32_t key, mask, above, covered;
+
+    S16_HOST_DEVICE constexpr bool done() const noexcept {
+        return covered == S16_K31_DSA_INDEX_TOPK || mask == UINT32_MAX;
+    }
+    S16_HOST_DEVICE constexpr bool compact_ready() const noexcept {
+        return !done() && covered > S16_K31_DSA_INDEX_TOPK && covered <= kDsaRadixCompact;
+    }
+    S16_HOST_DEVICE constexpr uint32_t tie_budget() const noexcept {
+        return (compact_ready() ? covered : S16_K31_DSA_INDEX_TOPK) - above;
+    }
+};
+
+struct DsaRadix11CompactSmem {
+    uint32_t keys[kDsaRadixCompact];
+    uint32_t hist[kDsaRadixBins];
+    uint32_t greater[kDsaRadixWarps], equal[kDsaRadixWarps];
+    DsaRadix11Pivot pivot;
+};
+static_assert(sizeof(DsaRadix11CompactSmem) <= 49152u);
+
+void emulate_dsa_topk2048_radix11(
+    const float* scores, const int32_t* query_pos, int32_t* selected,
+    uint32_t rows, uint32_t stride, const uint32_t* pages,
+    DsaPagedBatch batch, uint32_t* scratch);
 
 /* Matrix-Absorbed Strict-NoPE Sparse-MLA Split-K=8 FlashDecoding SMEM */
 inline constexpr uint32_t kMlaSplitK = 8u;
@@ -317,6 +407,12 @@ constexpr bool moe_mixed_tiles(MoeTilePolicy policy, uint32_t tokens) noexcept {
     return policy == MoeTilePolicy::Auto && tokens >= kMoeMixedMinTokens &&
            tokens >= kMoeWideMinRowsPerExpert;
 }
+
+// The two stages of 64x256 E4M3 are reused for both N32 SiTU panels.
+// The work ticket reuses a dead scale word. Leave room for the 1 KiB
+// reserved region included in the Direct image's .nv.shared size.
+inline constexpr size_t kMoeWideW13SmemBytes = 2u * 64u * (256u + 8u);
+static_assert(kMoeWideW13SmemBytes + 1024u <= 34u * 1024u);
 
 // The K192 global scale stride is exactly 6 bytes. Only staged activations
 // use a second word and a 16-vector shared pitch for the ldmatrix swizzle.
@@ -712,6 +808,17 @@ void emulate_tiled_gemm_bf16_m16n8k16(
     uint32_t N,
     uint32_t K);
 
+void emulate_dsa_scores(
+    const bf16_t* queries, const bf16_t* weights, const DsaIndexKTokenEntry* keys,
+    const uint32_t* pages, const int32_t* query_pos, DsaPagedBatch batch,
+    float* scores, uint32_t rows, uint32_t stride);
+
+void emulate_moe_wide_w13(
+    const fp8_e4m3_t* input, const ue8m0_t* scales,
+    const mxfp4_e2m1x2_t* packed, const ue8m0_t* sf,
+    fp8_e4m3_t* inter, ue8m0_t* inter_scales,
+    uint32_t rows, uint32_t K, uint32_t N, bool prefetch, uint32_t tile);
+
 /* Host-emulated KDA Delta-Log Replay Tree-Verify + Accepted-Path Commit + Chunk-64 WY */
 void emulate_kda_delta_log_tree_verify_and_commit(
     const float* q_hat,             /* [W, H_local, D] */
@@ -728,7 +835,8 @@ void emulate_kda_delta_log_tree_verify_and_commit(
     uint32_t tau,
     uint32_t num_tree_nodes,
     uint32_t local_heads,
-    uint32_t head_dim);
+    uint32_t head_dim,
+    bool ancestor_masks = false);
 
 void emulate_kda_chunk_wy_prefill(
     const float* q_hat,        /* [T, H_local, D] */
@@ -908,7 +1016,8 @@ cudaError_t launch_kda_delta_log_tree_verify(
     cudaStream_t stream,
     const KdaVerifySpan* d_spans = nullptr,
     const WireRowMeta* d_rows = nullptr,
-    uint32_t max_slot_span = S16_DSPARK_MAX_TREE_NODES);
+    uint32_t max_slot_span = S16_DSPARK_MAX_TREE_NODES,
+    bool ancestor_masks = false);
 
 cudaError_t launch_kda_delta_log_commit(
     float* d_inout_committed_ssm,     /* [69, max_slots, H_local, D, D] */
@@ -979,6 +1088,13 @@ cudaError_t launch_kda_fused_rmsnorm_gated(
     ue8m0_t* d_out_sc = nullptr);
 
 /* 4.3 kernels/s16_sparse_mla_dsa_sm121.cu */
+// Null scratch retains the original single-CTA selector. Otherwise supply
+// dsa_radix11_scratch_bytes(rows, stride) bytes disjoint from scores/top-k.
+cudaError_t launch_dsa_topk2048(
+    const float* scores, const int32_t* query_pos, int32_t* selected,
+    uint32_t rows, uint32_t stride, uint32_t index_topk, const uint32_t* pages,
+    DsaPagedBatch batch, cudaStream_t stream, uint32_t* radix11_scratch = nullptr);
+
 cudaError_t launch_dsa_paged_batch(
     const bf16_t* d_q_idx_bf16,
     const bf16_t* d_w_raw_bf16,
@@ -992,7 +1108,8 @@ cudaError_t launch_dsa_paged_batch(
     uint32_t index_num_heads,
     uint32_t index_head_dim,
     uint32_t index_topk,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    uint32_t* radix11_scratch = nullptr);
 
 cudaError_t launch_dsa_indexer_strict_nope(
     const bf16_t* d_q_idx_bf16,       /* [T_q, H_idx, D_idx] */
@@ -1012,7 +1129,8 @@ cudaError_t launch_dsa_indexer_strict_nope(
     uint32_t index_head_dim,
     uint32_t index_topk,
     float layernorm_eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    uint32_t q8_pages = 0u);
 
 // At load, split per-head [nope + v_dim, rank] into [nope, rank] and
 // [rank, v_dim]. Both compute kernels then read contiguous weight columns.
@@ -1058,10 +1176,12 @@ cudaError_t launch_owner_sparse_mla(
 
 // K3.1 owner wire format, eight ways of six heads. Only the input and final
 // output use BF16. Split numerators and the merge stay in FP32.
+// For wire tiling, full_rows fixes the reduction order independently of
+// the number of query rows in this tile. Zero means an untiled call.
 cudaError_t launch_owner_sparse_mla_bf16(
     const bf16_t* queries, const MlaFp8TokenEntry* pool, const int32_t* indices,
     bf16_t* output, uint32_t rows, uint32_t topk, cudaStream_t stream, bool packed_decode = false,
-    OwnerMlaScratch scratch = {});
+    OwnerMlaScratch scratch = {}, uint32_t full_rows = 0u);
 
 // A single way of six heads. Decode uses the same interleaved split and
 // merge order as the eight-way owner, including partial 32-row tiles.
@@ -1194,7 +1314,9 @@ cudaError_t launch_moe_lpt144_mxfp8_mxfp4_grouped(
     const uint16_t* d_topk_ids = nullptr,        /* [M, top_k] sorted global IDs */
     MoeExpertRange experts = {},
     MoeTilePolicy tile_policy = MoeTilePolicy::Auto,
-    bool csr_prepared = false);       /* consume work_counters once after CSR */
+    bool csr_prepared = false,        /* consume work_counters once after CSR */
+    bool w13_prefetch = false,
+    uint32_t w13_tile = 32u);
 
 /* Strictly AFTER cross-GPU 3584-D latent reduction! */
 cudaError_t launch_moe_post_combine_rmsnorm3584(

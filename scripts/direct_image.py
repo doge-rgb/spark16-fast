@@ -17,6 +17,33 @@ def require(ok, what):
         raise ValueError(what)
 
 
+# Both modes ship together. Verify the complete dispatch table even when
+# a build host exercises only the conservative launch paths.
+PREFILL_ENTRIES = {
+    's16_sparse_mla_dsa_sm121': {
+        's16_dsa_mqa_relu_scores_q8_m16n8k32_kernel': 35 * 1024,
+        **{f's16_dsa_topk2048_radix11_{stage}_kernel': 48 * 1024
+           for stage in ('hist', 'pivot', 'compact', 'count', 'prefix', 'scatter')},
+    },
+    's16_latent_moe_mxfp4_sm121': {
+        's16_moe_lpt_wide_kernel<true,false>': 34 * 1024,
+        's16_moe_lpt_wide_w13_prefetch_kernel': 34 * 1024,
+        **{f's16_moe_lpt_wide_w13_n64_kernel<{flag}>': 34 * 1024 for flag in ('false', 'true')},
+    },
+}
+
+
+def prefill_entries(kernels):
+    entries = {(k['module'], k['name']): k for k in kernels}
+    for module_name, names in PREFILL_ENTRIES.items():
+        for name, limit in names.items():
+            k = entries.get((module_name, name))
+            require(k is not None, f'missing {module_name}::{name}')
+            require(k['smem'] <= limit, f'excess shared memory for {name}')
+            require(k['max_threads'] >= 256, f'unsupported CTA size for {name}')
+            yield k
+
+
 def elf(path):
     raw = path.read_bytes()
     ident, typ, machine, ver, _, _, shoff, flags, _, _, _, stride, count, shstrndx = \
@@ -283,6 +310,7 @@ def main(out, paths):
             kernels.extend(module(path, image))
         except Exception as exc:
             raise ValueError(f'{path}: {exc}') from exc
+    list(prefill_entries(kernels))
     image.extend(bytes(-len(image) % 256))
     require(0 < len(image) < 2**32, 'invalid direct image size')
     out.mkdir(parents=True, exist_ok=True)

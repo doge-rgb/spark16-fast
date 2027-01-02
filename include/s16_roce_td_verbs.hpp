@@ -1196,6 +1196,8 @@ public:
     uint32_t rank() const noexcept override { return my_rank_; }
     uint32_t world_size() const noexcept override { return world_size_; }
     size_t ar16_two_hop_max_bytes() const noexcept override { return ar16_two_hop_max_bytes_; }
+    uint32_t rs16_registered_shard_elems() const noexcept override { return rs16_registered_shard_elems_; }
+    uint32_t rs16_switch_wave() const noexcept override { return rs16_switch_wave_; }
     DirectSlabMrInfo local_mr_info() const noexcept override { return local_mr_info_; }
     GpuDirectRingControl* ring_control() noexcept override { return ring_ctrl_; }
 
@@ -1230,6 +1232,9 @@ public:
     uint64_t xor_7phase_schedules() const noexcept {
         return xor_7phase_ops_.load(std::memory_order_relaxed);
     }
+    uint64_t profiled_rs16_waves() const noexcept {
+        return rs16_waves_.load(std::memory_order_relaxed);
+    }
 
     void reset_local_traffic_counters() noexcept {
         total_tx_bytes_.store(0ULL, std::memory_order_relaxed);
@@ -1239,6 +1244,7 @@ public:
         inline_posts_.store(0ULL, std::memory_order_relaxed);
         dual_rail_ops_.store(0ULL, std::memory_order_relaxed);
         xor_7phase_ops_.store(0ULL, std::memory_order_relaxed);
+        rs16_waves_.store(0ULL, std::memory_order_relaxed);
     }
 
     void set_ep_num_experts(uint32_t num_experts) noexcept {
@@ -1297,7 +1303,8 @@ public:
         uint64_t seq,
         const bf16_t* local_full_in,
         bf16_t* out_local_shard,
-        size_t total_elems) override;
+        size_t total_elems,
+        bool all_registered = false) override;
 
     bool ar16_bf16(
         uint64_t seq,
@@ -1490,6 +1497,9 @@ protected:
     uint8_t*               slab_base_     = nullptr;
     DirectSlabLayout       layout_{};
     size_t                 ar16_two_hop_max_bytes_ = 0u;
+    uint32_t               rs16_registered_shard_elems_ = 163840u;
+    uint32_t               rs16_switch_wave_ = 0u;
+    bool                   profile_fabric_ = false;
     bool                   switch_pair_sge_ = false;
     DirectSlabMrInfo       local_mr_info_{};
     GpuDirectRingControl*  ring_ctrl_     = nullptr;
@@ -1546,6 +1556,7 @@ protected:
     std::atomic<uint64_t> inline_posts_{0ULL};
     std::atomic<uint64_t> dual_rail_ops_{0ULL};
     std::atomic<uint64_t> xor_7phase_ops_{0ULL};
+    std::atomic<uint64_t> rs16_waves_{0ULL};
 
 private:
     template <bool PerDestination>

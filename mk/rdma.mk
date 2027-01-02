@@ -1,6 +1,6 @@
 # Phase 2B Track 2: 16-Node K2xK8 ConnectX-7 4-HCA RoCEv2 RDMA & Collectives Build Rules
 
-RDMA_HEADERS := $(PUBLIC_HEADERS) include/s16_roce_td_verbs.hpp
+RDMA_HEADERS := $(PUBLIC_HEADERS) include/s16_roce_td_verbs.hpp include/s16_boundary_profile.hpp include/s16_decode_limits.hpp
 RDMA_SRCS := \
     src/rdma/sim_k2k8_fabric.cpp \
     src/rdma/roce_ibverbs_k2k8.cpp \

@@ -14,7 +14,7 @@ namespace s16 {
  * 1. 64-Byte Fail-Closed Cluster StartupAgreement + Worst-Rank UMA Voter
  * ============================================================================ */
 
-inline constexpr uint16_t kStartupProtocolRev = 10u; // TP16 shuffle and target head precision
+inline constexpr uint16_t kStartupProtocolRev = 11u; // Voted prefill, scorer and fabric settings
 
 enum StartupFlags : uint16_t {
     kStartupFlagOwnerCache8   = (1u << 0), /* 8-way intra-switch MLA OwnerCache */

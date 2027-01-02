@@ -17,14 +17,15 @@ constexpr uint32_t lexical_tree_cap(uint32_t limit, uint32_t previous_outputs) n
 }
 
 constexpr uint32_t decode_batch_budget(uint32_t active, uint32_t max_out,
-                                       uint32_t max_slots, uint32_t max_tree_nodes) noexcept {
+                                       uint32_t max_slots, uint32_t max_tree_nodes,
+                                       bool exact_rows = false, const DecodeBudgetConfig& cfg = {}) noexcept {
     const uint32_t limit = std::min(max_out, decode_pool_rows(max_slots, max_tree_nodes));
     const uint32_t paced = active == 1u ? std::min(max_tree_nodes, 24u) :
-        active <= 2u ? 24u : active <= 4u ? 32u : active <= 8u ? 40u :
-        active <= 16u ? 64u : active <= 32u ? 128u : std::min(active * 4u, kMaxDecodeRows);
-    const uint32_t cap = std::min(paced, limit);
+        active <= 2u ? 24u : active <= 4u ? 32u : active <= 8u ? cfg.budget_8 :
+        active <= 16u ? cfg.budget_16 : active <= 32u ? cfg.budget_32 : std::min(active * 4u, kMaxDecodeRows);
+    const uint32_t cap = std::min(limit, exact_rows ? std::max(active, paced) : paced);
     // Never pad a tree or drop a mandatory root to reach a graph bucket.
-    return cap <= 32u ? cap : std::min(cap, std::max(active, cap & ~7u));
+    return exact_rows || cap <= 32u ? cap : std::min(cap, std::max(active, cap & ~7u));
 }
 
 using TreeSurvival = std::array<float, kMaxWireTreeNodes>;
@@ -34,7 +35,8 @@ using TreeSurvival = std::array<float, kMaxWireTreeNodes>;
 // Ties favor the shorter batch, then the shorter tree and stable slot order.
 inline uint32_t trim_decode_batch(std::vector<WireTreeCmd>& trees,
                                   const std::vector<TreeSurvival>& survival,
-                                  uint32_t budget, const TreeCostV2& cost, float draft_ms = 0.0f) {
+                                  uint32_t budget, const TreeCostV2& cost, float draft_ms = 0.0f,
+                                  bool exact_rows = false) {
     uint32_t rows = static_cast<uint32_t>(trees.size());
     if (!rows || rows > budget || rows > S16_MAX_SLOTS || survival.size() != rows) return 0u;
     for (const auto& tree : trees)
@@ -61,7 +63,7 @@ inline uint32_t trim_decode_batch(std::vector<WireTreeCmd>& trees,
         ++keep[best];
         ++rows;
         expected += gain;
-        if (rows > 32u && rows % 8u) continue;
+        if (!exact_rows && rows > 32u && rows % 8u) continue;
         const double candidate = rate();
         if (candidate > best_rate) {
             best_rate = candidate;

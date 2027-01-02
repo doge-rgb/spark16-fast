@@ -54,13 +54,14 @@ SANITIZE_TSAN_FLAGS := -std=c++20 -O1 -g $(WARN_FLAGS) -fsanitize=thread -fno-om
 # NVIDIA GB10 Blackwell (sm_121a) CUDA Toolchain Flags (Mandatory 'a' arch suffix for mxf8f6f4)
 NVCC               ?= $(if $(wildcard /usr/local/cuda/bin/nvcc),/usr/local/cuda/bin/nvcc,nvcc)
 NVCC_SM121_GENCODE := -gencode arch=compute_121a,code=sm_121a
-NVCC_PTXAS_FLAGS   := -Xptxas=-v,--warn-on-spills
+NVCC_PTXAS_FLAGS   := -Xptxas=-v,--warn-on-spills,--warning-as-error
 NVCCFLAGS          := -std=c++20 -O3 --cudart=static --expt-relaxed-constexpr $(NVCC_SM121_GENCODE) $(NVCC_PTXAS_FLAGS) \
                       $(INC_DIRS) $(IBVERBS_FLAGS) \
                       -Xcompiler "-fPIC -Wall -Wextra $(ARCH_FLAGS)"
 
 PUBLIC_HEADERS := \
     include/s16_config.h \
+    include/s16_runtime_modes.hpp \
     include/s16_types.hpp \
     include/s16_ep2_shuffle.hpp \
     include/s16_pack.h \
@@ -116,7 +117,7 @@ $(BUILD_DIR)/test_headers_abi_tsan: tests/test_headers_abi.cpp $(PUBLIC_HEADERS)
 test-abi-tsan: $(BUILD_DIR)/test_headers_abi_tsan
 	./$(BUILD_DIR)/test_headers_abi_tsan
 
-ALL_CPU_HEADERS := $(wildcard include/*.h include/*.hpp) include/s16_gpu_engine.cuh
+ALL_CPU_HEADERS := $(wildcard include/*.h include/*.hpp include/*.cuh)
 
 # Host/CPU reference shared library target
 $(BUILD_DIR)/libs16_cpu.$(SHLIB_EXT): $(ALL_CPU_HEADERS) $(CPU_SRCS) | $(BUILD_DIR)

@@ -1,5 +1,6 @@
 #include "s16_http_server.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -57,9 +58,11 @@ void print_usage(const char* prog) {
         "  --host <ip>               Bind IPv4 address (default: 127.0.0.1)\n"
         "  --port <port>             Bind TCP port (default: 8199)\n"
         "  --allow-remote-bind       Explicitly permit non-loopback bind (e.g. 0.0.0.0)\n"
-        "  --http-threads <N>        HTTP/SSE worker thread pool size (default: 8)\n"
+        "  --http-threads <N>        HTTP/SSE workers (minimum: max slots + 8)\n"
         "  --api-key-env <name>      Read the required bearer token from the environment\n"
         "  --api-key <token>         Require Authorization: Bearer <token>\n"
+        "                            S16_ADMIN_KEY overrides this key for /v1/requests and /v1/cancel\n"
+        "                            S16_SSE_PING_SECONDS sets the heartbeat (0 disables, default 10)\n"
         "  --no-prefix-cache         Disable cross-request HybridRadixPrefixCache sharing\n"
         "  --no-sse-pace             Disable adaptive speculative burst SSE smoothing\n"
         "  --help, -h                Show this help message and exit\n",
@@ -278,6 +281,7 @@ int main(int argc, char** argv) {
         return rc;
     }
 
+    http_cfg.http_threads = std::max(http_cfg.http_threads, init_cfg.max_slots + HttpServerConfig::worker_headroom);
     HttpServer server(loader.api(), engine, http_cfg);
     if (!server.start(&err)) {
         std::fprintf(stderr, "Error starting HTTP/SSE server: %s\n", err.c_str());

@@ -10,6 +10,7 @@
 
 #include "s16_gpu_engine.cuh"
 #include "s16_ep2_shuffle.hpp"
+#include "s16_runtime_modes.hpp"
 
 namespace s16::engine {
 
@@ -447,7 +448,10 @@ s16_status_t cluster_init_and_handshake(s16_engine_s* eng, std::string* out_err,
 
     // Reject malformed overrides collectively, even if every rank passed
     // the same invalid value. Freeze precision before overwriting BF16.
-    bool valid_modes = true;
+    const auto modes = RuntimeModes::from_env();
+    bool valid_modes = modes.valid;
+    if (W == 16u && (eng->fabric->rs16_registered_shard_elems() != modes.rs16_registered_shard_elems ||
+                     eng->fabric->rs16_switch_wave() != modes.rs16_switch_wave)) valid_modes = false;
     const auto binary = [&](const char* name, bool fallback) {
         const char* value = std::getenv(name);
         if (!value) return fallback;
@@ -465,7 +469,7 @@ s16_status_t cluster_init_and_handshake(s16_engine_s* eng, std::string* out_err,
     if (gpu && eng->fabric && W == 16u && !(eng->init_cfg.init_flags & S16_INIT_FLAG_REQUIRE_EP16) &&
         eng->init_cfg.ep_size == 8u && eng->init_cfg.moe_tp_size == 2u &&
         eng->model_cfg.num_experts == 896u && eng->model_cfg.moe_intermediate_size == 3072u &&
-        eng->model_cfg.routed_expert_hidden_size == ep2::kLatent && ep2::enabled()) {
+        eng->model_cfg.routed_expert_hidden_size == ep2::kLatent && modes.moe_ep2_tp8) {
         sflags |= kStartupFlagMoeEp2Tp8;
         if (tp16) sflags |= kStartupFlagMoeEp1Tp16;
     }
@@ -480,6 +484,7 @@ s16_status_t cluster_init_and_handshake(s16_engine_s* eng, std::string* out_err,
     sa.pack_digest         = eng->weights.pack_digest;
     sa.model_cfg_digest    = fnv1a64_bytes(&eng->model_cfg, sizeof(S16ModelConfig));
     sa.runtime_env_digest  = static_cast<uint64_t>(sflags) * 0x9E3779B97F4A7C15ULL;
+    sa.runtime_env_digest = fnv1a64_bytes(&modes, sizeof(modes), sa.runtime_env_digest);
     sa.runtime_env_digest = fnv1a64_bytes(&valid_modes, sizeof(valid_modes), sa.runtime_env_digest);
     const uint64_t allocation_floor = eng->init_cfg.uma_free_floor_bytes;
     sa.runtime_env_digest = fnv1a64_bytes(&allocation_floor, sizeof(allocation_floor), sa.runtime_env_digest);
@@ -522,7 +527,7 @@ s16_status_t cluster_init_and_handshake(s16_engine_s* eng, std::string* out_err,
     }
 
     if (!valid_modes) {
-        if (out_err) *out_err = "S16_MOE_EP1_TP16 and S16_LMHEAD_BF16 must be 0 or 1";
+        if (out_err) *out_err = "Invalid distributed runtime option (including S16_MOE_EP1_TP16 or S16_LMHEAD_BF16)";
         return S16_ERR_INVALID_ARG;
     }
     eng->startup_digest = fnv1a64_bytes(&eng->startup_agree, sizeof(StartupAgreement));

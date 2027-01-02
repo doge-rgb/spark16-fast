@@ -28,7 +28,7 @@ namespace s16 {
  * 1. Closed-Loop Renewal-Rate Speculative Tree Optimizer (`TreeCostV2`)
  *
  * Maximizes steady-state committed throughput:
- *     R(T_tree) = E[accepted_tokens(T_tree)] / E[verify_ms(|T_tree|)]
+ *     R(T_tree) = E[accepted_tokens(T_tree)] / (draft_ms + E[verify_ms(|T_tree|)])
  * Adding one distinct node with survival probability S improves R exactly
  * when S > (T(M + 1) - T(M)) * E[emitted so far] / T(M). The root earns
  * one token and each distinct speculative node adds its path survival.
@@ -48,8 +48,8 @@ constexpr uint32_t select_canonical_graph_bucket(uint32_t needed_rows) noexcept 
 }
 
 class TreeCostV2 {
-    // Wave 9A EP2/TP8 verification latency (ms) by physical batch width.
-    // Adapt to the active layout online.
+    // GB10 EP2/TP8 verification latency (ms) by physical batch width.
+    // Keep drafting out of this prior. Admission adds the measured draft time.
     struct Sample { uint32_t rows; float ms; };
     static constexpr Sample kCurve[] = {
         {1u, 44.0f}, {4u, 60.0f}, {8u, 82.0f}, {10u, 91.0f}, {12u, 99.0f},
@@ -423,8 +423,11 @@ struct DraftCandidateBranch {
 
 // Per-slot proposal limit. The scheduler shares a smaller physical row
 // budget across the active slots after their confidence scores are known.
-inline constexpr uint32_t gb10_tree_cap(uint32_t active_slots) noexcept {
-    return active_slots == 1u ? 24u : active_slots <= 3u ? 12u : 8u;
+inline constexpr uint32_t gb10_tree_cap(uint32_t active_slots, uint32_t slot_cap = 0u) noexcept {
+    if (active_slots <= 1u) return 24u;
+    if (active_slots <= 3u) return 12u;
+    if (slot_cap != 0u) return std::clamp(slot_cap, 1u, 24u);
+    return active_slots <= 8u ? 4u : active_slots <= 16u ? 3u : 2u;
 }
 
 inline constexpr uint32_t kDsparkMaxBlocks = 3u;
@@ -1114,6 +1117,25 @@ struct UmaTripGuard {
     }
 };
 
+// Driver policy only. Workers receive fully planned prefill slices and trees.
+struct DecodeBudgetConfig {
+    uint32_t budget_8  = 40u;
+    uint32_t budget_16 = 64u;
+    uint32_t budget_32 = 128u;
+    uint32_t slot_cap  = 0u; // Auto by concurrency, or a fixed cap for four or more slots.
+};
+
+struct SchedulerConfig {
+    DecodeBudgetConfig decode;
+    uint32_t sp16_min_rows = 64u;
+    bool exact_rows = true;
+    bool per_slot_lexical_bypass = true;
+    bool fair_prefill = true;
+    bool profile = false;
+
+    static SchedulerConfig from_env() noexcept;
+};
+
 struct RequestSlotState {
     SlotLifecycle              lifecycle            = SlotLifecycle::kFree;
     uint64_t                   request_id           = 0ULL;
@@ -1122,6 +1144,7 @@ struct RequestSlotState {
     uint32_t                   prompt_len           = 0u;
     uint32_t                   cached_prefix_tokens = 0u;
     uint32_t                   prefill_cursor       = 0u;
+    uint32_t                   prefill_wait_steps   = 0u;
     uint32_t                   generated_tokens     = 0u;
     uint64_t                   step_counter         = 0ULL;
     bool                       in_think_channel     = false;
@@ -1194,6 +1217,8 @@ struct s16_engine_s {
     s16::engine::DistributedKvKdaStore     kv_kda;
     s16::engine::EngineVocabTable          vocab_table;
     s16::TreeCostV2                        tree_cost;
+    s16::engine::SchedulerConfig           scheduler_config{};
+    uint32_t                               next_prefill_slot = 0u;
     s16::ThermalPaceState                  thermal_state{};
     s16_status_t                           thermal_status = S16_OK;
     s16_status_t                           fatal_status = S16_OK;

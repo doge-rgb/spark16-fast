@@ -6,6 +6,7 @@
 #include "s16_tiktoken.hpp"
 #include "s16_xtml.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -13,6 +14,7 @@
 #include <cstring>
 #include <deque>
 #include <future>
+#include <iterator>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -71,13 +73,28 @@ int connect_local(uint16_t port) {
     return fd;
 }
 
-ClientHttpResponse http_request_raw(
+void wait_for_response(int fd) {
+    pollfd ready{fd, POLLIN, 0};
+    S16_CHECK(::poll(&ready, 1u, 5000) == 1 && (ready.revents & POLLIN));
+}
+
+void expect_continue(int fd) {
+    constexpr std::string_view ready = "HTTP/1.1 100 Continue\r\n\r\n";
+    char interim[ready.size()];
+    wait_for_response(fd);
+    S16_CHECK(::recv(fd, interim, sizeof(interim), MSG_WAITALL) == static_cast<ssize_t>(sizeof(interim)));
+    S16_CHECK(std::string_view(interim, sizeof(interim)) == ready);
+}
+
+using HttpHeaders = std::vector<std::pair<std::string, std::string>>;
+
+int open_http_request(
     uint16_t port,
     std::string_view method,
     std::string_view target,
     std::string_view body = {},
     std::string_view content_type = "application/json",
-    const std::vector<std::pair<std::string, std::string>>& extra_headers = {})
+    const HttpHeaders& extra_headers = {})
 {
     const int fd = connect_local(port);
 
@@ -103,14 +120,17 @@ ClientHttpResponse http_request_raw(
         S16_CHECK(n > 0);
         sent += static_cast<size_t>(n);
     }
+    return fd;
+}
 
+ClientHttpResponse read_http_response(int fd, int timeout_ms = 180000) {
     std::string raw;
     char buf[8192];
     while (true) {
         struct pollfd pfd{};
         pfd.fd     = fd;
         pfd.events = POLLIN;
-        const int pr = ::poll(&pfd, 1u, 180000);
+        const int pr = ::poll(&pfd, 1u, timeout_ms);
         S16_CHECK(pr > 0);
         const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
         if (n <= 0) break;
@@ -134,6 +154,7 @@ ClientHttpResponse http_request_raw(
     }
 
     if (lower_hdr.find("transfer-encoding: chunked") != std::string::npos) {
+        S16_CHECK(raw_body.ends_with("0\r\n\r\n"));
         size_t pos = 0u;
         while (pos < raw_body.size()) {
             const size_t crlf = raw_body.find("\r\n", pos);
@@ -150,6 +171,13 @@ ClientHttpResponse http_request_raw(
         out.body = raw_body;
     }
     return out;
+}
+
+ClientHttpResponse http_request_raw(
+    uint16_t port, std::string_view method, std::string_view target, std::string_view body = {},
+    std::string_view content_type = "application/json", const HttpHeaders& extra_headers = {})
+{
+    return read_http_response(open_http_request(port, method, target, body, content_type, extra_headers));
 }
 
 struct ParsedSseEvent {
@@ -215,6 +243,7 @@ struct s16_engine_s {
     std::atomic<uint64_t>              steps_count{0};
     std::atomic<uint64_t>              emitted_total{0};
     std::atomic<int>                   worker_steps_before_shutdown{-1};
+    uint16_t                           max_step_burst = 3u;
 
     /* Next scripted XTML token stream (or default reasoning + response + tool call) */
     std::deque<std::vector<MarkedToken>> scripted_queue;
@@ -426,10 +455,10 @@ s16_status_t mock_step(
     uint32_t written = 0u;
     for (size_t si = 0u; si < e->active.size() && written < max_out_tokens;) {
         auto& sl = e->active[si];
-        /* Emit up to 3 speculative tree-accepted tokens per step! */
+        /* Emit up to max_step_burst speculative tree-accepted tokens per step. */
         uint16_t burst = 0u;
         bool finished = false;
-        while (!sl.planned.empty() && burst < 3u && written < max_out_tokens) {
+        while (!sl.planned.empty() && burst < e->max_step_burst && written < max_out_tokens) {
             const MarkedToken mt = sl.planned.front();
             sl.planned.pop_front();
             ++sl.emitted;
@@ -927,6 +956,689 @@ JsonValue json(std::string_view text) {
     return value;
 }
 
+void test_system_message_policy() {
+    constexpr auto key = "S16_SYSTEM_MESSAGE_POLICY";
+    const char* old = std::getenv(key);
+    const std::string saved = old ? old : "";
+    const auto history = json(R"([
+        {"role":"system","content":"base"},
+        {"role":"developer","content":"more"},
+        {"role":"user","content":"first request"},
+        {"role":"assistant","content":"checking","tool_calls":[
+            {"id":"one","name":"FetchOne","arguments":{}},
+            {"id":"two","name":"FetchTwo","arguments":{}}]},
+        {"role":"system","content":"update_a"},
+        {"role":"tool","tool_call_id":"two","content":"second result"},
+        {"role":"developer","content":"update_b"},
+        {"role":"tool","tool_call_id":"one","content":"first result"},
+        {"role":"system","name":"notice","content":"preserve name"},
+        {"role":"system","tools":[{"name":"ExtraTool","input_schema":{}}]},
+        {"role":"user","content":"next request"},
+        {"role":"system","content":"update_c"}
+    ])");
+    for (const char* mode : {"", "fold", "chronological"}) {
+        S16_CHECK((*mode ? ::setenv(key, mode, 1) : ::unsetenv(key)) == 0);
+        const bool chronological = std::string_view(mode) == "chronological";
+        s16_engine_s eng;
+        HttpServerConfig cfg{};
+        cfg.port = 0u;
+        cfg.smooth_sse_pacing = false;
+        HttpServer srv(make_mock_api_table(), &eng, cfg);
+        S16_CHECK(srv.start());
+        auto post = [&](std::string_view path, const JsonValue& body) {
+            const auto reply = http_request_raw(srv.bound_port(), "POST", path, body.dump_compact());
+            S16_CHECK(reply.status_code == 200);
+            return json(reply.body);
+        };
+        auto last_prompt = [&]() {
+            std::lock_guard<std::mutex> lk(eng.mu);
+            return eng.submitted_prompts.back();
+        };
+        constexpr auto chat = "/v1/chat/completions";
+        auto initial = history;
+        initial.mutable_array().resize(3u);
+        post(chat, JsonValue::make_object({{"messages", initial}}));
+        const auto prefix = last_prompt();
+        const auto body = JsonValue::make_object({{"messages", history}});
+        post(chat, body);
+        const auto prompt = last_prompt();
+        S16_CHECK(prefix.size() < prompt.size());
+        S16_CHECK(std::equal(prefix.begin(), prefix.end(), prompt.begin()) == chronological);
+
+        // Compare every submitted token to the intended XTML, with contiguous
+        // results in call order even when updates split out-of-order replies.
+        std::vector<ChatMessage> m;
+        S16_CHECK(parse_openai_chat_messages(history, m));
+        m[0].content = chronological ? "base\nmore" : "base\nmore\nupdate_a\nupdate_b\nupdate_c";
+        const std::vector<ChatMessage> expected = chronological
+            ? std::vector<ChatMessage>{m[0], m[2], m[3], m[7], m[5], m[4], m[6], m[8], m[9], m[10], m[11]}
+            : std::vector<ChatMessage>{m[0], m[2], m[3], m[7], m[5], m[8], m[9], m[10]};
+        XtmlEncodedPrompt encoded;
+        S16_CHECK(encode_xtml_prompt(srv.tokenizer(), expected, {}, nullptr, encoded));
+        S16_CHECK(prompt == encoded.token_ids);
+        const auto count = post("/v1/messages/count_tokens", body);
+        S16_CHECK(count.get_or_null("input_tokens").as_uint64() == encoded.reported_prompt_tokens);
+        post("/v1/messages", body);
+        S16_CHECK(last_prompt() == prompt);
+        auto response = JsonValue::make_object({{"input", history}});
+        post("/v1/responses", response);
+        S16_CHECK(last_prompt() == prompt);
+        if (chronological) {
+            auto anthropic = body;
+            anthropic.set("system", json(R"([{"type":"text","text":"top level"}])"));
+            auto ordered = expected;
+            ordered.front().content = "top level\nbase\nmore";
+            XtmlEncodedPrompt anth_prompt;
+            S16_CHECK(encode_xtml_prompt(srv.tokenizer(), ordered, {}, nullptr, anth_prompt));
+            const auto anth_count = post("/v1/messages/count_tokens", anthropic);
+            S16_CHECK(anth_count.get_or_null("input_tokens").as_uint64() == anth_prompt.reported_prompt_tokens);
+            post("/v1/messages", anthropic);
+            S16_CHECK(last_prompt() == anth_prompt.token_ids);
+
+            response.set("instructions", "one turn");
+            const auto turn = post("/v1/responses", response);
+            S16_CHECK(srv.tokenizer().decode(last_prompt()).find("one turn\nbase\nmore") != std::string::npos);
+            post("/v1/responses", JsonValue::make_object({
+                {"previous_response_id", turn.get_or_null("id")}, {"input", "continue"}}));
+            const auto next = last_prompt();
+            S16_CHECK(next.size() > prompt.size() && std::equal(prompt.begin(), prompt.end(), next.begin()));
+        }
+        srv.stop();
+    }
+    S16_CHECK((old ? ::setenv(key, saved.c_str(), 1) : ::unsetenv(key)) == 0);
+}
+
+constexpr std::string_view kChatPath = "/v1/chat/completions";
+constexpr std::string_view kStreamPaths[] = {kChatPath, "/v1/responses", "/v1/messages"};
+constexpr std::string_view kStreamBody = R"({
+    "stream":true,"stream_options":{"include_usage":true},"max_tokens":256,
+    "input":"private prompt","messages":[{"role":"user","content":"private prompt"}]})";
+const HttpHeaders kBearer{{"Authorization", "Bearer private-key"}};
+const HttpHeaders kApiKey{{"x-api-key", "private-key"}};
+
+ClientHttpResponse cancel_request(uint16_t port, std::string_view body) {
+    return read_http_response(open_http_request(port, "POST", "/v1/cancel", body, "application/json", kApiKey), 5000);
+}
+
+JsonValue::Array list_requests(uint16_t port) {
+    const int fd = open_http_request(port, "GET", "/v1/requests", {}, "application/json", kBearer);
+    const auto res = read_http_response(fd, 5000);
+    S16_CHECK(res.status_code == 200);
+    S16_CHECK(res.body.find("private prompt") == std::string::npos);
+    S16_CHECK(res.body.find("private output") == std::string::npos);
+    const auto obj = json(res.body);
+    S16_CHECK(obj.size() == 1u && obj.get_or_null("requests").is_array());
+    return obj.get_or_null("requests").as_array();
+}
+
+template<class Predicate>
+void await_condition(Predicate ready) {
+    using namespace std::chrono_literals;
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!ready()) {
+        S16_CHECK(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(5ms);
+    }
+}
+
+void test_http_capacity_errors_and_management_auth() {
+    struct Engine : s16_engine_s {
+        std::atomic<s16_status_t> reject{S16_ERR_KV_FULL};
+    } eng;
+    auto api = make_mock_api_table();
+    api.engine_submit = [](s16_engine_t* e, const int32_t*, uint32_t, const s16_submit_opts_t*) {
+        return static_cast<Engine*>(e)->reject.load();
+    };
+    HttpServerConfig cfg{};
+    cfg.port = 0;
+    cfg.admin_key.clear();
+    HttpServer srv(api, &eng, cfg);
+    S16_CHECK(srv.start());
+    const auto port = srv.bound_port();
+    for (const auto& res : {http_request_raw(port, "GET", "/v1/requests"),
+                            cancel_request(port, R"({"all":true})")}) {
+        S16_CHECK(res.status_code == 403);
+        S16_CHECK(res.body.find("Management endpoints require API key authentication") != std::string::npos);
+    }
+    for (const auto st : {S16_ERR_KV_FULL, S16_ERR_SLOT_FULL}) {
+        eng.reject.store(st);
+        for (auto path : kStreamPaths) {
+            const auto res = http_request_raw(port, "POST", path, kStreamBody);
+            S16_CHECK(res.status_code == 503);
+            const auto error = json(res.body).get_or_null("error");
+            const auto& type = error.get_or_null("type").as_string();
+            const auto& message = error.get_or_null("message").as_string();
+            if (path != "/v1/messages") S16_CHECK(error.get_or_null("code").as_string() == type);
+            if (st == S16_ERR_KV_FULL) {
+                S16_CHECK(type == "kv_pool_full" && message.find("KV") != std::string::npos);
+            } else {
+                S16_CHECK(type == (path == "/v1/messages" ? "overloaded_error" : "slots_full"));
+                S16_CHECK(message.find("slot") != std::string::npos);
+            }
+        }
+    }
+    S16_CHECK(http_request_raw(port, "GET", "/health").status_code == 200);
+    srv.stop();
+
+    cfg.api_key = "private-key";
+    cfg.admin_key = "admin-key";
+    HttpServer secured(api, &eng, cfg);
+    S16_CHECK(secured.start());
+    const auto secure_port = secured.bound_port();
+    S16_CHECK(http_request_raw(secure_port, "GET", "/v1/requests").status_code == 401);
+    S16_CHECK(http_request_raw(secure_port, "GET", "/v1/requests", {}, "application/json", kApiKey).status_code == 401);
+    S16_CHECK(cancel_request(secure_port, R"({"all":true})").status_code == 401);
+    const HttpHeaders admin_key{{"x-api-key", "admin-key"}};
+    S16_CHECK(http_request_raw(secure_port, "GET", "/v1/requests", {}, "application/json", admin_key).status_code == 200);
+    S16_CHECK(http_request_raw(secure_port, "POST", "/v1/cancel", R"({"all":true})",
+                               "application/json", admin_key).status_code == 202);
+    const HttpHeaders admin{{"Authorization", "Bearer admin-key"}};
+    S16_CHECK(http_request_raw(secure_port, "GET", "/v1/requests", {}, "application/json", admin).status_code == 200);
+    auto cancel = [&](std::string_view body) {
+        return http_request_raw(secure_port, "POST", "/v1/cancel", body, "application/json", admin).status_code;
+    };
+    S16_CHECK(cancel(R"({"request_id":"req_123"})") == 404);
+    for (auto body : {"{", "{}", R"({"all":false})", R"({"request_id":"req_12x"})",
+                      R"({"request_id":-1})", R"({"request_id":1.5})", R"({"request_id":true})",
+                      R"({"request_id":1,"all":true})"}) {
+        S16_CHECK(cancel(body) == 400);
+    }
+    secured.stop();
+}
+
+void test_sse_idle_heartbeats() {
+    using namespace std::chrono_literals;
+    struct Engine : s16_engine_s {
+        std::atomic<bool> idle{true};
+    };
+    constexpr auto key = "S16_SSE_PING_SECONDS";
+    const char* old = std::getenv(key);
+    const std::string saved = old ? old : "";
+    S16_CHECK(::unsetenv(key) == 0 && HttpServerConfig{}.sse_ping_seconds == 10u);
+    S16_CHECK(::setenv(key, "301", 1) == 0 && HttpServerConfig{}.sse_ping_seconds == 300u);
+    S16_CHECK(::setenv(key, "-1", 1) == 0 && HttpServerConfig{}.sse_ping_seconds == 0u);
+    S16_CHECK(::setenv(key, "0", 1) == 0 && HttpServerConfig{}.sse_ping_seconds == 0u);
+    S16_CHECK((old ? ::setenv(key, saved.c_str(), 1) : ::unsetenv(key)) == 0);
+    JsonValue::Array baseline_usage;
+    for (const auto seconds : {0u, 1u}) {
+        Engine eng;
+        auto api = make_mock_api_table();
+        api.engine_step = [](s16_engine_t* e, s16_step_token_t* tokens, uint32_t cap, uint32_t* n) {
+            if (!static_cast<Engine*>(e)->idle.load()) return mock_step(e, tokens, cap, n);
+            *n = 0;
+            std::this_thread::sleep_for(1ms);
+            return S16_OK;
+        };
+        HttpServerConfig cfg{};
+        cfg.port = 0;
+        cfg.sse_ping_seconds = seconds;
+        HttpServer srv(api, &eng, cfg);
+        S16_CHECK(srv.start());
+        std::vector<int> clients;
+        for (auto path : kStreamPaths) {
+            const int fd = open_http_request(srv.bound_port(), "POST", path, kStreamBody);
+            wait_for_response(fd); // Start the idle period after the stream's headers.
+            clients.push_back(fd);
+        }
+        std::this_thread::sleep_for(1400ms);
+        eng.idle.store(false);
+        uint64_t reported_tokens = 0;
+        for (size_t i = 0; i < clients.size(); ++i) {
+            const auto res = read_http_response(clients[i]);
+            S16_CHECK(res.status_code == 200);
+            const auto path = kStreamPaths[i];
+            const auto comment = res.body.rfind(": ping\n\n");
+            const auto typed = res.body.rfind("event: ping\ndata: {\"type\":\"ping\"}\n\n");
+            S16_CHECK((comment != std::string::npos) == (seconds && path != "/v1/messages"));
+            S16_CHECK((typed != std::string::npos) == (seconds && path == "/v1/messages"));
+            const auto events = parse_sse_stream(res.body);
+            S16_CHECK(events.size() >= 2u);
+            JsonValue usage;
+            if (path == kChatPath) {
+                S16_CHECK(res.body.ends_with("data: [DONE]\n\n"));
+                usage = json(events[events.size() - 2].data).get_or_null("usage");
+            } else if (path == "/v1/responses") {
+                uint64_t seq = 0;
+                for (const auto& ev : events) {
+                    S16_CHECK(json(ev.data).get_or_null("sequence_number").as_uint64(UINT64_MAX) == seq++);
+                }
+                S16_CHECK(events.back().event_type == "response.completed");
+                S16_CHECK(!seconds || comment < res.body.find("event: response.completed"));
+                usage = json(events.back().data).get_or_null("response").get_or_null("usage");
+            } else {
+                S16_CHECK(events.back().event_type == "message_stop");
+                usage = json(events[events.size() - 2].data).get_or_null("usage");
+            }
+            reported_tokens += usage.get_or_null(path == kChatPath ? "completion_tokens" : "output_tokens").as_uint64();
+            if (seconds) S16_CHECK(usage == baseline_usage[i]); // Includes cached, prompt and generated tokens.
+            else baseline_usage.push_back(std::move(usage));
+        }
+        S16_CHECK(reported_tokens && reported_tokens == eng.emitted_total.load());
+        if (seconds) {
+            eng.idle.store(true);
+            for (auto path : kStreamPaths) {
+                const int fd = open_http_request(srv.bound_port(), "POST", path, kStreamBody);
+                pollfd pfd{fd, POLLIN, 0};
+                S16_CHECK(::poll(&pfd, 1u, 5000) == 1);
+                // A reset during a live stream must release its engine slot.
+                linger reset{1, 0};
+                S16_CHECK(::setsockopt(fd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)) == 0);
+                ::close(fd);
+            }
+            await_condition([&] { return eng.cancelled_count.load() == 3u; });
+        }
+        srv.stop();
+    }
+}
+
+void test_sse_buffered_heartbeats() {
+    using namespace std::chrono_literals;
+    s16_engine_s eng;
+    eng.max_step_burst = 1u;
+    const auto& sp = eng.tok.specials();
+    // Use the synthetic tokenizer's single-byte roots to keep a valid XTML
+    // opener incomplete for over a second, with no 200 ms gap between tokens.
+    std::vector<MarkedToken> reply{{sp.xtml_open, S16_TOK_FLAG_IS_SPECIAL}};
+    for (char c : std::string_view(R"(response name="buffered")")) reply.push_back({c, 0u});
+    reply.push_back({sp.xtml_sep, S16_TOK_FLAG_IS_SPECIAL});
+    reply.push_back({'Z', 0u});
+    reply.push_back({sp.eos, S16_TOK_FLAG_IS_SPECIAL});
+    for (size_t i = 0; i < std::size(kStreamPaths); ++i) eng.scripted_queue.push_back(reply);
+    auto api = make_mock_api_table();
+    api.engine_step = [](s16_engine_t* e, s16_step_token_t* tokens, uint32_t cap, uint32_t* n) {
+        std::this_thread::sleep_for(60ms);
+        return mock_step(e, tokens, cap, n);
+    };
+    HttpServerConfig cfg{};
+    cfg.port = 0;
+    cfg.sse_ping_seconds = 1;
+    HttpServer srv(api, &eng, cfg);
+    S16_CHECK(srv.start());
+    std::vector<int> clients;
+    for (auto path : kStreamPaths) {
+        clients.push_back(open_http_request(srv.bound_port(), "POST", path, kStreamBody));
+    }
+    for (size_t i = 0; i < clients.size(); ++i) {
+        const auto path = kStreamPaths[i];
+        const auto res = read_http_response(clients[i], 5000);
+        S16_CHECK(res.status_code == 200);
+        const auto ping = res.body.find(path == "/v1/messages"
+            ? "event: ping\ndata: {\"type\":\"ping\"}\n\n" : ": ping\n\n");
+        const auto content = res.body.find("\"Z\"");
+        S16_CHECK(content != std::string::npos && ping < content);
+        const auto events = parse_sse_stream(res.body);
+        S16_CHECK(events.size() >= 2u);
+        uint64_t seq = 0;
+        std::string output;
+        for (const auto& ev : events) {
+            if (ev.data == "[DONE]") continue;
+            const auto row = json(ev.data);
+            if (path == kChatPath) {
+                for (const auto& choice : row.get_or_null("choices").as_array())
+                    output += choice.get_or_null("delta").get_or_null("content").as_string();
+            } else if (path == "/v1/responses") {
+                S16_CHECK(row.get_or_null("sequence_number").as_uint64(UINT64_MAX) == seq++);
+                if (ev.event_type == "response.output_text.delta") output += row.get_or_null("delta").as_string();
+            } else if (ev.event_type == "content_block_delta") {
+                output += row.get_or_null("delta").get_or_null("text").as_string();
+            }
+        }
+        S16_CHECK(output == "Z");
+        if (path == "/v1/responses") {
+            S16_CHECK(events.back().event_type == "response.completed");
+            const auto response = json(events.back().data).get_or_null("response");
+            S16_CHECK(response.get_or_null("output_text").as_string() == output);
+            S16_CHECK(response.get_or_null("usage").get_or_null("output_tokens").as_uint64() == reply.size());
+        } else {
+            S16_CHECK(path == kChatPath ? events.back().data == "[DONE]" : events.back().event_type == "message_stop");
+            const auto usage = json(events[events.size() - 2].data).get_or_null("usage");
+            const auto key = path == kChatPath ? "completion_tokens" : "output_tokens";
+            S16_CHECK(usage.get_or_null(key).as_uint64() == reply.size());
+        }
+    }
+    srv.stop();
+}
+
+void exercise_cancel_during_admission(bool during_submit) {
+    using namespace std::chrono_literals;
+    struct Engine : s16_engine_s {
+        std::promise<void> stepping, resume_step, admitting, resume_admission;
+        void pause_admission() {
+            admitting.set_value();
+            S16_CHECK(resume_admission.get_future().wait_for(10s) == std::future_status::ready);
+        }
+    } eng;
+    auto api = make_mock_api_table();
+    api.engine_step = [](s16_engine_t* e, s16_step_token_t*, uint32_t, uint32_t* n) {
+        auto& engine = *static_cast<Engine*>(e);
+        S16_CHECK(engine.steps_count.fetch_add(1) == 0u);
+        engine.stepping.set_value();
+        S16_CHECK(engine.resume_step.get_future().wait_for(10s) == std::future_status::ready);
+        *n = 0;
+        return S16_OK;
+    };
+    if (during_submit) {
+        api.engine_submit = [](s16_engine_t* e, const int32_t* tokens, uint32_t count, const s16_submit_opts_t* opts) {
+            const auto st = mock_submit(e, tokens, count, opts);
+            if (opts->request_id == 2u) static_cast<Engine*>(e)->pause_admission();
+            return st;
+        };
+    } else {
+        api.set_request_grammar = [](s16_engine_t* e, uint64_t id, const char* schema, uint32_t len) {
+            static_cast<Engine*>(e)->pause_admission();
+            return mock_set_grammar(e, id, schema, len);
+        };
+    }
+    HttpServerConfig cfg{};
+    cfg.port = 0;
+    cfg.api_key = "private-key";
+    cfg.admin_key.clear();
+    HttpServer srv(api, &eng, cfg);
+    S16_CHECK(srv.start());
+    const auto port = srv.bound_port();
+    auto start = [&](std::string_view body) {
+        return open_http_request(port, "POST", kChatPath, body, "application/json", kBearer);
+    };
+    auto state = [&](uint64_t id) -> std::string {
+        for (const auto& row : list_requests(port)) {
+            if (row.get_or_null("id").as_uint64() == id) return row.get_or_null("state").as_string();
+        }
+        return {};
+    };
+    const int running = start(kStreamBody);
+    S16_CHECK(eng.stepping.get_future().wait_for(5s) == std::future_status::ready);
+    wait_for_response(running);
+    S16_CHECK(state(1) == "running");
+    const int binding = start(R"({"response_format":{"type":"json_object"},
+        "messages":[{"role":"user","content":"private prompt"}]})");
+    await_condition([&] { return state(2) == "queued"; });
+    const int pending = start(kStreamBody);
+    await_condition([&] { return state(3) == "queued"; });
+    const int lost = start(kStreamBody);
+    await_condition([&] { return state(4) == "queued"; });
+    ::close(lost);
+    // The driver is still blocked. Only the admission waiter can notice the FIN.
+    await_condition([&] { return state(4) != "queued"; });
+    const int queued = start(kStreamBody);
+    await_condition([&] { return state(5) == "queued"; });
+    S16_CHECK(cancel_request(port, R"({"request_id":5})").status_code == 202);
+    // Allow the 200 ms admission poll plus scheduling overhead. The driver
+    // cannot resume or drain the queue until the waiter has replied.
+    const auto cancelled = read_http_response(queued, 500);
+    S16_CHECK(cancelled.status_code == 503);
+    S16_CHECK(json(cancelled.body).get_or_null("error").get_or_null("code").as_string() == "request_cancelled");
+    S16_CHECK(state(5).empty());
+    const auto stats = json(http_request_raw(port, "GET", "/metrics?format=json", {}, "application/json", kBearer).body);
+    S16_CHECK(stats.get_or_null("queued_generations").as_uint64() == 2u);
+    S16_CHECK(stats.get_or_null("in_flight_parsing_connections").as_uint64() == 2u);
+    eng.resume_step.set_value();
+    S16_CHECK(eng.admitting.get_future().wait_for(5s) == std::future_status::ready);
+    // Request 3 is now in the driver's local batch, outside the shared FIFO.
+    S16_CHECK(state(3) == "queued");
+    for (auto body : {R"({"request_id":"req_3"})", R"({"request_id":3})"}) {
+        const auto reply = cancel_request(port, body);
+        S16_CHECK(reply.status_code == 202 && reply.raw_headers.starts_with("HTTP/1.1 202 Accepted"));
+        const auto result = json(reply.body);
+        S16_CHECK(result.get_or_null("status").as_string() == "cancelling");
+        S16_CHECK(result.get_or_null("request_id").as_string() == "req_3");
+    }
+    S16_CHECK(state(3) == "cancelling");
+    S16_CHECK(cancel_request(port, R"({"all":true})").status_code == 202);
+    eng.resume_admission.set_value();
+    S16_CHECK(read_http_response(running).status_code == 200);
+    S16_CHECK(read_http_response(binding).status_code == 503);
+    S16_CHECK(read_http_response(pending).status_code == 503);
+    await_condition([&] { return list_requests(port).empty(); });
+    S16_CHECK(cancel_request(port, R"({"request_id":3})").status_code == 404);
+    srv.stop();
+    S16_CHECK(eng.submitted_prompts.size() == 2u);
+    S16_CHECK(eng.registered_grammars.size() == (during_submit ? 0u : 1u));
+    S16_CHECK(eng.cancelled_count.load() == 2u && eng.active.empty());
+    S16_CHECK(eng.emitted_total.load() == 0u);
+}
+
+void test_cancel_swapped_queue_and_admission_disconnect() {
+    exercise_cancel_during_admission(true);
+    exercise_cancel_during_admission(false);
+}
+
+s16_status_t idle_mock_step(s16_engine_t*, s16_step_token_t*, uint32_t, uint32_t* n) {
+    *n = 0;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return S16_OK;
+}
+
+void test_stalled_sse_reader() {
+    using namespace std::chrono_literals;
+    s16_engine_s eng;
+    auto api = make_mock_api_table();
+    api.engine_step = &idle_mock_step;
+    HttpServerConfig cfg{};
+    cfg.port = 0;
+    HttpServer srv(api, &eng, cfg);
+    S16_CHECK(srv.start());
+    // The first SSE chunk echoes the model name. Make it larger than both
+    // socket buffers and leave the connection open without reading any bytes.
+    auto body = json(kStreamBody);
+    body.set("model", std::string(8u << 20, 'm'));
+    const int fd = open_http_request(srv.bound_port(), "POST", kChatPath, body.dump_compact());
+    int small = 4096;
+    S16_CHECK(::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small)) == 0);
+    pollfd ready{fd, POLLIN, 0};
+    S16_CHECK(::poll(&ready, 1u, 10000) == 1);
+    const auto deadline = std::chrono::steady_clock::now() + 25s;
+    while (!eng.cancelled_count.load()) {
+        S16_CHECK(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(50ms);
+    }
+    ::close(fd);
+    srv.stop();
+    S16_CHECK(eng.cancelled_count.load() == 1u && eng.active.empty());
+}
+
+void test_absolute_request_read_deadline() {
+    using namespace std::chrono_literals;
+    s16_engine_s eng;
+    HttpServerConfig cfg{};
+    cfg.port = 0;
+    S16_CHECK(cfg.request_read_timeout_ms == 60000u);
+    cfg.request_read_timeout_ms = 300u;
+    HttpServer srv(make_mock_api_table(), &eng, cfg);
+    S16_CHECK(srv.start());
+    for (auto tail : {"Host: local", "Content-Length: 1024\r\n\r\n",
+                      "Transfer-Encoding: chunked\r\n\r\n400\r\n"}) {
+        const int fd = connect_local(srv.bound_port());
+        const auto partial = std::string("POST /v1/messages HTTP/1.1\r\n") + tail;
+        S16_CHECK(::send(fd, partial.data(), partial.size(), 0) == static_cast<ssize_t>(partial.size()));
+        // Make progress well inside every idle timeout. Only the total
+        // deadline can end these partial headers and incomplete bodies.
+        const auto cutoff = std::chrono::steady_clock::now() + 2s;
+        pollfd ready{fd, POLLIN, 0};
+        while (::poll(&ready, 1u, 40) == 0) {
+            S16_CHECK(std::chrono::steady_clock::now() < cutoff);
+            if (::send(fd, "x", 1, 0) != 1) break;
+        }
+        const auto res = read_http_response(fd, 2000);
+        S16_CHECK(res.status_code == 408 && res.raw_headers.find("Connection: close") != std::string::npos);
+    }
+    srv.stop();
+    S16_CHECK(eng.submitted_prompts.empty());
+}
+
+void test_management_under_stream_saturation() {
+    s16_engine_s eng;
+    auto api = make_mock_api_table();
+    api.engine_step = &idle_mock_step;
+    HttpServerConfig cfg{};
+    cfg.http_threads = 64; // The server must reserve additional management capacity.
+    cfg.port = 0;
+    cfg.api_key = "private-key";
+    cfg.admin_key.clear();
+    HttpServer srv(api, &eng, cfg);
+    S16_CHECK(srv.start());
+    const auto port = srv.bound_port();
+    std::vector<int> clients;
+    for (size_t i = 0; i < 64; ++i) {
+        clients.push_back(open_http_request(port, "POST", kStreamPaths[i % 3], kStreamBody, "application/json", kApiKey));
+    }
+    await_condition([&] {
+        const auto requests = list_requests(port);
+        if (requests.size() != clients.size()) return false;
+        for (const auto& row : requests) if (row.get_or_null("state").as_string() != "running") return false;
+        std::set<uint64_t> ids;
+        std::set<std::string> paths;
+        for (const auto& row : requests) {
+            const auto id = row.get_or_null("id").as_uint64();
+            S16_CHECK(id && ids.insert(id).second);
+            S16_CHECK(row.size() == 7u && row.get_or_null("request_id").as_string() == "req_" + std::to_string(id));
+            S16_CHECK(row.get_or_null("stream").as_bool() && row.get_or_null("elapsed_ms").is_int());
+            S16_CHECK(row.get_or_null("prompt_tokens").as_uint64() > 0);
+            paths.insert(row.get_or_null("endpoint").as_string());
+        }
+        S16_CHECK(paths.size() == 3u);
+        for (auto path : kStreamPaths) S16_CHECK(paths.contains(std::string(path)));
+        return true;
+    });
+    for (int fd : clients) wait_for_response(fd);
+    auto start_upload = [&](std::string_view path) {
+        const int fd = connect_local(port);
+        const std::string headers = "POST " + std::string(path) + " HTTP/1.1\r\nHost: localhost\r\n" +
+            "x-api-key: " + cfg.api_key + "\r\nExpect: 100-continue\r\n" +
+            (path == "/v1/messages" ? "Transfer-Encoding: chunked\r\n\r\n" : "Content-Length: 1048576\r\n\r\n");
+        S16_CHECK(::send(fd, headers.data(), headers.size(), 0) == static_cast<ssize_t>(headers.size()));
+        return fd;
+    };
+    // Fill the four remaining generation workers with unfinished uploads.
+    // Four more uploads would starve management if the body were read first.
+    std::vector<int> uploads, excess;
+    for (size_t i = 0; i < 4; ++i) {
+        uploads.push_back(start_upload(kStreamPaths[i % 3]));
+        expect_continue(uploads.back());
+    }
+    for (size_t i = 0; i < 4; ++i) excess.push_back(start_upload(kStreamPaths[i % 3]));
+    S16_CHECK(list_requests(port).size() == clients.size());
+    for (size_t i = 0; i < excess.size(); ++i) {
+        const auto res = read_http_response(excess[i], 5000);
+        S16_CHECK(res.status_code == 503 && res.raw_headers.find("Connection: close") != std::string::npos);
+        const bool anthropic = kStreamPaths[i % 3] == "/v1/messages";
+        const auto error = json(res.body).get_or_null("error");
+        S16_CHECK(error.get_or_null("type").as_string() == (anthropic ? "overloaded_error" : "slots_full"));
+        if (!anthropic) S16_CHECK(error.get_or_null("code").as_string() == "slots_full");
+    }
+    S16_CHECK(http_request_raw(port, "GET", "/health").status_code == 200);
+    S16_CHECK(http_request_raw(port, "GET", "/metrics", {}, "application/json", kBearer).status_code == 200);
+    const auto reply = cancel_request(port, R"({"all":true})");
+    S16_CHECK(reply.status_code == 202);
+    S16_CHECK(json(reply.body).get_or_null("count").as_uint64() == clients.size());
+    for (int fd : uploads) ::close(fd);
+    for (size_t i = 0; i < clients.size(); ++i) {
+        const auto path = kStreamPaths[i % 3];
+        const auto res = read_http_response(clients[i], 5000);
+        S16_CHECK(res.status_code == 200);
+        const auto events = parse_sse_stream(res.body);
+        S16_CHECK(events.size() >= 2u);
+        const auto& last = events.back();
+        const auto frame = json(last.data);
+        if (path == kChatPath) {
+            S16_CHECK(last.event_type.empty());
+            S16_CHECK(frame.get_or_null("error").get_or_null("code").as_string() == "request_cancelled");
+        } else {
+            S16_CHECK(last.event_type == "error" && frame.get_or_null("type").as_string() == "error");
+            if (path == "/v1/messages") {
+                S16_CHECK(frame.get_or_null("error").get_or_null("type").as_string() == "request_cancelled");
+            } else {
+                S16_CHECK(frame.get_or_null("code").as_string() == "request_cancelled");
+                S16_CHECK(frame.get_or_null("sequence_number").as_uint64() == events.size() - 1u);
+            }
+        }
+    }
+    await_condition([&] { return list_requests(port).empty(); });
+    srv.stop();
+    S16_CHECK(eng.cancelled_count.load() == clients.size() && eng.active.empty());
+}
+
+void test_active_nonstream_cancellation() {
+    s16_engine_s eng;
+    auto api = make_mock_api_table();
+    api.engine_step = &idle_mock_step;
+    HttpServerConfig cfg{};
+    cfg.port = 0;
+    cfg.api_key = "private-key";
+    cfg.admin_key.clear();
+    HttpServer srv(api, &eng, cfg);
+    S16_CHECK(srv.start());
+    const auto port = srv.bound_port();
+    auto body = json(kStreamBody);
+    body.set("stream", false);
+    for (auto path : kStreamPaths) {
+        const int fd = open_http_request(port, "POST", path, body.dump_compact(), "application/json", kBearer);
+        await_condition([&] {
+            const auto rows = list_requests(port);
+            return rows.size() == 1 && rows.front().get_or_null("state").as_string() == "running";
+        });
+        S16_CHECK(cancel_request(port, R"({"all":true})").status_code == 202);
+        const auto res = read_http_response(fd, 5000);
+        S16_CHECK(res.status_code == 503);
+        const auto error = json(res.body).get_or_null("error");
+        S16_CHECK(error.get_or_null("type").as_string() == "request_cancelled");
+        if (path != "/v1/messages") S16_CHECK(error.get_or_null("code").as_string() == "request_cancelled");
+        await_condition([&] { return list_requests(port).empty(); });
+    }
+    srv.stop();
+    S16_CHECK(eng.cancelled_count.load() == std::size(kStreamPaths) && eng.active.empty());
+}
+
+void test_management_cancel_faults() {
+    struct Engine : s16_engine_s {
+        s16_status_t result = S16_OK;
+        std::atomic<unsigned> attempts{0};
+    };
+    for (const auto st : {S16_ERR_NOT_FOUND, S16_ERR_RDMA_FAULT, S16_ERR_INTERNAL}) {
+        Engine eng;
+        eng.result = st;
+        eng.enqueue_xtml_reply("", "private output");
+        const auto before_eos = eng.scripted_queue.front().size() - 1u;
+        auto api = make_mock_api_table();
+        api.engine_step = [](s16_engine_t* e, s16_step_token_t* tokens, uint32_t cap, uint32_t* n) {
+            // Leave the last token pending so management sees a stream with generated text.
+            S16_CHECK(e->active.size() == 1u && cap > 0u);
+            if (e->active.front().planned.size() == 1u) return idle_mock_step(e, tokens, cap, n);
+            return mock_step(e, tokens, 1u, n);
+        };
+        api.engine_cancel = [](s16_engine_t* e, uint64_t id) {
+            auto& engine = *static_cast<Engine*>(e);
+            if (engine.result == S16_ERR_NOT_FOUND) (void)mock_cancel(e, id); // Finished concurrently.
+            engine.attempts.fetch_add(1);
+            return engine.result;
+        };
+        HttpServerConfig cfg{};
+        cfg.port = 0;
+        cfg.api_key = "private-key";
+        cfg.admin_key.clear();
+        HttpServer srv(api, &eng, cfg);
+        S16_CHECK(srv.start());
+        const auto port = srv.bound_port();
+        const int fd = open_http_request(port, "POST", kChatPath, kStreamBody, "application/json", kBearer);
+        await_condition([&] {
+            if (eng.emitted_total.load() != before_eos) return false;
+            const auto rows = list_requests(port);
+            return rows.size() == 1 && rows.front().get_or_null("state").as_string() == "running";
+        });
+        wait_for_response(fd);
+        S16_CHECK(cancel_request(port, R"({"request_id":1})").status_code == 202);
+        S16_CHECK(read_http_response(fd).status_code == 200);
+        await_condition([&] { return eng.attempts.load() != 0; });
+        const bool stale = st == S16_ERR_NOT_FOUND;
+        await_condition([&] {
+            const auto res = http_request_raw(port, "GET", "/health");
+            if (res.status_code != (stale ? 200 : 503)) return false;
+            return json(res.body).get_or_null("engine_fault_code").as_uint64(UINT64_MAX) == (stale ? S16_OK : st);
+        });
+        srv.stop();
+        S16_CHECK(eng.attempts.load() == 1u && eng.active.empty() == stale);
+    }
+}
+
 void test_health_latches_fatal_step_and_queue() {
     for (const bool poison : {false, true}) {
         struct Engine : s16_engine_s {
@@ -1413,12 +2125,7 @@ void test_agent_tool_policy_streams_and_history() {
     const std::string headers = "POST /v1/tokenize HTTP/1.1\r\nHost: localhost\r\n"
                                 "Expect: 100-continue\r\nContent-Length: 2\r\nConnection: close\r\n\r\n";
     S16_CHECK(::send(uploading, headers.data(), headers.size(), 0) == static_cast<ssize_t>(headers.size()));
-    constexpr std::string_view ready = "HTTP/1.1 100 Continue\r\n\r\n";
-    char interim[ready.size()];
-    pollfd wait{uploading, POLLIN, 0};
-    S16_CHECK(::poll(&wait, 1, 5000) == 1);
-    S16_CHECK(::recv(uploading, interim, sizeof(interim), MSG_WAITALL) == static_cast<ssize_t>(sizeof(interim)));
-    S16_CHECK(std::string_view(interim, sizeof(interim)) == ready);
+    expect_continue(uploading);
     auto pending = [&]() {
         const auto stats = json(http_request_raw(port, "GET", "/metrics?format=json").body);
         return stats.get_or_null("pending_requests").as_int64(-1);
@@ -1435,8 +2142,9 @@ void test_agent_tool_policy_streams_and_history() {
  * ============================================================================ */
 
 std::string find_cpu_engine_shlib() {
-    if (const char* env_p = std::getenv("S16_E2E_CPU_LIB"); env_p && env_p[0] != '\0') {
-        if (::access(env_p, R_OK) == 0) return std::string(env_p);
+    if (const char* env_p = std::getenv("S16_E2E_CPU_LIB")) {
+        S16_CHECK(env_p[0] != '\0');
+        return env_p;
     }
 #if defined(__APPLE__)
     static constexpr const char* kPaths[] = {
@@ -1464,7 +2172,10 @@ void test_live_dlopen_16rank_cluster_http_sse_e2e() {
 
     EngineLibraryLoader loader;
     std::string err;
-    S16_CHECK(loader.load(shlib_path, &err));
+    if (!loader.load(shlib_path, &err)) {
+        std::fprintf(stderr, "[FAIL] %s\n", err.c_str());
+        std::exit(1);
+    }
 
     /* Boot a REAL 16-rank simulated Kimi K3.1 Pro (`micro_16rank`) cluster over SimulatedK2K8Fabric! */
     s16_init_cfg_t init_cfg{};
@@ -1741,9 +2452,19 @@ int main() {
     S16_RUN_TEST(test_openai_responses_and_anthropic_messages_e2e);
     S16_RUN_TEST(test_idle_prefill_redrain);
     S16_RUN_TEST(test_health_latches_fatal_step_and_queue);
+    S16_RUN_TEST(test_http_capacity_errors_and_management_auth);
+    S16_RUN_TEST(test_sse_idle_heartbeats);
+    S16_RUN_TEST(test_sse_buffered_heartbeats);
+    S16_RUN_TEST(test_cancel_swapped_queue_and_admission_disconnect);
+    S16_RUN_TEST(test_absolute_request_read_deadline);
+    S16_RUN_TEST(test_management_under_stream_saturation);
+    S16_RUN_TEST(test_active_nonstream_cancellation);
+    S16_RUN_TEST(test_stalled_sse_reader);
+    S16_RUN_TEST(test_management_cancel_faults);
     S16_RUN_TEST(test_prefill_debounce_deadlines);
     S16_RUN_TEST(test_prefill_wait_and_parser_accounting);
     S16_RUN_TEST(test_agent_tool_policy_streams_and_history);
+    S16_RUN_TEST(test_system_message_policy);
     S16_RUN_TEST(test_live_dlopen_16rank_cluster_http_sse_e2e);
     std::printf("=== ALL %d LIVE HTTP/SSE E2E TESTS PASSED ===\n", g_tests_run);
     return 0;

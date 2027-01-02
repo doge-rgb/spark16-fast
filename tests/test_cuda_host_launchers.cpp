@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -6,6 +8,7 @@
 #include <dlfcn.h>
 #include <limits>
 #include <numeric>
+#include <string>
 #include <vector>
 
 #include "s16_cpu_ref.hpp"
@@ -16,6 +19,7 @@
 #include "s16_topo.hpp"
 #include "s16_decode_limits.hpp"
 #include "s16_boundary_profile.hpp"
+#include "dsa_radix_cases.hpp"
 
 namespace {
 
@@ -216,6 +220,54 @@ void test_m16n8k32_mxfp8_mxfp4_and_scale_swizzles() {
 #endif
 }
 
+void test_wide_w13() {
+    using namespace s16;
+    using namespace s16::kernels;
+    static_assert(kMoeWideW13SmemBytes <= 34u * 1024u);
+    static_assert(kMoeWideW13SmemBytes + 1024u <= 34u * 1024u);
+    uint64_t rng = 0x1316a0u;
+    constexpr uint32_t M = 3u, K = 3584u, blocks = K / 32u;
+    std::vector<fp8_e4m3_t> input(M * K);
+    std::vector<ue8m0_t> scales(M * blocks);
+    for (auto& v : input) v = fp8_e4m3_t::from_float_sat(rand_uniform(rng));
+    for (auto& s : scales) s.bits = 122u + splitmix32(rng) % 6u;
+    for (uint32_t N : {192u, 384u}) {
+        std::vector<mxfp4_e2m1x2_t> weights(N * K);
+        std::vector<ue8m0_t> row_scales(2u * N * blocks), sf(SfAtom32x4::swizzled_size_bytes(2u * N, blocks));
+        for (auto& v : weights) v.bits = uint8_t(splitmix32(rng));
+        for (auto& s : row_scales) s.bits = 116u + splitmix32(rng) % 8u;
+        SfAtom32x4::swizzle_scales(row_scales.data(), 2u * N, blocks, sf.data());
+        std::vector<fp8_e4m3_t> expected(M * N);
+        std::vector<ue8m0_t> expected_scales(M * N / 32u);
+        for (uint32_t m = 0; m < M; ++m) {
+            const auto dot = [&](uint32_t n) {
+                float sum[2]{};
+                for (uint32_t b = 0; b < blocks; ++b) {
+                    const uint32_t ia = m * blocks + b, ib = n * blocks + b;
+                    sum[(b / 4u) % 2u] += dot_mxfp8_mxfp4_block32(
+                        input.data() + ia * 32u, scales[ia], weights.data() + ib * 16u, row_scales[ib]);
+                }
+                return sum[0] + sum[1];
+            };
+            for (uint32_t n = 0; n < N; n += 32u) {
+                float block[32];
+                for (uint32_t i = 0; i < 32u; ++i)
+                    block[i] = sm121::situ_f32(dot(n + i), dot(n + i + N));
+                const uint32_t dest = m * N + n;
+                quantize_mxfp8_block32(block, expected.data() + dest, expected_scales[dest / 32u]);
+            }
+        }
+        for (bool prefetch : {false, true}) for (uint32_t tile : {32u, 64u}) {
+            std::vector<fp8_e4m3_t> result(M * N, fp8_e4m3_t::from_bits(0xff));
+            std::vector<ue8m0_t> sc(M * N / 32u, ue8m0_t::from_bits(0xff));
+            emulate_moe_wide_w13(input.data(), scales.data(), weights.data(), sf.data(),
+                                 result.data(), sc.data(), M, K, N, prefetch, tile);
+            S16_CHECK(result == expected && sc == expected_scales,
+                      "W13 lookahead and dual N32 panels preserve split order, FP8 bytes and scales");
+        }
+    }
+}
+
 void test_moe_rounding() {
     // In the production fixture, changing FP32 accumulation rounding with
     // identical FP8 inputs crosses these BF16 midpoints. Values below are
@@ -365,6 +417,16 @@ void test_kda_delta_log_tree_and_chunk_wy() {
         raw_qkv.data(), parent_idx,
         ssm_test.data(), conv_test.data(), out_verify.data(),
         accepted_path, 4u, W, H_loc, D);
+    auto masked_state = ssm_init;
+    std::vector<s16::bf16_t> masked_conv(conv_test.size(), s16::bf16_t::from_bits(0u));
+    std::vector<float> masked_out(out_verify.size());
+    s16::kernels::emulate_kda_delta_log_tree_verify_and_commit(
+        q_hat.data(), k_hat.data(), v_conv.data(), g_log.data(), beta.data(),
+        raw_qkv.data(), parent_idx, masked_state.data(), masked_conv.data(), masked_out.data(),
+        accepted_path, 4u, W, H_loc, D, true);
+    S16_CHECK(!std::memcmp(out_verify.data(), masked_out.data(), out_verify.size() * sizeof(float)) &&
+              !std::memcmp(ssm_test.data(), masked_state.data(), ssm_test.size() * sizeof(float)) &&
+              conv_test == masked_conv, "KDA ancestor masks preserve every bit of verification and commit");
 
     /* Independently materialize all W=9 branch states [W, H_loc, D, D] to verify 0-ULP parity! */
     std::vector<float> full_branch_states(static_cast<size_t>(W) * H_loc * D * D);
@@ -1110,6 +1172,27 @@ void test_decode_invariants() {
     static_assert(router_shard(16, 895, true, true) == RouterShard::None);
     static_assert(kda_verify_steps(0u) == 1u && kda_verify_steps(33u) == 32u);
     static_assert(sizeof(KdaStep) * kda_verify_steps(4u) == 6304u);
+    {
+        uint64_t rng = 0xc0da117u;
+        std::vector<KdaStep> steps(S16_DSPARK_MAX_TREE_NODES);
+        int32_t parents[S16_DSPARK_MAX_TREE_NODES];
+        for (uint32_t n = 1; n <= steps.size(); ++n) {
+            for (uint32_t trial = 0u; trial < 64u; ++trial) {
+                // Deep chain, wide fork, then independently randomized branching.
+                for (uint32_t u = 0u; u < n; ++u)
+                    steps[u].parent = parents[u] = !u ? -1 : trial == 0u ? int32_t(u - 1u) :
+                        trial == 1u ? 0 : int32_t(splitmix32(rng) % u);
+                kda_prepare_ancestor_masks(steps.data(), n);
+                for (uint32_t u = 0u; u < n; ++u) {
+                    uint32_t path = 0u;
+                    for (int32_t p = parents[u]; p >= 0; p = parents[p]) path |= 1u << p;
+                    S16_CHECK(uint32_t(steps[u].parent) == path, "staged KDA ancestor set matches parent walk");
+                    S16_CHECK(kda_mask_continues(path, u) == (parents[u] == int32_t(u) - 1),
+                              "KDA mask selects the same state reuse at every fork");
+                }
+            }
+        }
+    }
     static_assert(kMaxCachedWholeGraphs > 88u);
     // Keep the difference before division, even near the bottom of FP32.
     WireTreeCmd tiny{};
@@ -1429,10 +1512,21 @@ void test_dual_prefill_16rank() {
     using namespace s16;
     constexpr auto hybrid = PrefillMode::Hybrid;
     static_assert(sp16_min_rows(nullptr) == 64u && sp16_min_rows("96") == 96u);
-    static_assert(sp16_min_rows("96x") == 64u && sp16_min_rows("257") == 64u);
-    static_assert(prefill_mode(nullptr) == hybrid && prefill_mode("1") == hybrid);
-    static_assert(prefill_mode("0") == PrefillMode::Unsplit && prefill_mode("2") == PrefillMode::Dual);
-    static_assert(prefill_mode("20") == hybrid && prefill_mode("") == hybrid);
+    static_assert(sp16_min_rows("96x") == 64u && sp16_min_rows("513") == 64u);
+    static_assert(sp16_min_rows("257") == 257u && sp16_min_rows("512") == 512u);
+    static_assert(unsharded_rows(64, 128, 64) == 256u && unsharded_rows(512, 128, 64) == 511u);
+    for (uint32_t rows = 1; rows <= 512; ++rows)
+        S16_CHECK(sp16_min_rows(std::to_string(rows).c_str()) == rows, "every supported SP threshold parses");
+    const auto parse = [](const char* setting) {
+        return RuntimeModes::parse([&](const char* name) {
+            return std::strcmp(name, "S16_PREFILL_DUAL_MB") == 0 ? setting : nullptr;
+        });
+    };
+    S16_CHECK(parse(nullptr).prefill_dual_mb == hybrid && parse("1").prefill_dual_mb == hybrid,
+              "hybrid is the default prefill mode");
+    S16_CHECK(parse("0").prefill_dual_mb == PrefillMode::Unsplit && parse("2").prefill_dual_mb == PrefillMode::Dual,
+              "explicit prefill modes match the dispatch policy");
+    S16_CHECK(!parse("20").valid && !parse("").valid, "invalid prefill modes fail the startup vote");
     static_assert(!prefill_split_rows(1023, hybrid, true, false, false, 1));
     static_assert(!prefill_split_rows(1024, hybrid, true, false, true, 1));
     static_assert(!prefill_split_rows(1024, hybrid, true, true, false, 1));
@@ -1456,7 +1550,9 @@ void test_dual_prefill_16rank() {
         }
         // Each TP rank carries its own recurrent state between launches.
         auto run = [&](const char* setting) {
-            const auto mode = prefill_mode(setting);
+            const auto modes = parse(setting);
+            S16_CHECK(modes.valid, "valid prefill mode");
+            const auto mode = modes.prefill_dual_mb;
             const uint32_t a = prefill_split_rows(m, mode, true, false, false, 1u);
             S16_CHECK(a == (mode == PrefillMode::Unsplit ? 0u : cut), "attention partition matches mode");
             std::vector<float> state(world * dim * dim, 0.125f), output(world * m * dim);
@@ -1513,11 +1609,305 @@ void test_dual_prefill_16rank() {
     }
 }
 
+void test_gpu_runtime_modes() {
+    using namespace s16;
+    constexpr RuntimeModes defaults{};
+    static_assert(defaults.dsa_ways == 0 && defaults.dsa_q8 == 1 && defaults.dsa_radix11 == 1);
+    static_assert(defaults.moe_w13_prefetch == 1 && defaults.kda_ancestor_masks == 1);
+    static_assert(defaults.moe_w13_tile == 32 && defaults.rs16_registered_shard_elems == 163840 &&
+                  defaults.rs16_switch_wave == 0 && defaults.reg_routed_gather == 0);
+    const auto parse = [](const char* key, const char* value) {
+        return RuntimeModes::parse([&](const char* name) {
+            return std::strcmp(name, key) == 0 ? value : nullptr;
+        });
+    };
+    S16_CHECK(parse("S16_DSA_WAYS", nullptr) == defaults && parse("S16_DSA_WAYS", "auto") == defaults,
+              "unset and explicit auto have the same runtime vote");
+    S16_CHECK(parse("S16_DSA_WAYS", "8").dsa_ways == 8 && parse("S16_DSA_WAYS", "16").dsa_ways == 16,
+              "explicit scorer widths survive parsing");
+    S16_CHECK(!parse("S16_DSA_WAYS", "0").valid, "auto requires its named setting");
+    S16_CHECK(!parse("S16_DSA_SCORER", "legacy").dsa_q8 && !parse("S16_DSA_TOPK_MODE", "legacy").dsa_radix11,
+              "legacy scoring and top-k remain available");
+    S16_CHECK(!parse("S16_MOE_W13_PREFETCH", "0").moe_w13_prefetch &&
+              !parse("S16_KDA_ANCESTOR_MASKS", "0").kda_ancestor_masks,
+              "explicit zero disables prefetch and ancestor masks");
+}
+
+void test_dsa_radix11() {
+    using namespace s16;
+    using namespace s16::kernels;
+    static_assert(dsa_radix11_stripes(1048576u) == 64u);
+    static_assert(dsa_radix11_scratch_bytes(8u, 1048576u) ==
+                  8u * (4u + 64u * 2048u) * sizeof(uint32_t));
+    static_assert(dsa_radix11_row_words(16384u) >= 4u + 16u + 4096u);
+    static_assert(dsa_radix11_row_words(32768u) >= 4u + 32u + 4096u);
+    for (const uint32_t stride : {4096u, 65537u, 1048576u}) {
+        for (const bool paged : {false, true}) {
+            const test::DsaRadixCases data(stride, paged);
+            const DsaPagedBatch batch = paged ?
+                DsaPagedBatch{data.rows.data(), data.lengths.data(), nullptr, data.page_count, data.offset}
+                : DsaPagedBatch{};
+            std::vector<int32_t> got(data.expected.size(), data.untouched);
+            constexpr uint32_t guard = 0xabcdef98u;
+            const size_t words = dsa_radix11_scratch_bytes(data.size(), stride) / sizeof(uint32_t);
+            std::vector<uint32_t> scratch(words + 2u, guard);
+            emulate_dsa_topk2048_radix11(data.scores.data(), paged ? nullptr : data.query_pos.data(),
+                got.data(), data.size(), stride, paged ? data.pages.data() : nullptr, batch, scratch.data() + 1u);
+            S16_CHECK(got == data.expected,
+                      "radix11 matches full-bit order, chronological ties and physical page remapping");
+            S16_CHECK(scratch.front() == guard && scratch.back() == guard,
+                      "radix11 stripe and compact storage fit the exact scratch bound");
+            S16_CHECK(data.check_pivots(scratch.data() + 1u),
+                      "exact buckets finish early, bounded buckets compact, larger ties use all 32 bits");
+        }
+    }
+}
+
+void test_dsa_q8() {
+    using namespace s16;
+    using namespace s16::kernels;
+    static_assert(sizeof(DsaQ8ScorerSmem) <= 35u * 1024u);
+    // Across each m16n8 write, each lane must have its own bank.
+    for (uint32_t n : {0u, 8u}) for (uint32_t i : {0u, 1u}) {
+        uint32_t banks = 0;
+        for (uint32_t lane = 0; lane < 32u; ++lane) {
+            const uint32_t h = lane / 4u, c = n + 2u * (lane % 4u) + i;
+            banks |= 1u << ((h * 16u + (c ^ dsa_q8_swizzle(h))) & 31u);
+        }
+        S16_CHECK(banks == UINT32_MAX, "Q8 contribution stores have disjoint banks");
+    }
+    uint64_t rng = 0x81632a0u;
+    constexpr uint32_t stride = 2057u, pages = 33u, first = 2u;
+    const uint32_t lengths[] = {1, 1, 0, 65, 16, 15, 513, 0, 1025, 63, 2057, 0, 128};
+    constexpr uint32_t rows = std::size(lengths) - first;
+    WireRowMeta meta[first + rows]{};
+    int32_t positions[rows];
+    for (uint32_t q = 0; q < rows; ++q) {
+        meta[q + first] = {int32_t(q % 2u), int32_t(lengths[q + first]) - 1, 0, -1};
+        positions[q] = int32_t(lengths[q + first]) - 2;
+    }
+    uint32_t table[2u * pages];
+    for (uint32_t i = 0; i < pages; ++i) {
+        table[i] = 2u * (pages - i - 1u);
+        table[pages + i] = 2u * i + 1u;
+    }
+    std::vector<DsaIndexKTokenEntry> pool(2u * pages * 64u);
+    for (auto& key : pool) {
+        for (auto& v : key.k_idx) v = fp8_e4m3_t::from_float_sat(rand_uniform(rng));
+        key.k_idx_scale = rand_uniform(rng, 0.1f, 1.2f);
+    }
+    std::vector<bf16_t> queries(rows * 4096u), weights(rows * 32u);
+    for (auto& v : queries) v = bf16_t::from_float(rand_uniform(rng));
+    for (auto& v : weights) v = bf16_t::from_float(rand_uniform(rng));
+    std::fill_n(queries.data() + 4096u, 128u, bf16_t::from_float(0.f));
+    const auto score = [&](DsaPagedBatch batch) {
+        std::vector<float> output(rows * stride, -9999.f);
+        emulate_dsa_scores(queries.data(), weights.data(), pool.data(), table, positions,
+                           batch, output.data(), rows, stride);
+        return output;
+    };
+    DsaPagedBatch batch{meta, lengths, nullptr, pages, first};
+    S16_CHECK(!dsa_q8_eligible(batch), "zero strip length selects the legacy scorer");
+    const auto expected = score(batch);
+    for (uint32_t q = 0; q < rows; ++q) {
+        const uint32_t visible = lengths[q + first];
+        const float* out = expected.data() + q * stride;
+        if (visible) S16_CHECK(out[visible - 1] == -INFINITY && std::isfinite(out[0]), "causal mask");
+        S16_CHECK(std::all_of(out + visible, out + stride, [](float v) { return v == -9999.f; }),
+                  "short and trailing rows retain their existing scores");
+    }
+    for (uint32_t k : {8u, 16u, 32u}) {
+        batch.q8_pages = k;
+        S16_CHECK(dsa_q8_eligible(batch), "supported Q8 strip length");
+        const auto output = score(batch);
+        S16_CHECK(std::memcmp(output.data(), expected.data(), output.size() * sizeof(float)) == 0,
+                  "Q8 warp fragments match scalar K32 scores across sparse mixed slots and strip tails");
+    }
+    batch.q8_pages = 15u;
+    S16_CHECK(!dsa_q8_eligible(batch), "invalid strip length retains legacy scorer");
+    batch.q8_pages = 16u;
+    const uint32_t bases[] = {0, 0};
+    batch.slot_seq_lens = bases;
+    S16_CHECK(!dsa_q8_eligible(batch), "tree suffix always retains legacy scorer");
+}
+
+void test_long_prefill_workspace() {
+    using namespace s16;
+    // Short suffixes have no MoE tail. Scores and optional radix bins must
+    // fit together in the slab reserved before the startup vote.
+    for (uint32_t width : {2049u, 4096u, 16384u, 16385u, 49152u, 65536u, 131072u,
+                           262144u, 524288u, S16_K31_MAX_POSITION_EMBEDDINGS, kDsaScratchFloats}) {
+        for (size_t radix_words : {size_t(0), kernels::dsa_radix11_row_words(width)}) {
+            for (uint32_t requested : {0u, 8u, 16u, 32u}) {
+                for (uint32_t rows : {1u, 7u, 32u, 255u, 256u, 4800u}) {
+                    const auto plan = dsa_scratch_plan(rows, width, 0u, radix_words * sizeof(uint32_t), requested);
+                    S16_CHECK(!plan.reclaimed && plan.rows && plan.rows <= rows, "valid fallback tile");
+                    S16_CHECK(plan.radix == (radix_words && width + radix_words <= kDsaScratchFloats),
+                              "use radix only when a complete row fits");
+                    const size_t words = width + (plan.radix ? radix_words : 0u);
+                    S16_CHECK(plan.rows * words <= kDsaScratchFloats, "fallback never grows the startup slab");
+                }
+            }
+        }
+    }
+    constexpr uint32_t stride = S16_K31_MAX_POSITION_EMBEDDINGS;
+    constexpr size_t score = size_t(stride) * sizeof(float);
+    constexpr size_t hist = kernels::dsa_radix11_scratch_bytes(1u, stride);
+    static_assert(kDsaScratchFloats / stride == 4u);
+    for (auto extra : {size_t(0), hist}) {
+        const auto per = score + extra;
+        for (auto requested : {0u, 8u, 16u, 32u}) {
+            for (auto n : {8u, 16u, 32u}) {
+                for (auto budget : {n * per - 1u, n * per}) {
+                    const auto plan = dsa_scratch_plan(4800, stride, budget, extra, requested);
+                    S16_CHECK(plan.radix == bool(extra), "radix and score buffers included together");
+                    S16_CHECK(plan.reclaimed == (budget >= 8u * per), "reclaim only complete tiles");
+                    const auto cap = plan.reclaimed ? budget : kDsaScratchFloats * sizeof(float);
+                    S16_CHECK(plan.rows && plan.rows * per <= cap, "tile does not exceed phase span");
+                    if (plan.reclaimed)
+                        S16_CHECK(plan.rows == std::min(requested ? requested : 32u, budget == n * per ? n : n / 2u),
+                                  "largest eligible tile within requested limit");
+                }
+            }
+        }
+    }
+    constexpr size_t q = 6u * 576u * sizeof(bf16_t), o = 6u * 512u * sizeof(bf16_t);
+    for (uint32_t rows : {2368u, 2432u, 3395u, 4800u}) {
+        for (size_t limit : {1u, 47u, 127u, 2368u, rows - 1u, rows, rows * 2u}) {
+            const size_t half = 8u * q * limit;
+            const uint32_t tile = owner_mla_tile_rows(rows, half, q, o);
+            S16_CHECK(tile && tile <= limit && tile <= rows, "owner tile uses smaller wire half");
+            S16_CHECK((tile == rows) == (limit >= rows), "unnecessary tiling avoided");
+            size_t total = 0u;
+            for (uint32_t first = 0; first < rows; first += tile) {
+                const auto count = std::min(tile, rows - first);
+                S16_CHECK(count * 8u * q <= half && count * 8u * o <= half, "gather and scatter fit");
+                total += count;
+            }
+            S16_CHECK(total == rows, "tile tail included exactly once");
+        }
+        const size_t padded = (rows + 15u) & ~15u;
+        const uint32_t cut = prefill_split_rows(rows, PrefillMode::Hybrid, true, false, false, 1);
+        const size_t a = routed_gather_offset(rows, 0, 7488, 3696);
+        const size_t b = routed_gather_offset(rows, cut, 7488, 3696);
+        S16_CHECK(a == 7488u * padded && b == a + cut * 3696u, "hidden and down regions disjoint");
+        const auto layout = DirectSlabLayout::compute(16, 65536, padded * 14336u);
+        S16_CHECK(layout.can_gather_sp((rows - cut) * 231u, b), "both gathered tiles fit");
+        S16_CHECK(!DirectSlabLayout::compute(16, 65536, padded * 8192u).can_gather_sp(rows * 231u, a),
+                  "undersized second plane must use staging");
+    }
+    static_assert(owner_mla_tile_rows(4800, 8u * q - 1u, q, o) == 0u);
+}
+
+void test_mla_broadcast_policy() {
+    using namespace s16;
+    constexpr uint32_t capacity = UINT16_MAX;
+    for (uint32_t rows : {1u, 32u, 47u, 48u, 255u, 256u, 2368u, 4800u}) {
+        for (uint32_t visible : {capacity - 1u, capacity, capacity + 1u}) {
+            const auto requested = [=](MlaLongMode mode) {
+                return mla_broadcast_requested(mode, rows >= 256u, rows >= S16_GB10_NUM_SMS,
+                                               visible <= capacity);
+            };
+            S16_CHECK(requested(MlaLongMode::Auto) == (rows >= 256u && visible <= 65535u),
+                      "auto broadcasts only large single-packet prefills");
+            S16_CHECK(!requested(MlaLongMode::Owner), "forced owner always skips broadcast");
+            S16_CHECK(requested(MlaLongMode::Broadcast) == (rows >= 48u),
+                      "forced broadcast allows tiled dictionaries for unsplit prefills");
+        }
+    }
+}
+
+void test_owner_mla_wire_tiling() {
+    using namespace s16;
+    constexpr uint32_t ways = S16ClusterTopology::kOwnerCacheWays, rows = 83u, heads = 6u;
+    constexpr size_t latent = S16_K31_KV_LORA_RANK, width = latent + S16_K31_QK_ROPE_HEAD_DIM;
+    constexpr size_t q = heads * width, o = heads * latent;
+    constexpr size_t half = ways * 17u * q * sizeof(bf16_t);
+    constexpr uint32_t tile = owner_mla_tile_rows(rows, half, q * sizeof(bf16_t), o * sizeof(bf16_t));
+    static_assert(tile == 17u && tile < rows && rows % tile != 0u);
+
+    // Each row selects a unit latent key and its negative. The two-key
+    // softmax gives tanh(score) in the selected channel, zero elsewhere.
+    uint64_t rng = 0x83a1u;
+    std::vector<bf16_t> queries(ways * rows * q);
+    for (auto& x : queries) x = bf16_t::from_float(rand_uniform(rng));
+    const auto attend = [](const bf16_t* query, bf16_t* context, uint32_t row) {
+        const size_t channel = (37u * row) % latent;
+        std::fill_n(context, o, bf16_t::from_bits(0));
+        for (uint32_t h = 0; h < heads; ++h) {
+            const float score = query[h * width + channel].to_float() / std::sqrt(192.0f);
+            context[h * latent + channel] = bf16_t::from_float(std::tanh(score));
+        }
+    };
+    std::vector<bf16_t> expected(ways * rows * o), actual(expected.size(), bf16_t::from_bits(0xffffu));
+    for (uint32_t i = 0; i < ways * rows; ++i)
+        attend(queries.data() + i * q, expected.data() + i * o, i % rows);
+
+    std::vector<bf16_t> gathered(half / sizeof(bf16_t)), scattered(gathered.size());
+    std::array<uint32_t, rows> visits{};
+    uint32_t tiles = 0u;
+    for (uint32_t first = 0; first < rows; first += tile) {
+        const uint32_t count = std::min(tile, rows - first);
+        ++tiles;
+        for (uint32_t w = 0; w < ways; ++w)
+            std::copy_n(queries.data() + (w * rows + first) * q, count * q, gathered.data() + w * count * q);
+        for (uint32_t r = 0; r < count; ++r) {
+            ++visits[first + r];
+            for (uint32_t w = 0; w < ways; ++w) {
+                const size_t i = w * count + r;
+                attend(gathered.data() + i * q, scattered.data() + i * o, first + r);
+            }
+        }
+        for (uint32_t w = 0; w < ways; ++w)
+            std::copy_n(scattered.data() + w * count * o, count * o, actual.data() + (w * rows + first) * o);
+    }
+    S16_CHECK(tiles == 5u && std::all_of(visits.begin(), visits.end(), [](uint32_t n) { return n == 1u; }),
+              "owner tiles cover every query row once, including the short tail");
+    S16_CHECK(actual == expected, "constrained owner wire preserves untiled BF16 contexts on every way");
+}
+
 void test_dsa_scorer_routing() {
     using namespace s16;
     constexpr auto topo = S16ClusterTopology::default_spark16();
     constexpr uint64_t positions = dsa_query_positions(topo);
     const auto source = [](uint64_t map, uint32_t slice) { return (map >> (4u * slice)) & 15u; };
+    static_assert(S16ClusterTopology::kOwnerCacheWays == 8u);
+    for (const uint32_t n : {16u, 17u, 31u, 33u, 255u, 2368u, 2432u, 4800u}) {
+        const auto chunk = (n + 15u) / 16u;
+        const auto cap = size_t(chunk) * 8192u * 16u;
+        for (bool replica : {false, true}) {
+            std::vector<int32_t> rx(16u * chunk, -1);
+            for (uint32_t rank = 0; rank < 16u; ++rank) {
+                const uint32_t pos = topo.entry(rank).island_pos;
+                auto plan = [&](bool prefill, size_t half, uint32_t width, uint32_t stride = 1048576u) {
+                    return dsa_shard(width, 16u, rank, pos, n, stride, prefill, true,
+                                     replica, pos == 0u, half, 512u, 8192u);
+                };
+                for (const auto stride : {32768u, 49152u, 49153u, 1048576u}) {
+                    const auto ways = replica || stride > 49152u ? 16u : 8u;
+                    S16_CHECK(plan(true, 2u * cap, 0, stride).ways == ways, "adaptive DSA scorer width");
+                    for (const auto width : {8u, 16u})
+                        S16_CHECK(plan(true, 2u * cap, width, stride).ways == width, "forced DSA scorer width");
+                }
+                const auto sh = plan(true, cap, 16);
+                S16_CHECK(sh.ways == 16 && sh.routed && sh.chunk == chunk, "all ranks share slice size");
+                S16_CHECK(sh.begin == std::min(rank * chunk, n) && sh.end == std::min(sh.begin + chunk, n),
+                          "logical rank partition includes zero-row scorers");
+                const auto base = source(kDsaLogicalRanks, rank) * chunk;
+                for (auto i = sh.begin; i < sh.end; ++i)
+                    rx[base + i - sh.begin] = int32_t(2368u + i);
+                S16_CHECK(plan(true, cap - 1u, 16).ways != 16u, "reject short RX by one byte");
+                S16_CHECK(plan(true, cap, 8).ways != 16u, "forced island routing never expands");
+                S16_CHECK(plan(false, 2u * cap, 16).ways == 8u && plan(false, 2u * cap, 0).ways == 8u,
+                          "decode stays on island");
+            }
+            for (uint32_t i = 0; i < rx.size(); ++i)
+                S16_CHECK(rx[i] == (i < n ? int32_t(2368u + i) : -1), "single offset and padded index prefix");
+        }
+    }
+    static_assert(dsa_shard(16, 16, 0, 0, 15, 1048576, true, true, false, true, SIZE_MAX, 512, 8192).ways == 8);
+    static_assert(dsa_shard(16, 16, 0, 0, 16, 4096, true, true, false, true, SIZE_MAX, 512, 8192).ways == 1);
+    static_assert(dsa_shard(16, 1, 0, 0, 16, 1048576, true, false, false, true, SIZE_MAX, 512, 8192).ways == 1);
     for (uint32_t rank = 0; rank < 16u; ++rank) {
         const auto group = topo.entry(rank).island_group;
         const auto scorers = dsa_scorer_ranks(topo, rank);
@@ -1583,6 +1973,25 @@ void test_boundary_profile() {
     S16_CHECK(!profile_rank(0, nullptr, "1") && !profile_rank(0, "0", "1") &&
               profile_rank(0, "1", nullptr) && !profile_rank(1, "1", "0") && profile_rank(15, "1", "1"),
               "boundary profiling is opt-in and rank selective");
+    LongPrefillProfile<ProfileClock> profile;
+    auto fence = [] { ProfileClock::time += 1us; return true; };
+    S16_CHECK(profile.mark(false, nullptr, fence) && !ProfileClock::time.count(),
+              "disabled long-context timing adds no fences");
+    for (uint32_t bytes : {640u, 672u}) {
+        S16_CHECK(profile.mark(true, nullptr, fence), "start after query exchange");
+        ProfileClock::time += 7us;
+        S16_CHECK(profile.mark(true, &profile.score_us, fence), "score stage");
+        ProfileClock::time += 3us;
+        S16_CHECK(profile.mark(true, &profile.index_us, fence), "index stage");
+        profile.packet(&bytes, 2048u);
+        ProfileClock::time += 19us;
+        S16_CHECK(profile.mark(true, &profile.broadcast_us, fence), "broadcast stage");
+    }
+    S16_CHECK(profile.score_us == 16 && profile.index_us == 8 && profile.broadcast_us == 40 &&
+              profile.owner_us == 0 && profile.packets == 2 && profile.broadcast_bytes == 1312 &&
+              profile.unique_bound == 4096, "accumulate disjoint timings, bytes and unique-key bounds");
+    S16_CHECK(!profile.mark(true, &profile.owner_us, [] { return false; }) && profile.owner_us == 0,
+              "failed stream completion cannot publish timing");
     struct TestDoorbell {
         bool wait_ready() { ProfileClock::time += 2us; return true; }
         bool acknowledge() { ProfileClock::time += 3us; return true; }
@@ -1610,6 +2019,7 @@ int main() {
     test_sm121_hardware_planners_and_smem_bounds();
     test_m16n8k32_mxfp8_mxfp4_and_scale_swizzles();
     test_moe_rounding();
+    test_wide_w13();
     test_dense_layout_and_grids();
     test_bf16_m16n8k16_and_mxfp8_dense_emul();
     test_kda_delta_log_tree_and_chunk_wy();
@@ -1620,7 +2030,13 @@ int main() {
     test_mla_replica_coverage();
     test_ragged_prefill_plans();
     test_dual_prefill_16rank();
+    test_gpu_runtime_modes();
+    test_dsa_radix11();
+    test_long_prefill_workspace();
+    test_mla_broadcast_policy();
+    test_owner_mla_wire_tiling();
     test_dsa_scorer_routing();
+    test_dsa_q8();
     test_sp_shard_layout();
     test_boundary_profile();
     test_static_sm121_kernel_auditor();
@@ -1629,6 +2045,6 @@ int main() {
         std::fprintf(stderr, "test_cuda_host_launchers FAILED with %d failure(s)\n", g_failures);
         return 1;
     }
-    std::printf("[PASS] test_cuda_host_launchers: all 17 sm_121a, decode, profiling and auditor suites green!\n");
+    std::printf("[PASS] test_cuda_host_launchers: all 24 sm_121a, decode, profiling and auditor suites green!\n");
     return 0;
 }

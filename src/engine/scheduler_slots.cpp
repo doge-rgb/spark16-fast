@@ -20,6 +20,34 @@
 
 namespace s16::engine {
 
+SchedulerConfig SchedulerConfig::from_env() noexcept {
+    auto bounded = [](const char* name, uint32_t fallback, uint32_t low, uint32_t high) {
+        const char* value = std::getenv(name);
+        if (!value || !*value) return fallback;
+        char* end = nullptr;
+        const long n = std::strtol(value, &end, 10);
+        return *end ? fallback : static_cast<uint32_t>(std::clamp<long>(n, low, high));
+    };
+    auto enabled = [](const char* name, bool fallback) {
+        const char* value = std::getenv(name);
+        return value ? std::strcmp(value, "1") == 0 : fallback;
+    };
+    SchedulerConfig cfg;
+    auto& d = cfg.decode;
+    d.budget_8  = bounded("S16_DECODE_BUDGET_8", d.budget_8, 8u, kMaxDecodeRows);
+    d.budget_16 = bounded("S16_DECODE_BUDGET_16", d.budget_16, 16u, kMaxDecodeRows);
+    d.budget_32 = bounded("S16_DECODE_BUDGET_32", d.budget_32, 32u, kMaxDecodeRows);
+    // Only canonical 1..24 overrides the automatic tiers, as in the launcher.
+    if (const char* cap = std::getenv("S16_DECODE_SLOT_CAP"); cap && *cap != '0')
+        parse_bounded_decimal(cap, 24u, d.slot_cap);
+    cfg.sp16_min_rows = s16::sp16_min_rows(std::getenv("S16_SP16_MIN_ROWS"));
+    cfg.exact_rows = enabled("S16_DECODE_EXACT_ROWS", cfg.exact_rows);
+    cfg.per_slot_lexical_bypass = enabled("S16_PER_SLOT_LEXICAL_BYPASS", cfg.per_slot_lexical_bypass);
+    cfg.fair_prefill = enabled("S16_PREFILL_FAIR_SCHED", cfg.fair_prefill);
+    cfg.profile = enabled("S16_PROFILE", cfg.profile);
+    return cfg;
+}
+
 namespace {
 
 #if defined(__linux__) && defined(__aarch64__)
@@ -173,8 +201,8 @@ inline void fail_closed_row_to_eos(
     row[safe_eos] = saved;
 }
 
-// Look up each local source once, before deciding whether the whole batch
-// needs a neural draft. A structural or edited match remains a proposal, but
+// Look up each local source once, before deciding which slots need a
+// neural draft. A structural or edited match remains a proposal, but
 // only a literal match covering the requested neural block permits bypass.
 bool append_lexical_proposals(const RequestSlotState& sl, uint32_t max_tokens, uint32_t depth,
                               std::vector<DraftCandidateBranch>& candidates) {
@@ -250,6 +278,28 @@ void extend_dspark_backbone(const RequestSlotState& sl, uint32_t tree_cap, Draft
         b0.probs.push_back(ext_conf[k]);
         b0.confidences.push_back(ext_conf[k]);
     }
+}
+
+// Break ties in rotating slot order. A tail that fits the configured
+// chunk gets first choice until another slot has waited two batches.
+// After that, serve the oldest waiter first even under continuous arrivals.
+size_t first_prefill_slot(const s16_engine_s& eng) noexcept {
+    const size_t n = eng.slots.size();
+    size_t first = n;
+    uint32_t priority = 0u;
+    for (size_t j = 0; j < n; ++j) {
+        const size_t i = (eng.next_prefill_slot + j) % n;
+        const auto& sl = eng.slots[i];
+        if (sl.lifecycle != SlotLifecycle::kPrefilling) continue;
+        if (!eng.scheduler_config.fair_prefill) return i;
+        const bool short_tail = sl.prompt_len - sl.prefill_cursor <= eng.init_cfg.prefill_chunk_tokens;
+        const auto score = sl.prefill_wait_steps >= 2u ? sl.prefill_wait_steps : uint32_t(short_tail);
+        if (first == n || score > priority) {
+            priority = score;
+            first = i;
+        }
+    }
+    return first;
 }
 
 // Checkpoints use exact row offsets. Only the large single-slot WY scan
@@ -660,7 +710,7 @@ s16_status_t scheduler_submit_request(
     const uint32_t pages = last_pos / kKvPageTokens + 1u;
     uint64_t required = pages;
     for (const auto& active : eng->slots) required += active.reserved_kv_pages;
-    if (required > eng->kv_kda.kv_vmm.max_pages()) return S16_ERR_SLOT_FULL;
+    if (required > eng->kv_kda.kv_vmm.max_pages()) return S16_ERR_KV_FULL;
 
     int32_t free_idx = -1;
     for (size_t s = 0u; s < eng->slots.size(); ++s) {
@@ -857,10 +907,9 @@ s16_status_t scheduler_driver_step(
     // A prefilling slot either contributes a complete tail, or owns a
     // full long-context slice. Never consume more final rows than fit in
     // the caller's output buffer, including during a warm cache resume.
-    const auto first = std::find_if(eng->slots.begin(), eng->slots.end(), [](const auto& sl) {
-        return sl.lifecycle == SlotLifecycle::kPrefilling;
-    });
-    if (first != eng->slots.end()) {
+    const auto& config = eng->scheduler_config;
+    const size_t first = first_prefill_slot(*eng);
+    if (first < eng->slots.size()) {
         if (!out_tokens || !max_out) return S16_ERR_INVALID_ARG;
         /* Closed-loop VRM acpitz thermal guard */
         if (eng->thermal_state.throttle_level == static_cast<uint8_t>(ThermalThrottleLevel::kEmergencyAbort)) {
@@ -875,20 +924,21 @@ s16_status_t scheduler_driver_step(
         const uint32_t cfg_chunk = eng->init_cfg.prefill_chunk_tokens;
         const uint32_t thermal = eng->thermal_state.chunk_max_tokens;
         const uint32_t max_slice = thermal ? std::min(cfg_chunk, thermal) : cfg_chunk;
-        const uint32_t rem = first->prompt_len - first->prefill_cursor;
+        const uint32_t rem = eng->slots[first].prompt_len - eng->slots[first].prefill_cursor;
         const bool sample = rem <= max_slice;
         const bool gpu = gpu_engine::lookup_engine_gpu_runner(eng) != nullptr;
         bool sharded = sample && gpu && !eng->record_probes;
         std::vector<WirePrefillSlice> slices;
         uint32_t rows = 0u;
-        for (auto it = first; it != eng->slots.end() && slices.size() < std::min(32u, max_out); ++it) {
-            const auto& sl = *it;
+        const size_t span = config.fair_prefill ? eng->slots.size() : eng->slots.size() - first;
+        for (size_t j = 0; j < span && slices.size() < std::min(32u, max_out); ++j) {
+            const auto& sl = eng->slots[(first + j) % eng->slots.size()];
             if (sl.lifecycle != SlotLifecycle::kPrefilling) continue;
             uint32_t count = sl.prompt_len - sl.prefill_cursor;
             if (!sample) {
                 count = std::min(max_slice, 8192u);
                 if (count >= kKvPageTokens) count -= count % kKvPageTokens;
-            } else if (count > max_slice - rows || (it != first && count > 512u)) {
+            } else if (count > max_slice - rows || (j && count > 512u)) {
                 continue;
             }
             slices.push_back(plan_prefill_slice(sl, count, eng->model_cfg, eng->vocab_table));
@@ -901,7 +951,7 @@ s16_status_t scheduler_driver_step(
         const uint32_t world = eng->init_cfg.world_size;
         // The driver selects SP16 for the whole packed batch and broadcasts
         // the decision so worker environments cannot change the wire plan.
-        const bool use_sp16 = world == 16u && rows >= sp16_min_rows(std::getenv("S16_SP16_MIN_ROWS")) &&
+        const bool use_sp16 = world == 16u && rows >= config.sp16_min_rows &&
             ((eng->init_cfg.ep_size == world && eng->init_cfg.moe_tp_size == 1u) ||
              (gpu && eng->init_cfg.ep_size == 8u && eng->init_cfg.moe_tp_size == 2u) ||
              (gpu && eng->init_cfg.ep_size == 2u && eng->init_cfg.moe_tp_size == 8u) ||
@@ -909,6 +959,12 @@ s16_status_t scheduler_driver_step(
         if (!cluster_bcast_prefill_batch(eng, slices, use_sp16, sample, sharded))
             return S16_ERR_RDMA_FAULT;
 
+        if (config.fair_prefill) {
+            eng->next_prefill_slot = (first + 1u) % eng->slots.size();
+            for (auto& sl : eng->slots)
+                if (sl.lifecycle == SlotLifecycle::kPrefilling) ++sl.prefill_wait_steps;
+            for (const auto& slice : slices) eng->slots[slice.slot].prefill_wait_steps = 0u;
+        }
         eng->metrics.prefill_tokens_total += rows;
         ++eng->metrics.steps_total;
         for (size_t i = 0u; i < slices.size(); ++i) {
@@ -1038,7 +1094,7 @@ s16_status_t scheduler_driver_step(
 
     auto* gpu_runner = gpu_engine::lookup_engine_gpu_runner(eng);
     const uint32_t budget = decode_batch_budget(num_active, max_out, eng->init_cfg.max_slots,
-                                                eng->init_cfg.max_tree_nodes);
+                                                eng->init_cfg.max_tree_nodes, config.exact_rows, config.decode);
     if (budget < num_active) return S16_ERR_INTERNAL;
     const bool dspark = (eng->init_cfg.init_flags & S16_INIT_FLAG_DSPARK) &&
                         eng->model_cfg.has_dspark && eng->init_cfg.max_tree_nodes > 1u;
@@ -1047,7 +1103,8 @@ s16_status_t scheduler_driver_step(
     std::vector<WireDsparkDraft> drafts;
     std::vector<uint32_t> tree_caps;
     std::vector<std::vector<DraftCandidateBranch>> local(num_active);
-    bool bypass = true;
+    std::array<bool, S16_MAX_SLOTS> bypass{};
+    bool all_covered = true;
     for (uint32_t i = 0u; i < num_active; ++i) {
         const auto& sl = eng->slots[active_decode_slots[i]];
         const bool want_spec = (eng->init_cfg.init_flags & S16_INIT_FLAG_DSPARK) ||
@@ -1055,7 +1112,7 @@ s16_status_t scheduler_driver_step(
         uint32_t req_cap = eng->init_cfg.max_tree_nodes;
         if (sl.max_spec_tree_nodes) req_cap = std::min(sl.max_spec_tree_nodes, req_cap);
         if (num_active > 1u || eng->model_cfg.num_hidden_layers >= 60u)
-            req_cap = std::min(req_cap, gb10_tree_cap(num_active));
+            req_cap = std::min(req_cap, gb10_tree_cap(num_active, config.decode.slot_cap));
         const uint32_t rem_gen =
             (sl.max_new_tokens > sl.generated_tokens) ? (sl.max_new_tokens - sl.generated_tokens) : 1u;
         // The prefill output can be a hidden think opener. Verify its anchor
@@ -1072,7 +1129,9 @@ s16_status_t scheduler_driver_step(
         const bool covered = append_lexical_proposals(sl, copy_cap - 1u, depth, local[i]);
         // A full eight-row hit leaves exactly 24 rows for the next copy.
         const bool pressure = sl.dspark_pending_rows + copy_cap > kMaxWireTreeNodes;
-        if (!covered || pressure) bypass = false;
+        bypass[i] = covered && !pressure;
+        all_covered &= bypass[i];
+        if (config.per_slot_lexical_bypass && bypass[i]) continue;
         if (depth && dspark &&
             (gpu_runner || sl.last_dspark_taps.size() == eng->model_cfg.dspark_fusion_in_dim())) {
             drafts.push_back({sl.slot_idx, static_cast<int32_t>(sl.tokens.size() - 1u),
@@ -1088,7 +1147,10 @@ s16_status_t scheduler_driver_step(
         }
     }
 
-    if (bypass) drafts.clear();
+    if (!config.per_slot_lexical_bypass) {
+        std::fill_n(bypass.begin(), num_active, all_covered);
+        if (all_covered) drafts.clear();
+    }
     std::vector<std::vector<DraftCandidateBranch>> draft_branches(drafts.size());
     float draft_ms = 0.0f;
     if (!drafts.empty()) {
@@ -1147,7 +1209,7 @@ s16_status_t scheduler_driver_step(
         const int32_t anchor_pos = static_cast<int32_t>(sl.tokens.size() - 1u);
         uint32_t tree_cap = tree_caps[i];
         auto candidates = std::move(local[i]);
-        if (bypass) {
+        if (bypass[i]) {
             // Limit the entire tree, even when SAM and lookup disagree.
             // Only a literal continuation can establish the next streak.
             tree_cap = lexical_tree_cap(tree_cap, sl.prev_lexical_accepted);
@@ -1192,7 +1254,7 @@ s16_status_t scheduler_driver_step(
         verify_trees.push_back(tcmd);
     }
     const uint32_t total_verify_rows = num_active > 1u
-        ? trim_decode_batch(verify_trees, survival, budget, eng->tree_cost, draft_ms)
+        ? trim_decode_batch(verify_trees, survival, budget, eng->tree_cost, draft_ms, config.exact_rows)
         : verify_trees.front().num_nodes;
     if (total_verify_rows < num_active || total_verify_rows > budget) return S16_ERR_INTERNAL;
     eng->metrics.draft_tokens_total += total_verify_rows - num_active;
@@ -1413,7 +1475,7 @@ s16_status_t scheduler_driver_step(
                 out_tokens[i].accepted_in_step = static_cast<uint16_t>(emitted - slot_begin);
         }
 
-        sl.prev_lexical_accepted = bypass ? actually_committed_path_nodes : 0u;
+        sl.prev_lexical_accepted = bypass[t_idx] ? actually_committed_path_nodes : 0u;
         const auto mode = static_cast<SpecVerifyMode>(tr.verify_mode);
         sl.step_counter += (mode == SpecVerifyMode::kGreedy || mode == SpecVerifyMode::kSharedGumbel)
                             ? actually_committed_path_nodes : 1u;
@@ -1472,7 +1534,7 @@ s16_status_t scheduler_driver_step(
     scheduler_refresh_metrics(eng);
     eng->metrics.last_step_ms = std::chrono::duration<float, std::milli>(
         std::chrono::steady_clock::now() - t_step_start).count();
-    if (!eng->is_worker && std::getenv("S16_PROFILE")) {
+    if (config.profile) {
         static thread_local unsigned s_prof_steps = 0u;
         if (++s_prof_steps <= 24u || (s_prof_steps % 64u) == 0u) {
             std::fprintf(stderr,

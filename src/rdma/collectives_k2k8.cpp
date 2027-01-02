@@ -31,6 +31,8 @@
  * ============================================================================ */
 
 #include "s16_roce_td_verbs.hpp"
+#include "s16_boundary_profile.hpp"
+#include "s16_runtime_modes.hpp"
 
 #include <algorithm>
 #include <array>
@@ -412,6 +414,49 @@ static_assert(rs16_max_shard_elems(DirectSlabLayout::compute(
                   16u, S16_K31_VOCAB_SIZE * sizeof(float) * 8u)) == 163840u);
 static_assert(rs16_max_shard_elems(DirectSlabLayout::compute(16u, 16u << 20)) == 262144u);
 
+// Registered input bypasses switch TX staging. Each switch stripe must
+// receive two BF16 slices. The DAC uses TX and two separate RX stripes
+// (self scratch and partner) for one FP32 subtree each.
+constexpr size_t rs16_registered_limit(const DirectSlabLayout& layout, size_t requested) noexcept {
+    static_assert(2u * sizeof(bf16_t) == sizeof(float));
+    return std::min({requested, layout.tx_per_slot_bytes / sizeof(float),
+                     layout.rx_per_peer_bytes / sizeof(float),
+                     layout.reduce_plane_bytes / (16u * sizeof(bf16_t))});
+}
+static_assert(rs16_registered_limit(DirectSlabLayout::compute(
+                  16u, S16_K31_VOCAB_SIZE * sizeof(float) * 8u, 8u << 20), 262144u) == 262144u);
+static_assert(rs16_registered_limit(DirectSlabLayout::compute(
+                  16u, 512u << 10, 8u << 20), 262144u) == 131072u);
+
+// Separate non-overlapping CPU intervals. A pipelined switch wave can
+// encompass both subtree work and a DAC wait for the previous tile.
+struct Rs16Profile {
+    uint64_t start, prev;
+    uint64_t stage = 0, sw = 0, remote = 0, local = 0, post = 0, wait = 0, combine = 0, credit = 0;
+    size_t waves = 0, tiles = 0;
+
+    explicit Rs16Profile(bool enabled) : start(enabled ? s16_steady_now_ns() : 0u), prev(start) {}
+
+    void mark(uint64_t& elapsed) noexcept {
+        if (!start) return;
+        const uint64_t now = s16_steady_now_ns();
+        elapsed += now - prev;
+        prev = now;
+    }
+
+    void report(uint32_t rank, uint64_t seq, size_t shard, size_t limit, bool registered) const {
+        std::fprintf(stderr,
+            "[rs16_bf16] rank=%u seq=%llu shard=%zu registered=%u tile_limit=%zu tiles=%zu waves=%zu "
+            "switch_bytes=%zu dac_bytes=%zu staged_bytes=%zu total_us=%.2f stage_us=%.2f switch_us=%.2f "
+            "subtree_remote_us=%.2f subtree_local_us=%.2f dac_post_us=%.2f dac_wait_us=%.2f "
+            "combine_us=%.2f credit_us=%.2f\n",
+            rank, static_cast<unsigned long long>(seq), shard, unsigned(registered), limit, tiles, waves,
+            shard * 14u * sizeof(bf16_t), shard * sizeof(float), registered ? 0u : shard * 14u * sizeof(bf16_t),
+            (prev - start) * 1e-3, stage * 1e-3, sw * 1e-3, remote * 1e-3, local * 1e-3,
+            post * 1e-3, wait * 1e-3, combine * 1e-3, credit * 1e-3);
+    }
+};
+
 } // namespace
 
 /* ============================================================================
@@ -573,6 +618,10 @@ bool K2K8BaseFabric::init_base_slab_state(
     }
     ar16_two_hop_max_bytes_ = std::min({limit, S16ClusterTopology::kXorPacingThresholdBytes,
                                       layout.tx_per_slot_bytes / 2u, layout.rx_per_peer_bytes / 2u});
+    const auto modes = RuntimeModes::from_env();
+    rs16_registered_shard_elems_ = modes.rs16_registered_shard_elems;
+    rs16_switch_wave_ = modes.rs16_switch_wave;
+    profile_fabric_ = profile_rank(my_rank, std::getenv("S16_PROFILE"), std::getenv("S16_PROFILE_ALL_RANKS"));
 
     // This tuning changes only local work partitioning, never the wire plan.
 #if defined(__linux__) && defined(__aarch64__)
@@ -2173,9 +2222,9 @@ bool K2K8BaseFabric::rs16_bf16(
     uint64_t seq,
     const bf16_t* local_full_in,
     bf16_t* out_local_shard,
-    size_t total_elems)
+    size_t total_elems,
+    bool all_registered)
 {
-    (void)seq;
     if (!base_ready_.load(std::memory_order_acquire) || check_fault_latched()) return false;
     if (total_elems == 0u) return true;
     if (!local_full_in || !out_local_shard || (total_elems % world_size_) != 0u) {
@@ -2200,7 +2249,7 @@ bool K2K8BaseFabric::rs16_bf16(
     }
 
     const size_t shard_elems = total_elems / 16u;
-    const size_t max_chunk = rs16_max_shard_elems(layout_);
+    Rs16Profile timing(profile_fabric_);
     // Projection strips can occupy disjoint subranges of the same registered
     // plane. Use unsigned address differences so unrelated host buffers never
     // participate in pointer subtraction. Stage in-place inputs for DMA safety.
@@ -2211,6 +2260,12 @@ bool K2K8BaseFabric::rs16_bf16(
                                      : (src - dst) / sizeof(bf16_t) >= shard_elems;
     const bool registered = disjoint && strip < layout_.reduce_plane_bytes &&
         total_elems <= (layout_.reduce_plane_bytes - strip) / sizeof(bf16_t);
+    // Local registration alone cannot change the wire sequence. Mixed
+    // senders always agree on the old common tile and pacing schedule.
+    const bool uniform = all_registered && registered;
+    const size_t max_chunk = uniform && rs16_registered_shard_elems_ == 262144u
+        ? rs16_registered_limit(layout_, rs16_registered_shard_elems_)
+        : rs16_max_shard_elems(layout_);
     if (max_chunk == 0u) return false;
 
     const uint8_t  my_grp = topo_.entry(my_rank_).island_group;
@@ -2240,6 +2295,7 @@ bool K2K8BaseFabric::rs16_bf16(
         };
         const uint64_t wseq1 = tile.seq = next_wire_seq(wire_op_seq_);
         if (!reserve_collective_tx_slot(wseq1)) return false;
+        timing.mark(timing.credit);
         const uint32_t slot1 = GpuDirectRingControl::slot_index_for_seq(wseq1);
         const size_t tx1 = layout_.tx_slot_offset(slot1);
         const size_t remote = layout_.rx_peer_offset(slot1, my_rank_);
@@ -2255,6 +2311,7 @@ bool K2K8BaseFabric::rs16_bf16(
             };
             if (chunk >= 16384u) reduction_pool_.run(chunk, stage);
             else stage(0u, chunk);
+            timing.mark(timing.stage);
         }
         s16_host_osh_barrier();
         constexpr auto rail_a = S16HcaRole::kSwitchRail0;
@@ -2315,8 +2372,16 @@ bool K2K8BaseFabric::rs16_bf16(
             return use_xor || (__atomic_load_n(&flags[size_t(rail_a)].seq, __ATOMIC_RELAXED) >= wseq1 &&
                                __atomic_load_n(&flags[size_t(rail_b)].seq, __ATOMIC_RELAXED) >= wseq1);
         };
-        return exchange_k8(topo_, my_rank_, use_xor, xor_7phase_ops_, post_pair, receive_pair,
-                           overlap, switch_wave(two_shard_bf16_bytes), ready);
+        const uint32_t wave = uniform && rs16_switch_wave_ ? rs16_switch_wave_ : switch_wave(two_shard_bf16_bytes);
+        if (profile_fabric_) ++timing.tiles;
+        const auto on_wave = [&](bool first, bool last) {
+            if (profile_fabric_) ++timing.waves;
+            return overlap(first, last);
+        };
+        const bool ok = exchange_k8(topo_, my_rank_, use_xor, xor_7phase_ops_, post_pair, receive_pair,
+                                    on_wave, wave, ready);
+        timing.mark(timing.sw);
+        return ok;
     };
 
     uint32_t active = 0u;
@@ -2329,17 +2394,20 @@ bool K2K8BaseFabric::rs16_bf16(
         const size_t direct_bytes = chunk * sizeof(float);
         const uint64_t wseq2 = next_wire_seq(wire_op_seq_);
         if (!reserve_collective_tx_slot(wseq2)) return false;
+        timing.mark(timing.credit);
         const uint32_t slot2 = GpuDirectRingControl::slot_index_for_seq(wseq2);
         const size_t tx2 = layout_.tx_slot_offset(slot2);
         reduction_pool_.run(chunk, [&](size_t begin, size_t end) {
             compute_island_subtrees(my_grp == 0u ? chunks_b : chunks_a,
                                     reinterpret_cast<float*>(slab_base_ + tx2), begin, end);
         }, reduction_pool_.subtree8_min_elems);
+        timing.mark(timing.remote);
         s16_host_osh_barrier();
         if (!post_one_to_one_striped(
                 slot2, wseq2, dp, false, tx2, layout_.rx_peer_offset(slot2, my_rank_), direct_bytes)) {
             return false;
         }
+        timing.mark(timing.post);
         const bool last = done + chunk == shard_elems;
         float* local = reinterpret_cast<float*>(slab_base_ + layout_.rx_peer_offset(slot2, my_rank_));
         // Post the next switch wave before doing CPU work. An incoming
@@ -2348,10 +2416,12 @@ bool K2K8BaseFabric::rs16_bf16(
         // disjoint self and DAC stripes in that slot. No switch can wrap
         // onto the same RX stripes until both peers finish this callback.
         const auto progress_direct = [&](bool first_wave, bool last_wave) {
+            if (!last) timing.mark(timing.sw);
             if (first_wave) {
                 reduction_pool_.run(chunk, [&](size_t begin, size_t end) {
                     compute_island_subtrees(my_grp == 0u ? chunks_a : chunks_b, local, begin, end);
                 }, reduction_pool_.subtree8_min_elems);
+                timing.mark(timing.local);
                 // Hardware credits for intermediate tiles are implicit in
                 // the next switch flags. The last tile always needs ACKs
                 // from every rank, even if a sender used ring staging.
@@ -2361,21 +2431,31 @@ bool K2K8BaseFabric::rs16_bf16(
                         const auto rail = topo_.select_switch_multi_peer_hca(peer, my_rank_);
                         if (!release_rx_slot_credit(slot1, peer, rail, wseq1)) return false;
                     }
+                    timing.mark(timing.credit);
                 }
             }
             if (!last_wave) return true;
             if (!wait_one_to_one_striped(slot2, wseq2, dp, false, direct_bytes)) return false;
+            timing.mark(timing.wait);
             const auto* other = reinterpret_cast<const float*>(slab_base_ + layout_.rx_peer_offset(slot2, dp));
             const float* a = my_grp == 0u ? local : other;
             const float* b = my_grp == 0u ? other : local;
             reduction_pool_.run(chunk, [&](size_t begin, size_t end) {
                 combine_canonical_island_subtrees(a, b, out_local_shard + done, begin, end);
             }, reduction_pool_.final2_min_elems);
-            return defer_or_release_rx_slot_credit(slot2, dp, S16HcaRole::kDirectRail0, wseq2);
+            timing.mark(timing.combine);
+            const bool ok = defer_or_release_rx_slot_credit(slot2, dp, S16HcaRole::kDirectRail0, wseq2);
+            timing.mark(timing.credit);
+            return ok;
         };
         if (last) {
             if (!progress_direct(true, true) || (registered && !wait_for_local_tx_slot(slot1))) return false;
             note_data_plane_collective_sync();
+            if (profile_fabric_) {
+                timing.mark(timing.credit);
+                rs16_waves_.fetch_add(timing.waves, std::memory_order_relaxed);
+                timing.report(my_rank_, seq, shard_elems, max_chunk, registered);
+            }
             return true;
         }
         active ^= 1u;

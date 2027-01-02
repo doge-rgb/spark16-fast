@@ -364,6 +364,7 @@ s16_status_t init_single_rank_instance(
         cfg->init_flags, std::getenv("S16_ENABLE_PARITY_PROBES"));
 
     if (!eng->is_worker) {
+        eng->scheduler_config = s16::engine::SchedulerConfig::from_env();
         std::string tok_hint;
         if (cfg->tokenizer_path && cfg->tokenizer_path[0] != '\0') {
             tok_hint = cfg->tokenizer_path;
@@ -509,6 +510,7 @@ const char* s16_status_str(s16_status_t status) {
         case S16_ERR_SLOT_FULL:        return "S16_ERR_SLOT_FULL";
         case S16_ERR_NOT_FOUND:        return "S16_ERR_NOT_FOUND";
         case S16_ERR_INTERNAL:         return "S16_ERR_INTERNAL";
+        case S16_ERR_KV_FULL:          return "S16_ERR_KV_FULL";
     }
     return "S16_ERR_UNKNOWN";
 }
@@ -719,7 +721,7 @@ s16_status_t s16_engine_cancel(s16_engine_t* engine, uint64_t request_id) {
     if (engine->fatal_status != S16_OK) return engine->fatal_status;
     try {
         const auto status = s16::engine::scheduler_cancel_request(engine, request_id);
-        if (status == S16_ERR_RDMA_FAULT) engine->fatal_status = status;
+        if (status == S16_ERR_RDMA_FAULT || status == S16_ERR_INTERNAL) engine->fatal_status = status;
         return status;
     } catch (const std::exception&) {
         return engine->fatal_status = S16_ERR_RDMA_FAULT;

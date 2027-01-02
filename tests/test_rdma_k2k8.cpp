@@ -560,11 +560,19 @@ void test_connectx7_rdma_write_inline_limit() {
 void test_roce_policy_affinity_and_adaptive_nap() {
     using namespace s16;
 
-    constexpr int32_t order[] = {19, 18, 17, 16, 15, 7, 6, 5};
-    S16_CHECK(Gb10CpuAffinity::kDefaultReductionHelpers == 7u);
+    constexpr int32_t order[] = {19, 18, 17, 16, 5, 7, 15, 6};
+    S16_CHECK(Gb10CpuAffinity::kDefaultReductionHelpers == 6u);
+    static_assert(std::size(order) == std::size(Gb10CpuAffinity::kGb10PcoreHelpers));
+    uint32_t busy = (1u << Gb10CpuAffinity::kDefaultX925SwitchProxyCpu) | (1u << 9u);
     for (size_t lane = 0u; lane < std::size(order); ++lane) {
         const auto core = Gb10CpuAffinity::kGb10PcoreHelpers[lane];
         S16_CHECK(core == order[lane] && Gb10CpuAffinity::is_x925_pcore(core));
+        S16_CHECK(!(busy & (1u << core)));
+        busy |= 1u << core;
+        if (lane < Gb10CpuAffinity::kDefaultReductionHelpers) {
+            S16_CHECK(uint32_t(core) != Gb10CpuAffinity::kDefaultX925DirectProxyCpu);
+            S16_CHECK(uint32_t(core) != Gb10CpuAffinity::kDefaultX925CtrlWorkerCpu);
+        }
     }
     S16_CHECK(is_roce_v2_gid_type_string("RoCE v2"));
     S16_CHECK(is_roce_v2_gid_type_string("RoCE v2\n"));

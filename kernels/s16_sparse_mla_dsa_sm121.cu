@@ -355,6 +355,143 @@ __global__ void s16_dsa_mqa_relu_scores_m16n8k32_kernel(
     }
 }
 
+// A warp retains both m16 panels of one packed query across the entire
+// strip. Four explicit K32 fragments per panel keep indexing static.
+struct DsaQ8Panel {
+    uint4 a0, a1, a2, a3;
+    float scale0, scale1, weight0, weight1;
+};
+
+__device__ __forceinline__ DsaQ8Panel dsa_q8_panel(
+    const DsaQ8ScorerSmem& sm, const DsaPackedQuery& p, uint32_t warp, uint32_t first_head)
+{
+    const uint32_t g = (threadIdx.x & 31u) >> 2u, t = threadIdx.x & 3u;
+    const uint32_t h = first_head + g;
+    const auto fragment = [&](uint32_t k) {
+        const uint32_t col = (8u * k + t) ^ (4u * g);
+        return uint4{sm.query[warp][h][col], sm.query[warp][h + 8u][col],
+                     sm.query[warp][h][col ^ 4u], sm.query[warp][h + 8u][col ^ 4u]};
+    };
+    return {fragment(0u), fragment(1u), fragment(2u), fragment(3u),
+            p.q_scale[h], p.q_scale[h + 8u], p.w_head[h], p.w_head[h + 8u]};
+}
+
+__device__ __forceinline__ void dsa_q8_mma(
+    DsaQ8ScorerSmem& sm, const DsaQ8Panel& panel,
+    uint32_t warp, uint32_t first_head, uint32_t key_base)
+{
+    const uint32_t g = (threadIdx.x & 31u) >> 2u, t = threadIdx.x & 3u;
+    const uint32_t h = first_head + g;
+    float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
+    const auto step = [&](uint32_t k, uint4 a) {
+        const uint32_t col = (8u * k + t) ^ (4u * g);
+        const auto* b = sm.page.key[key_base + g];
+        constexpr uint32_t unit = 0x7F7F7F7Fu;
+        sm121::mma_m16n8k32_mxf8f8<0u, 0u>(d0, d1, d2, d3, a.x, a.y, a.z, a.w,
+                                            b[col], b[col ^ 4u], unit, unit);
+    };
+    step(0u, panel.a0);
+    step(1u, panel.a1);
+    step(2u, panel.a2);
+    step(3u, panel.a3);
+    const uint32_t c = key_base + 2u * t;
+    const uint32_t out = (c & 15u) ^ dsa_q8_swizzle(h);
+    const float k0 = sm.page.scale[c], k1 = sm.page.scale[c + 1u];
+    auto* tile = sm.page.contrib[warp];
+    tile[h][out]           = panel.weight0 * fmaxf(0.0f, d0 * panel.scale0 * k0);
+    tile[h][out ^ 1u]      = panel.weight0 * fmaxf(0.0f, d1 * panel.scale0 * k1);
+    tile[h + 8u][out]      = panel.weight1 * fmaxf(0.0f, d2 * panel.scale1 * k0);
+    tile[h + 8u][out ^ 1u] = panel.weight1 * fmaxf(0.0f, d3 * panel.scale1 * k1);
+}
+
+__global__
+#ifdef __CUDACC__
+__launch_bounds__(256u)
+#endif
+void s16_dsa_mqa_relu_scores_q8_m16n8k32_kernel(
+    const DsaIndexKTokenEntry* __restrict__ keys, const uint32_t* __restrict__ pages,
+    const int32_t* __restrict__ query_pos, float* __restrict__ scores,
+    uint32_t rows, uint32_t stride, DsaPagedBatch batch, const int32_t* __restrict__ packed_rows)
+{
+    __shared__ DsaQ8ScorerSmem sm;
+    static_assert(sizeof(DsaIndexKTokenEntry) == 132u && kKvPageTokens == 64u);
+    const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
+    const uint32_t group = 8u * blockIdx.y, q = group + warp;
+    const uint32_t begin = blockIdx.x * batch.q8_pages * 64u;
+    // Every warp derives the same slot groups, including on the partial
+    // last CTA. In the common single-slot case only one strip is loaded.
+    const uint32_t row = batch.row_offset + group + lane;
+    const uint32_t length = lane < 8u && group + lane < rows
+        ? (batch.rows ? batch.long_lengths[row] : stride) : 0u;
+    const uint32_t slot = batch.rows && length > begin ? batch.rows[row].slot : 0u;
+    constexpr uint32_t all = 0xffffffffu;
+    uint32_t pending = __ballot_sync(all, length > begin);
+    if (!pending) return;
+    const uint32_t visible = __shfl_sync(all, length, warp);
+    const int32_t max_pos = query_pos && visible > begin ? query_pos[q] : static_cast<int32_t>(stride) - 1;
+    DsaQ8Panel lo{}, hi{};
+    if (visible > begin) {
+        const auto* p = reinterpret_cast<const DsaPackedQuery*>(
+            packed_rows + static_cast<size_t>(q) * S16_K31_DSA_INDEX_TOPK);
+        #pragma unroll
+        for (uint32_t i = lane; i < 256u; i += 32u) {
+            const uint32_t vec = i ^ ((i >> 3u) & 7u);
+            reinterpret_cast<uint4*>(sm.query[warp])[vec] = reinterpret_cast<const uint4*>(p->q_fp8)[i];
+        }
+        __syncwarp();
+        lo = dsa_q8_panel(sm, *p, warp, 0u);
+        hi = dsa_q8_panel(sm, *p, warp, 16u);
+    }
+    __syncthreads(); // All A fragments are live before reusing query storage.
+    for (uint32_t leader = 0u; pending; ++leader) {
+        if (!(pending & (1u << leader))) continue;
+        const uint32_t owner = __shfl_sync(all, slot, leader);
+        const uint32_t members = __ballot_sync(all, slot == owner && length > begin);
+        pending &= ~members;
+        uint32_t last = slot == owner ? length : 0u;
+        #pragma unroll
+        for (uint32_t mask = 4u; mask; mask >>= 1u)
+            last = max(last, __shfl_xor_sync(all, last, mask));
+        last = min(begin + batch.q8_pages * 64u, __shfl_sync(all, last, 0));
+        for (uint32_t base = begin; base < last; base += 64u) {
+            const uint32_t phys = dsa_physical_token(pages, batch, group + leader, last, base);
+            // An index entry is only word-aligned. Each warp copies one
+            // 128-byte row at a time and lane zero fetches its scale.
+            #pragma unroll 2
+            for (uint32_t i = warp; i < 64u; i += 8u) {
+                const bool valid = base + i < last;
+                const uint32_t col = lane ^ ((i & 7u) << 2u);
+                sm.page.key[i][col] = valid
+                    ? reinterpret_cast<const uint32_t*>(keys[phys + i].k_idx)[lane] : 0u;
+                if (!lane) sm.page.scale[i] = valid ? keys[phys + i].k_idx_scale : 0.f;
+            }
+            __syncthreads();
+            if ((members & (1u << warp)) && base < visible) {
+                for (uint32_t k = 0u; k < 64u; k += 16u) {
+                    dsa_q8_mma(sm, lo, warp, 0u, k);
+                    dsa_q8_mma(sm, hi, warp, 16u, k);
+                    dsa_q8_mma(sm, lo, warp, 0u, k + 8u);
+                    dsa_q8_mma(sm, hi, warp, 16u, k + 8u);
+                    __syncwarp();
+                    const uint32_t abs_s = base + k + lane;
+                    if (lane < 16u && abs_s < visible) {
+                        float score = -INFINITY;
+                        if (static_cast<int32_t>(abs_s) <= max_pos) {
+                            score = 0.f;
+                            #pragma unroll 4
+                            for (uint32_t h = 0u; h < 32u; ++h)
+                                score += sm.page.contrib[warp][h][lane ^ dsa_q8_swizzle(h)];
+                        }
+                        scores[static_cast<size_t>(q) * stride + abs_s] = score;
+                    }
+                    __syncwarp();
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
 /* ============================================================================
  * 4. Exact Warp-Radix Top-2048 Selector Kernel (L > 2048)
  * ============================================================================ */
@@ -481,6 +618,303 @@ __global__ void s16_dsa_topk2048_radix_select_kernel(
         cursor += __popc(winners);
         ties += __popc(tied);
     }
+}
+
+// Parallel exact radix. All launches use the score stride as a common upper
+// bound. Shorter rows ignore idle stripes on device, including their stale
+// histogram contents, so a tile can reuse the same scratch without clearing it.
+struct DsaRadix11Params {
+    const float* scores;
+    const int32_t* query_pos;
+    int32_t* selected;
+    const uint32_t* pages;
+    DsaPagedBatch batch;
+    uint32_t* scratch;
+    uint32_t stride;
+};
+
+__device__ __forceinline__ uint32_t dsa_radix11_length(const DsaRadix11Params& p, uint32_t q) {
+    if (p.batch.rows) return p.batch.long_lengths[p.batch.row_offset + q];
+    if (!p.query_pos) return p.stride;
+    return min(p.stride, static_cast<uint32_t>(max(0, p.query_pos[q] + 1)));
+}
+
+__device__ __forceinline__ DsaRadix11Pivot dsa_radix11_load(const uint32_t* row) {
+    return {row[0], row[1], row[2], row[3]};
+}
+
+__device__ __forceinline__ uint32_t dsa_radix11_key(float score) {
+    return float_to_sortable_u32(score);
+}
+__device__ __forceinline__ uint32_t dsa_radix11_key(uint32_t key) { return key; }
+
+__device__ __forceinline__ void dsa_radix11_histogram_add(
+    uint32_t* hist, uint32_t bucket, uint32_t active_mask)
+{
+#ifdef __CUDA_ARCH__
+    // Collapse duplicate buckets, especially common exponents and exact ties.
+    const uint32_t group = __match_any_sync(active_mask, bucket);
+    if (!(group & ((1u << (threadIdx.x & 31u)) - 1u)))
+        atomicAdd(hist + bucket, static_cast<uint32_t>(__popc(group)));
+#else
+    (void)active_mask;
+    atomicAdd(hist + bucket, 1u);
+#endif
+}
+
+// Striped scores and compact keys both start on warp boundaries. Every lane
+// ballots on the last iteration even when only part of the warp has a key.
+template <class Key>
+__device__ __forceinline__ void dsa_radix11_histogram(
+    uint32_t* hist, uint32_t bins, const Key* keys, uint32_t begin, uint32_t end,
+    DsaRadix11Pivot pivot, uint32_t shift)
+{
+    for (uint32_t i = threadIdx.x; i < bins; i += blockDim.x) hist[i] = 0u;
+    __syncthreads();
+    const uint32_t warp_base = begin + (threadIdx.x & ~31u);
+    const uint32_t limit_rounded_32 = (end + 31u) & ~31u;
+    for (uint32_t base = warp_base; base < limit_rounded_32; base += blockDim.x) {
+        const uint32_t s = base + (threadIdx.x & 31u);
+        const uint32_t key = s < end ? dsa_radix11_key(keys[s]) : 0u;
+        const bool pred = s < end && (key & pivot.mask) == pivot.key;
+        const uint32_t active_mask = __ballot_sync(0xffffffffu, pred);
+        if (pred) dsa_radix11_histogram_add(hist, (key >> shift) & (bins - 1u), active_mask);
+    }
+    __syncthreads();
+}
+
+__global__ void s16_dsa_topk2048_radix11_hist_kernel(const __grid_constant__ DsaRadix11Params p, uint32_t shift) {
+    __shared__ uint32_t hist[kDsaRadixBins];
+    const uint32_t q = blockIdx.y, begin = blockIdx.x * kDsaRadixStripe;
+    const uint32_t len = dsa_radix11_length(p, q);
+    if (len <= S16_K31_DSA_INDEX_TOPK || begin >= len) return;
+    uint32_t* row = p.scratch + q * dsa_radix11_row_words(p.stride);
+    const DsaRadix11Pivot prev = shift == 21u ? DsaRadix11Pivot{} : dsa_radix11_load(row);
+    if (prev.done() || prev.compact_ready()) return;
+    const uint32_t bins = shift ? kDsaRadixBins : 1024u;
+    const float* scores = p.scores + size_t(q) * p.stride;
+    const uint32_t end = min(len, begin + kDsaRadixStripe);
+    dsa_radix11_histogram(hist, bins, scores, begin, end, prev, shift);
+    uint32_t* out = row + 4u + blockIdx.x * kDsaRadixBins;
+    for (uint32_t i = threadIdx.x; i < bins; i += blockDim.x) out[i] = hist[i];
+}
+
+__device__ __forceinline__ uint32_t dsa_radix11_warp_scan(uint32_t value) {
+    #pragma unroll
+    for (uint32_t offset = 1u; offset < 32u; offset <<= 1u) {
+        const uint32_t prior = __shfl_up_sync(0xffffffffu, value, offset);
+        if ((threadIdx.x & 31u) >= offset) value += prior;
+    }
+    return value;
+}
+
+// Each lane scans four or eight consecutive descending bins. Exactly one
+// thread owns the split bucket. Preserve all previous high bits on refinement.
+__device__ __forceinline__ void dsa_radix11_pick(
+    const uint32_t* hist, uint32_t* sums, DsaRadix11Pivot& result,
+    DsaRadix11Pivot prev, uint32_t shift)
+{
+    const uint32_t bins = shift ? kDsaRadixBins : 1024u;
+    const uint32_t per = bins / 256u, end = bins - threadIdx.x * per;
+    const uint32_t warp = threadIdx.x >> 5u;
+    uint32_t count = 0u;
+    for (uint32_t b = end - per; b < end; ++b) count += hist[b];
+    const uint32_t inclusive = dsa_radix11_warp_scan(count);
+    if (threadIdx.x == 0u) result = prev;
+    if ((threadIdx.x & 31u) == 31u) sums[warp] = inclusive;
+    __syncthreads();
+    uint32_t above = prev.above + inclusive - count;
+    for (uint32_t w = 0; w < warp; ++w) above += sums[w];
+    if (above < S16_K31_DSA_INDEX_TOPK && above + count >= S16_K31_DSA_INDEX_TOPK) {
+        for (uint32_t b = end; b > end - per;) {
+            const uint32_t n = hist[--b];
+            if (above + n >= S16_K31_DSA_INDEX_TOPK) {
+                result = {prev.key | (b << shift), UINT32_MAX << shift, above, above + n};
+                break;
+            }
+            above += n;
+        }
+    }
+    __syncthreads();
+}
+
+__global__ void s16_dsa_topk2048_radix11_pivot_kernel(const __grid_constant__ DsaRadix11Params p, uint32_t shift) {
+    __shared__ uint32_t hist[kDsaRadixBins], sums[kDsaRadixWarps];
+    __shared__ DsaRadix11Pivot result;
+    const uint32_t q = blockIdx.x, len = dsa_radix11_length(p, q);
+    if (len <= S16_K31_DSA_INDEX_TOPK) return;
+    uint32_t* row = p.scratch + q * dsa_radix11_row_words(p.stride);
+    const DsaRadix11Pivot prev = shift == 21u ? DsaRadix11Pivot{} : dsa_radix11_load(row);
+    if (prev.done() || prev.compact_ready()) return;
+    const uint32_t bins = shift ? kDsaRadixBins : 1024u;
+    for (uint32_t b = threadIdx.x; b < bins; b += blockDim.x) {
+        uint32_t total = 0u;
+        for (uint32_t stripe = 0u; stripe < dsa_radix11_stripes(len); ++stripe)
+            total += row[4u + stripe * kDsaRadixBins + b];
+        hist[b] = total;
+    }
+    __syncthreads();
+    dsa_radix11_pick(hist, sums, result, prev, shift);
+    if (threadIdx.x == 0u) {
+        row[0] = result.key;
+        row[1] = result.mask;
+        row[2] = result.above;
+        row[3] = result.covered;
+    }
+}
+
+// In a compact row the first scatter retains every candidate through the
+// pivot bucket. The same scan is used again after shared-memory refinement.
+template <class Key>
+__device__ __forceinline__ void dsa_radix11_count(
+    const Key* keys, uint32_t first, uint32_t end, DsaRadix11Pivot pivot,
+    uint32_t* greater, uint32_t* equal)
+{
+    const uint32_t lane = threadIdx.x & 31u;
+    uint32_t gt = 0u, eq = 0u;
+    for (uint32_t i = first; i < end; i += 32u) {
+        const uint32_t s = i + lane;
+        const uint32_t key = s < end ? dsa_radix11_key(keys[s]) & pivot.mask : 0u;
+        gt += __popc(__ballot_sync(0xffffffffu, s < end && key > pivot.key));
+        eq += __popc(__ballot_sync(0xffffffffu, s < end && key == pivot.key));
+    }
+    if (!lane) {
+        *greater = gt;
+        *equal = eq;
+    }
+}
+
+__global__ void s16_dsa_topk2048_radix11_count_kernel(const __grid_constant__ DsaRadix11Params p) {
+    const uint32_t q = blockIdx.y, len = dsa_radix11_length(p, q);
+    if (len <= S16_K31_DSA_INDEX_TOPK || blockIdx.x * kDsaRadixStripe >= len) return;
+    uint32_t* row = p.scratch + q * dsa_radix11_row_words(p.stride);
+    const uint32_t w = blockIdx.x * kDsaRadixWarps + (threadIdx.x >> 5u);
+    constexpr uint32_t span = kDsaRadixStripe / kDsaRadixWarps;
+    dsa_radix11_count(p.scores + size_t(q) * p.stride, w * span, min(len, (w + 1u) * span),
+                      dsa_radix11_load(row), row + 4u + 2u * w, row + 5u + 2u * w);
+}
+
+// Exclusive scan of (greater, equal) across stripes and their eight
+// chronological warp subranges. At 1M this is just two rounds of 256 pairs.
+__global__ void s16_dsa_topk2048_radix11_prefix_kernel(const __grid_constant__ DsaRadix11Params p) {
+    __shared__ uint32_t greater[kDsaRadixWarps], equal[kDsaRadixWarps];
+    const uint32_t q = blockIdx.x, len = dsa_radix11_length(p, q);
+    if (len <= S16_K31_DSA_INDEX_TOPK) return;
+    uint32_t* counts = p.scratch + q * dsa_radix11_row_words(p.stride) + 4u;
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t n = dsa_radix11_stripes(len) * kDsaRadixWarps;
+    uint32_t gt_base = 0u, eq_base = 0u;
+    for (uint32_t start = 0u; start < n; start += blockDim.x) {
+        const uint32_t i = start + threadIdx.x;
+        const uint32_t gt = i < n ? counts[2u * i] : 0u;
+        const uint32_t eq = i < n ? counts[2u * i + 1u] : 0u;
+        const uint32_t g = dsa_radix11_warp_scan(gt), e = dsa_radix11_warp_scan(eq);
+        if ((threadIdx.x & 31u) == 31u) {
+            greater[warp] = g;
+            equal[warp] = e;
+        }
+        __syncthreads();
+        uint32_t gt_before = gt_base + g - gt;
+        uint32_t eq_before = eq_base + e - eq;
+        #pragma unroll
+        for (uint32_t w = 0u; w < kDsaRadixWarps; ++w) {
+            if (w < warp) {
+                gt_before += greater[w];
+                eq_before += equal[w];
+            }
+            gt_base += greater[w];
+            eq_base += equal[w];
+        }
+        if (i < n) {
+            counts[2u * i] = gt_before;
+            counts[2u * i + 1u] = eq_before;
+        }
+        __syncthreads();
+    }
+}
+
+template <class Key>
+__device__ __forceinline__ void dsa_radix11_emit(
+    const DsaRadix11Params& p, uint32_t q, uint32_t len, const Key* keys, DsaRadix11Pivot pivot,
+    uint32_t first, uint32_t end, uint32_t greater, uint32_t equal,
+    uint32_t* candidates, const uint32_t* positions)
+{
+    const uint32_t lane = threadIdx.x & 31u, lower = (1u << lane) - 1u;
+    const uint32_t budget = pivot.tie_budget();
+    uint32_t cursor = greater + min(budget, equal);
+    for (uint32_t i = first; i < end; i += 32u) {
+        const uint32_t s = i + lane;
+        const uint32_t key = s < end ? dsa_radix11_key(keys[s]) & pivot.mask : 0u;
+        const uint32_t tied = __ballot_sync(0xffffffffu, s < end && key == pivot.key);
+        const bool keep = s < end && (key > pivot.key ||
+            (key == pivot.key && equal + __popc(tied & lower) < budget));
+        const uint32_t winners = __ballot_sync(0xffffffffu, keep);
+        if (keep) {
+            const uint32_t out = cursor + __popc(winners & lower);
+            if (candidates) {
+                candidates[out] = s;
+            } else {
+                const uint32_t index = positions ? positions[s] : s;
+                const uint32_t token = p.batch.rows ? dsa_physical_token(p.pages, p.batch, q, len, index) : index;
+                p.selected[size_t(q) * S16_K31_DSA_INDEX_TOPK + out] = static_cast<int32_t>(token);
+            }
+        }
+        cursor += __popc(winners);
+        equal += __popc(tied);
+    }
+}
+
+__global__ void s16_dsa_topk2048_radix11_scatter_kernel(const __grid_constant__ DsaRadix11Params p) {
+    const uint32_t q = blockIdx.y, len = dsa_radix11_length(p, q);
+    if (len <= S16_K31_DSA_INDEX_TOPK) {
+        if (blockIdx.x || (p.batch.rows && !len)) return;
+        for (uint32_t k = threadIdx.x; k < S16_K31_DSA_INDEX_TOPK; k += blockDim.x)
+            p.selected[size_t(q) * S16_K31_DSA_INDEX_TOPK + k] = k < len ? static_cast<int32_t>(k) : -1;
+        return;
+    }
+    if (blockIdx.x * kDsaRadixStripe >= len) return;
+    uint32_t* row = p.scratch + q * dsa_radix11_row_words(p.stride);
+    const DsaRadix11Pivot pivot = dsa_radix11_load(row);
+    const uint32_t w = blockIdx.x * kDsaRadixWarps + (threadIdx.x >> 5u);
+    constexpr uint32_t span = kDsaRadixStripe / kDsaRadixWarps;
+    uint32_t* candidates = pivot.compact_ready()
+        ? row + 4u + 2u * kDsaRadixWarps * dsa_radix11_stripes(len) : nullptr;
+    dsa_radix11_emit(p, q, len, p.scores + size_t(q) * p.stride, pivot,
+                     w * span, min(len, (w + 1u) * span),
+                     row[4u + 2u * w], row[5u + 2u * w], candidates, nullptr);
+}
+
+__global__ void s16_dsa_topk2048_radix11_compact_kernel(const __grid_constant__ DsaRadix11Params p) {
+    __shared__ DsaRadix11CompactSmem sm;
+    const uint32_t q = blockIdx.x, len = dsa_radix11_length(p, q);
+    if (len <= S16_K31_DSA_INDEX_TOPK) return;
+    const uint32_t* row = p.scratch + q * dsa_radix11_row_words(p.stride);
+    DsaRadix11Pivot pivot = dsa_radix11_load(row);
+    if (!pivot.compact_ready()) return;
+    const uint32_t count = pivot.covered;
+    const uint32_t* positions = row + 4u + 2u * kDsaRadixWarps * dsa_radix11_stripes(len);
+    for (uint32_t i = threadIdx.x; i < count; i += blockDim.x)
+        sm.keys[i] = float_to_sortable_u32(p.scores[size_t(q) * p.stride + positions[i]]);
+    // The first two passes may request a compact finish. At most 21 low
+    // bits remain. Only the split bucket is refined, retaining 'above'.
+    while (!pivot.done()) {
+        const uint32_t shift = pivot.mask == (UINT32_MAX << 21u) ? 10u : 0u;
+        const uint32_t bins = shift ? kDsaRadixBins : 1024u;
+        dsa_radix11_histogram(sm.hist, bins, sm.keys, 0u, count, pivot, shift);
+        dsa_radix11_pick(sm.hist, sm.greater, sm.pivot, pivot, shift);
+        pivot = sm.pivot;
+    }
+    const uint32_t warp = threadIdx.x >> 5u;
+    constexpr uint32_t span = kDsaRadixCompact / kDsaRadixWarps;
+    const uint32_t first = warp * span, end = min(count, first + span);
+    dsa_radix11_count(sm.keys, first, end, pivot, sm.greater + warp, sm.equal + warp);
+    __syncthreads();
+    uint32_t gt = 0u, eq = 0u;
+    for (uint32_t w = 0u; w < warp; ++w) {
+        gt += sm.greater[w];
+        eq += sm.equal[w];
+    }
+    dsa_radix11_emit(p, q, len, sm.keys, pivot, first, end, gt, eq, nullptr, positions);
 }
 
 /* ============================================================================
@@ -1469,15 +1903,16 @@ template <uint32_t Heads, typename Wire>
 static cudaError_t launch_owner_shared_mla(
     const Wire* queries, const MlaFp8TokenEntry* pool, const int32_t* indices,
     Wire* output, uint32_t rows, uint32_t topk, float scale, cudaStream_t stream,
-    bool packed_decode, OwnerMlaScratch scratch)
+    bool packed_decode, OwnerMlaScratch scratch, uint32_t full_rows = 0u)
 {
     constexpr size_t bytes = sizeof(OwnerMlaTile<Heads, Wire>);
     cudaError_t status = cudaSuccess;
     // Decode and tree verification must interleave tiles and merge partials
     // in the same FP32 order for every batch width.
-    const bool decode = packed_decode || rows <= kOwnerDecodeRows;
+    const uint32_t reduction_rows = std::max(full_rows, rows);
+    const bool decode = packed_decode || reduction_rows <= kOwnerDecodeRows;
     const uint32_t tile = decode ? std::min(kOwnerDecodeRows, rows) : rows;
-    const uint32_t split_limit = decode ? kOwnerDecodeSplits : 1u + (sm121::kNumSms - 1u) / rows;
+    const uint32_t split_limit = decode ? kOwnerDecodeSplits : 1u + (sm121::kNumSms - 1u) / reduction_rows;
     const uint32_t splits = std::min(split_limit, (topk + 15u) / 16u);
     const size_t need = splits > 1u ? size_t(tile) * Heads * splits * sizeof(OwnerMlaPartial) : 0u;
 
@@ -1803,7 +2238,7 @@ template <uint32_t Heads>
 static cudaError_t launch_sparse_mla_bf16(
     const bf16_t* queries, const MlaFp8TokenEntry* pool, const int32_t* indices,
     bf16_t* output, uint32_t rows, uint32_t topk, cudaStream_t stream, bool packed_decode,
-    OwnerMlaScratch scratch)
+    OwnerMlaScratch scratch, uint32_t full_rows = 0u)
 {
     if (!rows) return cudaSuccess;
     if (!queries || !pool || !indices || !output || !topk || topk > S16_K31_DSA_INDEX_TOPK ||
@@ -1811,15 +2246,15 @@ static cudaError_t launch_sparse_mla_bf16(
         reinterpret_cast<uintptr_t>(queries) % alignof(uint32_t) ||
         reinterpret_cast<uintptr_t>(output) % alignof(uint32_t)) return cudaErrorInvalidValue;
     const float scale = 1.0f / sqrtf(static_cast<float>(S16_K31_QK_HEAD_DIM));
-    return launch_owner_shared_mla<Heads>(queries, pool, indices, output, rows, topk, scale, stream, packed_decode, scratch);
+    return launch_owner_shared_mla<Heads>(queries, pool, indices, output, rows, topk, scale, stream, packed_decode, scratch, full_rows);
 }
 
 cudaError_t launch_owner_sparse_mla_bf16(
     const bf16_t* queries, const MlaFp8TokenEntry* pool, const int32_t* indices,
     bf16_t* output, uint32_t rows, uint32_t topk, cudaStream_t stream, bool packed_decode,
-    OwnerMlaScratch scratch)
+    OwnerMlaScratch scratch, uint32_t full_rows)
 {
-    return launch_sparse_mla_bf16<48u>(queries, pool, indices, output, rows, topk, stream, packed_decode, scratch);
+    return launch_sparse_mla_bf16<48u>(queries, pool, indices, output, rows, topk, stream, packed_decode, scratch, full_rows);
 }
 
 cudaError_t launch_local_sparse_mla_bf16(
@@ -1897,6 +2332,13 @@ static cudaError_t launch_dsa_scores(
                           0u, stream, queries, weights, topk, batch);
         const cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess) return err;
+        if (dsa_q8_eligible(batch)) {
+            const uint32_t strip = batch.q8_pages * 64u;
+            const dim3 q8_grid((stride + strip - 1u) / strip, (rows + 7u) / 8u);
+            S16_LAUNCH_KERNEL(s16_dsa_mqa_relu_scores_q8_m16n8k32_kernel, q8_grid, 256u, 0u, stream,
+                              keys, pages, query_pos, scores, rows, stride, batch, topk);
+            return cudaGetLastError();
+        }
         S16_LAUNCH_KERNEL(
             s16_dsa_mqa_relu_scores_m16n8k32_kernel<true>, grid, 256u, 0u, stream,
             queries, weights, keys, pages, query_pos, scores, rows, stride, heads, dim, batch, topk);
@@ -1905,6 +2347,37 @@ static cudaError_t launch_dsa_scores(
             s16_dsa_mqa_relu_scores_m16n8k32_kernel<false>, grid, 256u, 0u, stream,
             queries, weights, keys, pages, query_pos, scores, rows, stride, heads, dim, batch, nullptr);
     }
+    return cudaGetLastError();
+}
+
+cudaError_t launch_dsa_topk2048(
+    const float* scores, const int32_t* query_pos, int32_t* selected,
+    uint32_t rows, uint32_t stride, uint32_t index_topk, const uint32_t* pages,
+    DsaPagedBatch batch, cudaStream_t stream, uint32_t* radix11_scratch)
+{
+    if (!rows) return cudaSuccess;
+    if (!radix11_scratch || index_topk != S16_K31_DSA_INDEX_TOPK || !stride) {
+        S16_LAUNCH_KERNEL(s16_dsa_topk2048_radix_select_kernel, rows, 256u, 0u, stream,
+                          scores, query_pos, selected, rows, stride, index_topk, pages, batch);
+        return cudaGetLastError();
+    }
+    const DsaRadix11Params p{scores, query_pos, selected, pages, batch, radix11_scratch, stride};
+    const dim3 stripes(dsa_radix11_stripes(stride), rows);
+    // Fixed launch list. No device status reads or stream synchronization
+    // between passes. Each query can terminate or compact independently.
+    for (uint32_t shift : {21u, 10u, 0u}) {
+        S16_LAUNCH_KERNEL(s16_dsa_topk2048_radix11_hist_kernel, stripes, 256u, 0u, stream, p, shift);
+        if (const auto err = cudaGetLastError(); err != cudaSuccess) return err;
+        S16_LAUNCH_KERNEL(s16_dsa_topk2048_radix11_pivot_kernel, rows, 256u, 0u, stream, p, shift);
+        if (const auto err = cudaGetLastError(); err != cudaSuccess) return err;
+    }
+    S16_LAUNCH_KERNEL(s16_dsa_topk2048_radix11_count_kernel, stripes, 256u, 0u, stream, p);
+    if (const auto err = cudaGetLastError(); err != cudaSuccess) return err;
+    S16_LAUNCH_KERNEL(s16_dsa_topk2048_radix11_prefix_kernel, rows, 256u, 0u, stream, p);
+    if (const auto err = cudaGetLastError(); err != cudaSuccess) return err;
+    S16_LAUNCH_KERNEL(s16_dsa_topk2048_radix11_scatter_kernel, stripes, 256u, 0u, stream, p);
+    if (const auto err = cudaGetLastError(); err != cudaSuccess) return err;
+    S16_LAUNCH_KERNEL(s16_dsa_topk2048_radix11_compact_kernel, rows, 256u, 0u, stream, p);
     return cudaGetLastError();
 }
 
@@ -1921,7 +2394,8 @@ cudaError_t launch_dsa_paged_batch(
     uint32_t index_num_heads,
     uint32_t index_head_dim,
     uint32_t index_topk,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    uint32_t* radix11_scratch)
 {
     if (num_queries == 0u) return cudaSuccess;
     const cudaError_t err = launch_dsa_scores(
@@ -1929,11 +2403,8 @@ cudaError_t launch_dsa_paged_batch(
         d_scores_scratch, d_phys_topk, num_queries, score_stride,
         index_num_heads, index_head_dim, index_topk, stream);
     if (err != cudaSuccess) return err;
-    S16_LAUNCH_KERNEL(
-        s16_dsa_topk2048_radix_select_kernel, num_queries, 256u, 0u, stream,
-        d_scores_scratch, nullptr, d_phys_topk, num_queries, score_stride, index_topk,
-        d_slot_page_tables, batch);
-    return cudaGetLastError();
+    return launch_dsa_topk2048(d_scores_scratch, nullptr, d_phys_topk,
+        num_queries, score_stride, index_topk, d_slot_page_tables, batch, stream, radix11_scratch);
 }
 
 cudaError_t launch_dsa_indexer_strict_nope(
@@ -1954,7 +2425,8 @@ cudaError_t launch_dsa_indexer_strict_nope(
     uint32_t index_head_dim,
     uint32_t index_topk,
     float layernorm_eps,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    uint32_t q8_pages)
 {
     if (num_queries == 0u) return cudaSuccess;
 
@@ -1979,8 +2451,10 @@ cudaError_t launch_dsa_indexer_strict_nope(
         return cudaGetLastError();
     }
 
+    DsaPagedBatch batch{};
+    batch.q8_pages = q8_pages;
     const cudaError_t err = launch_dsa_scores(
-        d_q_idx_bf16, d_w_raw_bf16, d_index_k_pool, d_page_table, d_query_abs_pos, DsaPagedBatch{},
+        d_q_idx_bf16, d_w_raw_bf16, d_index_k_pool, d_page_table, d_query_abs_pos, batch,
         d_scores_scratch, d_out_topk_indices, num_queries, total_kv_len,
         index_num_heads, index_head_dim, index_topk, stream);
     if (err != cudaSuccess) return err;

@@ -29,6 +29,7 @@
 
 #include "s16_roce_td_verbs.hpp"
 #include "s16_cpu_ref.hpp"
+#include "s16_decode_limits.hpp"
 #include "s16_ep2_shuffle.hpp"
 
 #include <algorithm>
@@ -582,6 +583,70 @@ void test_alltoall_16_rank_major_and_traffic() {
     }
 }
 
+void test_dsa_logical_rank_exchange() {
+    using namespace s16;
+    Cluster16Fixture fx(256u << 10, 2u, 0u, false, true);
+    constexpr size_t q_bytes = S16_K31_DSA_INDEX_Q_DIM / 16u * sizeof(bf16_t);
+    constexpr size_t words = q_bytes / sizeof(uint32_t);
+    constexpr size_t k = S16_K31_DSA_INDEX_TOPK;
+    constexpr size_t row_bytes = k * sizeof(int32_t);
+    static_assert(q_bytes == 512u && row_bytes == 8192u);
+    // Exercise a full chunk, partial chunks and up to seven empty ranks.
+    // The last case also wraps the pair-gather slot during index exchange.
+    for (uint32_t rows : {16u, 17u, 31u, 65u, 257u}) {
+        const size_t chunk = (rows + 15u) / 16u;
+        const size_t half = 16u * chunk * row_bytes;
+        const bool weight_gather = rows & 1u;
+        const uint32_t first = weight_gather ? 512u : 0u;
+        reset_simulated_hub_traffic(*fx.hub);
+        fx.run_16_threads([&](uint32_t rank, S16Fabric* fab) {
+            const auto pos = fx.topo.entry(rank).island_pos;
+            const auto plan = dsa_shard(16u, 16u, rank, pos, rows, 1u << 20, true, true,
+                                        rows == 17u, pos == 3u, half, q_bytes, row_bytes);
+            if (!plan.routed || plan.ways != 16u || plan.chunk != chunk ||
+                plan.begin != std::min<size_t>(rows, rank * chunk) ||
+                plan.end != std::min<size_t>(rows, (rank + 1u) * chunk)) return false;
+            // Emulate the uint4 slice routing, including zero padded rows.
+            const auto query = [rows, first](uint32_t src, size_t row, size_t word) -> uint32_t {
+                return row < rows ? ((1u + src) << 24u) | ((first + row) << 8u) | word : 0u;
+            };
+            std::vector<uint32_t> tx(16u * chunk * words), rx(tx.size(), UINT32_MAX);
+            for (uint32_t dst = 0; dst < 16u; ++dst) {
+                const auto slice = (kDsaLogicalRanks >> (dst * 4u)) & 15u;
+                for (size_t i = 0; i < chunk * words; ++i)
+                    tx[dst * chunk * words + i] = query(rank, slice * chunk + i / words, i % words);
+            }
+            if (!fab->alltoall_16(1u, tx.data(), chunk * q_bytes, rx.data())) return false;
+            for (uint32_t src = 0; src < 16u; ++src)
+                for (size_t i = 0; i < chunk * words; ++i)
+                    if (rx[src * chunk * words + i] != query(src, rank * chunk + i / words, i % words))
+                        return false;
+            if (weight_gather) {
+                // Two BF16 heads per rank. Every rank contributes all rows.
+                for (uint32_t i = 0; i < rows; ++i) tx[i] = (rank << 16u) | (first + i);
+                if (!fab->pair_ag16(2u, tx.data(), rows * sizeof(uint32_t), rx.data())) return false;
+                for (uint32_t src = 0u; src < 16u; ++src)
+                    for (uint32_t i = plan.begin; i < plan.end; ++i)
+                        if (rx[src * rows + i] != ((src << 16u) | (first + i))) return false;
+            }
+            std::vector<int32_t> topk(chunk * k, -1), gathered(16u * chunk * k, -2);
+            for (uint32_t i = plan.begin; i < plan.end; ++i)
+                for (size_t j = 0; j < k; ++j) topk[(i - plan.begin) * k + j] = (first + i) * k + j;
+            // Even an empty owner sends a full -1 slice. Logical rank order
+            // must make the prefix directly usable without a permutation.
+            if (!fab->pair_ag16(3u, topk.data(), chunk * row_bytes, gathered.data())) return false;
+            for (size_t i = 0; i < gathered.size(); ++i)
+                if (gathered[i] != (i < rows * k ? int32_t(first * k + i) : -1)) return false;
+            return true;
+        });
+        const auto traffic = query_simulated_hub_traffic(*fx.hub);
+        const size_t pair = chunk * row_bytes + (weight_gather ? rows * sizeof(uint32_t) : 0u);
+        S16_CHECK(traffic.cross_island_tx_bytes == 16u * (8u * chunk * q_bytes + pair));
+        S16_CHECK(traffic.intra_switch_tx_bytes == 16u * 14u * (chunk * q_bytes + pair));
+        S16_CHECK(traffic.total_tx_bytes == traffic.total_rx_bytes);
+    }
+}
+
 void test_sp_gather_registered_after_rs() {
     using namespace s16;
     // 32 KiB pair chunks exercise both rails, slot wrap and an uneven tail.
@@ -652,6 +717,68 @@ void test_sp_gather_registered_after_rs() {
         }
         return true;
     });
+}
+
+void test_sp_routed_gathers_preserve_both_microbatches() {
+    using namespace s16;
+    constexpr uint32_t rows = 1025u;
+    constexpr uint32_t split = prefill_split_rows(rows, PrefillMode::Hybrid, true, false, false, 1u);
+    constexpr size_t h = S16_K31_HIDDEN_SIZE, latent = S16_K31_ROUTED_EXPERT_HIDDEN_SIZE;
+    constexpr size_t hidden = h + h / 32u + 6u * S16_K31_NUM_EXPERTS_PER_TOKEN;
+    constexpr size_t down = latent + latent / 32u;
+    constexpr size_t padded = (rows + 15u) & ~15u;
+    constexpr size_t full = padded * h * sizeof(bf16_t);
+    static_assert(split == 512u && hidden == 7488u && down == 3696u);
+    for (const bool fits : {true, false}) {
+        Cluster16Fixture fx(128u << 10, 2u, fits ? full : (9u << 20), false, true);
+        const size_t start = routed_gather_offset(rows, 0u, hidden, down);
+        S16_CHECK(start == padded * hidden && fx.layout.can_gather_sp(start / 16u));
+        S16_CHECK(fx.layout.can_gather_sp(rows * down / 16u, start) == fits);
+        fx.run_16_threads([&](uint32_t rank, S16Fabric* fab) {
+            auto* base = static_cast<uint8_t*>(fx.slabs[rank]->ptr);
+            auto* plane = base + fx.layout.sp_gather_offset();
+            auto* tx = reinterpret_cast<bf16_t*>(base + fx.layout.reduce_tx_offset);
+            auto* rx = reinterpret_cast<bf16_t*>(base + fx.layout.reduce_rx_offset);
+            constexpr size_t n = 16u * 256u;
+            std::fill_n(tx, n, bf16_t::from_float(float(rank)));
+            if (!fab->rs16_bf16(1u, tx, rx, n, true)) return false;
+            std::vector<uint8_t> staged(rows * down + 1u, 0xaa), packet;
+            const auto parts = {sp_rows(0u, split, rank), sp_rows(split, rows - split, rank)};
+            // Publish both hidden gathers and both down gathers before
+            // unpack. B has padding only in its hidden packet.
+            uint64_t seq = 2u;
+            for (bool verify : {false, true}) {
+                for (bool routed : {false, true}) {
+                    for (const auto part : parts) {
+                        const size_t bytes = routed ? part.count * down / 16u : part.local * hidden;
+                        const size_t offset = routed ? routed_gather_offset(rows, part.first, hidden, down)
+                                                     : part.first * hidden;
+                        auto* out = routed && !fits ? staged.data() + part.first * down : plane + offset;
+                        if (!(routed && !fits) && !fx.layout.can_gather_sp(bytes, offset)) return false;
+                        const auto payload = [&](uint32_t src) {
+                            const uint8_t tag = 1u + src + (routed ? 64u : 0u) + (part.first ? 32u : 0u);
+                            packet.assign(bytes, tag);
+                            if (!routed) {
+                                const auto valid = sp_rows(part.first, part.count, src).valid;
+                                std::fill(packet.begin() + valid * hidden, packet.end(), 0u);
+                            }
+                        };
+                        if (!verify) {
+                            payload(rank);
+                            if (!fab->pair_ag16(seq++, packet.data(), bytes, out)) return false;
+                        } else {
+                            for (uint32_t src = 0u; src < 16u; ++src) {
+                                payload(src);
+                                if (std::memcmp(out + src * bytes, packet.data(), bytes)) return false;
+                            }
+                        }
+                    }
+                }
+            }
+            return staged.back() == 0xaa && std::all_of(rx, rx + n / 16u,
+                [](bf16_t v) { return v.to_float() == 120.f; });
+        });
+    }
 }
 
 /* ============================================================================
@@ -796,6 +923,97 @@ void test_rs16_pipelined_strips_and_ring_wrap() {
     S16_CHECK(traffic.total_tx_bytes == traffic.total_rx_bytes);
     S16_CHECK(traffic.switch_two_sge_posts > 0u);
     S16_CHECK(traffic.out_of_order_deliveries > 0u);
+}
+
+void test_rs16_registered_shard_and_wave() {
+    using namespace s16;
+    constexpr const char* tile_env = "S16_RS16_REGISTERED_SHARD_ELEMS";
+    constexpr const char* wave_env = "S16_RS16_SWITCH_WAVE";
+    constexpr const char* profile_env = "S16_PROFILE";
+    const auto save = [](const char* name) {
+        const char* old = std::getenv(name);
+        return [name, value = std::string(old ? old : ""), had = old != nullptr]() {
+            S16_CHECK((had ? ::setenv(name, value.c_str(), 1) : ::unsetenv(name)) == 0);
+        };
+    };
+    const auto restore_tile = save(tile_env), restore_wave = save(wave_env), restore_profile = save(profile_env);
+    // An odd, non-period-aligned tail catches accidental shard rounding.
+    // The registered case must fit a 1 MiB peer stripe exactly.
+    constexpr size_t shard = 262144u + 37u, n = 16u * shard, offset = 256u, period = 509u;
+    std::array<std::array<bf16_t, period>, 16> input{};
+    std::array<bf16_t, period> expected{};
+    for (size_t i = 0u; i < period; ++i) {
+        float values[16];
+        for (uint32_t r = 0u; r < 16u; ++r) {
+            input[r][i] = bf16_t::from_float(adversarial_val(r, i));
+            values[r] = input[r][i].to_float();
+        }
+        expected[i] = bf16_t::from_float(island_tree_reference(values));
+    }
+    struct Case {
+        const char* shard_env;
+        const char* wave_env;
+        size_t slot_bytes, limit;
+        uint32_t voted, wave;
+    };
+    for (const Case cfg : {
+            Case{"163840", "auto", 1u << 20, 32768u, 163840u, 0u},
+            Case{"262144", "4", 1u << 20, 262144u, 262144u, 4u},
+            Case{"262144", "2", 512u << 10, 131072u, 262144u, 2u}}) {
+        S16_CHECK(::setenv(tile_env, cfg.shard_env, 1) == 0);
+        S16_CHECK(::setenv(wave_env, cfg.wave_env, 1) == 0);
+        S16_CHECK(::setenv(profile_env, "1", 1) == 0);
+        Cluster16Fixture fx(cfg.slot_bytes, 2u, (n + 2u * offset) * sizeof(bf16_t), false, true);
+        // Frozen at fabric startup, including auto. A later override must
+        // not change the switch plan after ranks have already voted.
+        S16_CHECK(::setenv(tile_env, "163840", 1) == 0);
+        S16_CHECK(::setenv(wave_env, "auto", 1) == 0);
+        for (bool mixed : {false, true}) {
+            reset_simulated_hub_traffic(*fx.hub);
+            fx.run_16_threads([&](uint32_t rank, S16Fabric* fab) {
+                if (fab->rs16_registered_shard_elems() != cfg.voted || fab->rs16_switch_wave() != cfg.wave)
+                    return false;
+                auto* base = static_cast<uint8_t*>(fx.slabs[rank]->ptr);
+                auto* tx = reinterpret_cast<bf16_t*>(base + fx.layout.reduce_tx_offset) + offset;
+                auto* rx = reinterpret_cast<bf16_t*>(base + fx.layout.reduce_rx_offset) + offset / 16u;
+                const auto guard = bf16_t::from_bits(0x7fc1u);
+                rx[-1] = rx[shard] = tx[-1] = tx[n] = guard;
+                for (size_t i = 0u; i < n; i += period)
+                    std::copy_n(input[rank].data(), std::min(period, n - i), tx + i);
+                std::vector<bf16_t> staged;
+                if (mixed && rank % 3u == 0u) staged.assign(tx, tx + n);
+                if (!fab->rs16_bf16(mixed ? 2u : 1u, staged.empty() ? tx : staged.data(), rx, n, !mixed))
+                    return false;
+                std::memset(tx, 0xff, n * sizeof(bf16_t));
+                for (size_t i = 0u; i < shard; ) {
+                    const size_t phase = (rank * shard + i) % period;
+                    const size_t span = std::min(period - phase, shard - i);
+                    if (std::memcmp(rx + i, expected.data() + phase, span * sizeof(bf16_t))) return false;
+                    i += span;
+                }
+                return rx[-1] == guard && rx[shard] == guard && tx[-1] == guard && tx[n] == guard;
+            });
+            const auto traffic = query_simulated_hub_traffic(*fx.hub);
+            const size_t limit = mixed ? cfg.slot_bytes / (16u * sizeof(bf16_t)) : cfg.limit;
+            const size_t full = shard / limit;
+            const bool bulk = limit * sizeof(float) > S16ClusterTopology::kXorPacingThresholdBytes / 8u;
+            S16_CHECK(shard % limit == 37u);
+            // All staged or mixed tiles retain the automatic pacing. A
+            // short tail adds exactly one wave regardless of the override.
+            const auto wave = !mixed && cfg.wave ? cfg.wave : limit <= 65536u ? 4u : 2u;
+            const size_t waves = full * (bulk ? (7u + wave - 1u) / wave : 1u) + 1u;
+            const auto* k2k8 = dynamic_cast<K2K8BaseFabric*>(fx.fabrics.front().get());
+            S16_CHECK(k2k8 && k2k8->profiled_rs16_waves() == waves);
+            S16_CHECK(traffic.switch_two_sge_posts == 16u * full * (bulk ? 6u : 0u));
+            S16_CHECK(traffic.switch_payload_posts == 16u * (full * (bulk ? 8u : 14u) + 14u));
+            S16_CHECK(traffic.intra_switch_tx_bytes == 16u * 14u * shard * sizeof(bf16_t));
+            S16_CHECK(traffic.cross_island_tx_bytes == 16u * shard * sizeof(float));
+            S16_CHECK(traffic.total_tx_bytes == traffic.total_rx_bytes);
+        }
+    }
+    restore_tile();
+    restore_wave();
+    restore_profile();
 }
 
 void test_paired_xor_rail_completions() {
@@ -1575,10 +1793,13 @@ int main() {
     S16_RUN_TEST(test_exchange_sibling_bytes);
     S16_RUN_TEST(test_pair_ag16_inline_and_bulk_xor);
     S16_RUN_TEST(test_alltoall_16_rank_major_and_traffic);
+    S16_RUN_TEST(test_dsa_logical_rank_exchange);
     S16_RUN_TEST(test_sp_gather_registered_after_rs);
+    S16_RUN_TEST(test_sp_routed_gathers_preserve_both_microbatches);
     S16_RUN_TEST(test_rs16_bf16_zero_ulp_canonical);
     S16_RUN_TEST(test_rs16_two_sge_and_fallback);
     S16_RUN_TEST(test_rs16_pipelined_strips_and_ring_wrap);
+    S16_RUN_TEST(test_rs16_registered_shard_and_wave);
     S16_RUN_TEST(test_paired_xor_rail_completions);
     S16_RUN_TEST(test_registered_ar16_pair_and_startup_limit);
     S16_RUN_TEST(test_canonical_bf16_edge_bits);

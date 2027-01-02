@@ -77,9 +77,10 @@ struct Gb10CpuAffinity {
     static constexpr uint32_t kDefaultX925IoUringCpu0     = 7u;
     static constexpr uint32_t kDefaultX925IoUringCpu1     = 8u;
     static constexpr uint32_t kDefaultX925DirectProxyCpu  = 15u;
-    // Engine and fabric proxy use CPUs 9 and 8. Reserve CPU 5 by default.
-    static constexpr int32_t kGb10PcoreHelpers[8] = {19, 18, 17, 16, 15, 7, 6, 5};
-    static constexpr size_t kDefaultReductionHelpers = 7u;
+    // Engine and switch proxy use CPUs 9 and 8. Only an explicit pool
+    // override may share the direct proxy (15) and control worker (6).
+    static constexpr int32_t kGb10PcoreHelpers[8] = {19, 18, 17, 16, 5, 7, 15, 6};
+    static constexpr size_t kDefaultReductionHelpers = 6u;
 
     static constexpr bool is_x925_pcore(uint32_t cpu_id) noexcept {
         return (cpu_id >= 5u && cpu_id <= 9u) || (cpu_id >= 15u && cpu_id <= 19u);
